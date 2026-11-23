@@ -173,6 +173,7 @@ before(async () => {
 after(() => faux.unregister());
 
 const say = (text: string) => fauxAssistantMessage(text);
+const callSaying = (text: string, name: string, args: JsonObject) => fauxAssistantMessage([{ type: "text", text }, fauxToolCall(name, args)], { stopReason: "toolUse" });
 const call = (name: string, args: JsonObject) => fauxAssistantMessage([fauxToolCall(name, args)], { stopReason: "toolUse" });
 const textOf = (content: unknown) => (typeof content === "string" ? content : (content as { type: string; text?: string }[]).flatMap((b) => (b.type === "text" ? [b.text ?? ""] : [])).join("\n"));
 /** A child's user messages carry the marker (after a compaction only its later runs do). */
@@ -579,8 +580,7 @@ describe("delegate() in t3", () => {
 			(context) => {
 				seen.push(context);
 				if (seen.length === 1) return call("submit_result", { verdict: "maybe", score: 1 });
-				if (seen.length === 2) return call("submit_result", { verdict: "ok", score: "0.5" });
-				return say("Submitted.");
+				return callSaying("Submitted.", "submit_result", { verdict: "ok", score: "0.5" });
 			},
 		);
 		assert.equal(details.status, "completed", details.error);
@@ -617,10 +617,9 @@ describe("delegate() in t3", () => {
 			(context) => {
 				seen.push(context);
 				const last = textOf(lastMessage(context).content);
-				if (last.includes("first")) return call("submit_result", { n: 1 });
+				if (last.includes("first")) return callSaying("one done", "submit_result", { n: 1 });
 				if (last.includes("run 2")) return say("forgot");
-				if (last.includes("Reminder 1")) return call("submit_result", { n: 2 });
-				return say(lastMessage(context).role === "toolResult" && seen.length < 3 ? "one done" : "two done");
+				return callSaying("two done", "submit_result", { n: 2 });
 			},
 		);
 		assert.equal(details.status, "completed", details.error);
@@ -732,10 +731,9 @@ describe("a child's run that waits for its background jobs (workflow 20261116-07
 	/** The child: starts the job and ends its turn waiting for it; woken by its end, submits and finishes. */
 	const child = (onStart: () => void, wokenDelayMs = 0): FauxResponseStep => async (context) => {
 		const last = lastMessage(context);
-		if (last.role === "toolResult") return say("All green.");
 		if (textOf(last.content).includes("The tests passed.")) {
 			await new Promise((r) => setTimeout(r, wokenDelayMs));
-			return call(SUBMIT_TOOL, { a: "green" });
+			return callSaying("All green.", SUBMIT_TOOL, { a: "green" });
 		}
 		onStart();
 		return say("Waiting for pid 75262 (the tests).");
@@ -885,7 +883,7 @@ describe("t3's delegate_task as the harness extends it", () => {
 			],
 			(context) => {
 				childSeen.push(context);
-				return childSeen.length === 1 ? call("submit_result", { verdict: "ok" }) : say("Judged: fine.");
+				return callSaying("Judged: fine.", "submit_result", { verdict: "ok" });
 			},
 		);
 		const declared = seen[0]!.messages.flatMap((m) => (m.role === "system" ? (m.toolsAdded ?? []) : [])).find((t) => t.name === `${T3_PREFIX}delegate_task`)!;
@@ -1251,8 +1249,7 @@ describe("delegate() without t3", () => {
 				const last = textOf(lastMessage(context).content);
 				if (last.includes("first")) return say("no result yet");
 				if (last.includes("Reminder 1")) return call("submit_result", { n: 1 });
-				if (last.includes("run 2")) return call("submit_result", { n: 2 });
-				return say("done");
+				return call("submit_result", { n: 2 });
 			}),
 		);
 		const { details, text } = await runWorkflow(
@@ -1273,7 +1270,7 @@ describe("delegate() without t3", () => {
 		assert.match(firstUser(seen[0]!), /^harness-delegation: [\w-]+\nDelegated by the harness: system prompt/);
 		assert.deepEqual(
 			seen.map((c) => textOf(lastMessage(c).content).split("\n").at(-1)!.slice(0, 30)),
-			["first", "This run's result is missing: ", "Result recorded. Finish with a", "second", "Result recorded. Finish with a"],
+			["first", "This run's result is missing: ", "second"],
 			"run 1: no result, reminded, submitted; run 2: submitted at once",
 		);
 		assert.deepEqual(readdirSync(delegationsDir(fx.agentDir)), []);
@@ -1292,7 +1289,7 @@ describe("the child side", () => {
 		faux.setResponses(
 			Array.from({ length: 6 }, () => (context: Context) => {
 				seen.push(context);
-				return lastMessage(context).role === "toolResult" ? say("ok") : call("submit_result", { k: `v${seen.length}` });
+				return callSaying("ok", "submit_result", { k: `v${seen.length}` });
 			}),
 		);
 		const manager = SessionManager.create(fx.repo, fx.sessionsDir);
@@ -1304,9 +1301,9 @@ describe("the child side", () => {
 
 		const second = await newSession([workflowExtension(runtime)], SessionManager.open(file));
 		await second.prompt(delegationMessage(spec, 2, "two"));
-		assert.match(systemOf(seen[2]!), /^You are restarted\./);
-		assert.deepEqual(toolNames(seen[2]!), ["read", "submit_result"]);
-		assert.deepEqual(readState(agents, spec.id), { sessionId: second.sessionId, cost: 0, run: 2, done: true, pid: process.pid, submitted: true, result: { k: "v3" }, text: "ok" });
+		assert.match(systemOf(seen[1]!), /^You are restarted\./);
+		assert.deepEqual(toolNames(seen[1]!), ["read", "submit_result"]);
+		assert.deepEqual(readState(agents, spec.id), { sessionId: second.sessionId, cost: 0, run: 2, done: true, pid: process.pid, submitted: true, result: { k: "v2" }, text: "ok" });
 	});
 
 	test("a session without a marker, or whose spec is gone, is left alone", async () => {

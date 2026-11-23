@@ -30,8 +30,7 @@ import { parseRangeLines } from "./ranges.ts";
 export const STATE_WAIT_MS = 10_000;
 
 export const T3_SYSTEM = systemPrompt(
-	`Keep it short: at most about ${MAX_TURNS} tool turns. Then call \`submit_result\` once, as the only call of its response, and end with one short line:
-- changed: only the files your sub-explorers (\`explore\`) reported changing; your own edits are tracked.`,
+	`Keep it short: at most about ${MAX_TURNS} tool turns. Then call \`submit_result\` once, as the only call of its response: it ends your run. Its \`changed\` lists only the files your sub-explorers (\`explore\`) reported changing; your own edits are tracked.`,
 );
 
 export const REPORT_SCHEMA = {
