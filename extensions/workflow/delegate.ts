@@ -61,7 +61,7 @@ import { type DelegationSpec, type DelegationState, delegateProblem, type Templa
 import { type CallContext, type Durable, isInterruption } from "./durable.ts";
 import { childSessionManager, createChildSession } from "./child-session.ts";
 import { resolveModel, THINKING, type Thinking } from "./models.ts";
-import { type T3, T3Child, type T3ChildIds } from "./t3.ts";
+import { isPiInstance, type T3, T3Child, type T3ChildIds } from "./t3.ts";
 
 /** The model of an in-process child without `target.model` when the caller's is unknown. */
 export const DEFAULT_MODEL = "anthropic/claude-sonnet-5-5";
@@ -199,6 +199,7 @@ interface RunMeta {
 	threadId?: string;
 	link?: string;
 	runId?: string;
+	provider?: string;
 	/** The clientRequestId of the request in flight (requestIdOf). */
 	requestId?: string;
 }
@@ -290,6 +291,12 @@ interface Transport {
 	dispose(): void;
 	readonly threadId?: string;
 	readonly sessionFile?: string;
+	/**
+	 * A t3 child on another provider than Pi (Antigravity, …): it writes no state of its own, so its
+	 * run ends with its t3 run, t3's summary is its text, and only `submit_result` (agy's MCP server)
+	 * reports a result. Undefined for a Pi child.
+	 */
+	readonly native?: { provider: string; summary: string | undefined };
 	/** For an error when the child left no report: where it ran and how it ended. */
 	describe(): string;
 }
@@ -421,6 +428,10 @@ function inT3(t3: T3, options: DelegateOptions, label: string, title: () => stri
 		get threadId() {
 			return task?.threadId ?? restored.threadId;
 		},
+		get native() {
+			const provider = task?.provider ?? restored.provider;
+			return provider && !isPiInstance(provider) ? { provider, summary: task?.summary } : undefined;
+		},
 		describe: () => `its t3 task (thread ${task?.link ?? task?.threadId ?? "not started"}, status ${task?.status || "unknown"}${task?.summary ? `: ${task.summary.slice(0, 300)}` : ""})`,
 	};
 }
@@ -533,6 +544,18 @@ export function createDelegate(raw: unknown, env: DelegateEnv, source?: ForkSour
 			seen = key;
 		}
 	};
+	/** Run `n` of a child on another provider than Pi (Transport.native), from t3 and what its `submit_result` wrote. */
+	const nativeState = (n: number, native: NonNullable<Transport["native"]>): DelegationState => {
+		const reported = readState(dir, spec!.id);
+		const submitted = reported?.run === n && reported.submitted === true;
+		const unsupported = [spec!.system !== undefined ? "system prompt" : "", spec!.tools ? "tool set" : ""].filter(Boolean);
+		const error = unsupported.length
+			? `its provider (${native.provider}) cannot take the delegation's ${unsupported.join(" and ")}: delegate that to a Pi model`
+			: spec!.schema && !submitted
+				? `it finished without calling ${SUBMIT_TOOL}`
+				: undefined;
+		return { sessionId: transport.threadId ?? "", cost: 0, run: n, done: true, text: native.summary ?? "", ...(submitted ? { submitted: true, result: reported.result } : {}), ...(error ? { error } : {}) };
+	};
 	/** What the child last reported, for a fault's message. */
 	const reported = () => {
 		const state = spec && readState(dir, spec.id);
@@ -597,7 +620,7 @@ export function createDelegate(raw: unknown, env: DelegateEnv, source?: ForkSour
 			// A child that had not started yet starts from the template again.
 			if (options.template) template = await resolveTemplate();
 			runMessage = delegationMessage(spec, n, message);
-			transport.restore({ ...(recorded.sessionFile ? { sessionFile: recorded.sessionFile } : {}), ...(recorded.threadId ? { t3: { taskId: recorded.taskId, threadId: recorded.threadId, link: recorded.link } } : {}) });
+			transport.restore({ ...(recorded.sessionFile ? { sessionFile: recorded.sessionFile } : {}), ...(recorded.threadId ? { t3: { taskId: recorded.taskId, threadId: recorded.threadId, link: recorded.link, ...(recorded.provider ? { provider: recorded.provider } : {}) } } : {}) });
 			if (env.t3 && recorded.threadId && !recorded.runId) env.warn(`${label}: run ${n} had no run id recorded; repeating its call with the same request id`);
 			env.warn(`${label}: run ${n} reattached after the workflow stopped; its changed files are those since the resume`);
 		} else if (n === 1) {
@@ -607,10 +630,10 @@ export function createDelegate(raw: unknown, env: DelegateEnv, source?: ForkSour
 			runMessage = delegationMessage(spec!, n, message);
 			call.meta({ title });
 		}
-		const current = spec!;
-		// The spec is gone when the sweep took it; the child reads it on every run.
-		if (!readSpec(dir, current.id)) writeSpec(dir, current);
-		else touchSpec(dir, current.id);
+		// The child reads the spec on every run; one on another provider than Pi takes the run from it.
+		spec = { ...spec!, run: n };
+		const current = spec;
+		writeSpec(dir, current);
 		runs = n;
 		const before = env.root ? await snapshot(env.root) : undefined;
 		const costBefore = cost;
@@ -622,7 +645,11 @@ export function createDelegate(raw: unknown, env: DelegateEnv, source?: ForkSour
 		signal.addEventListener("abort", cancel, { once: true });
 		running = true;
 		const requestId = requestIdOf(call, `${current.id}-run-${n}`, reattach);
-		const remember = (meta: RunMeta) => call.meta({ ...meta });
+		const remember = (meta: RunMeta) => {
+			call.meta({ ...meta });
+			// The child's thread, by which a child on another provider than Pi finds its delegation.
+			if (meta.threadId && spec!.threadId !== meta.threadId) writeSpec(dir, (spec = { ...spec!, threadId: meta.threadId }));
+		};
 		// The run is in flight until the child reports its end: also while it waits for its background jobs.
 		let state: DelegationState | undefined;
 		try {
@@ -646,7 +673,8 @@ export function createDelegate(raw: unknown, env: DelegateEnv, source?: ForkSour
 					if (!after || stoppedRun(after, n)) await transport.run(continuation, newRequestId(`${current.id}-run-${n}-continue`), remember, signal);
 				}
 			}
-			state = await settledState(n, signal);
+			// A child on another provider reports nothing of its own: its t3 run is over now.
+			state = transport.native ? nativeState(n, transport.native) : await settledState(n, signal);
 		} catch (error) {
 			// The parent's side failed (t3, or onAsk threw): the child would wait for an answer or a reader forever.
 			// Not when the run is interrupted (t3 unreachable): the child runs on and a resume reattaches.

@@ -217,31 +217,6 @@ export function saveRulesSeen(conversationId: string, state: RulesSeenState, dat
 	writeJsonAtomic(rulesSeenPath(conversationId, dataDir), state);
 }
 
-// --- Tool calls PreToolUse saw, for PostToolUse: under ACP (T3) its payload has no toolCall ---
-
-export interface SeenCall {
-	name: string;
-	args: Record<string, unknown>;
-}
-
-export const callsPath = (conversationId: string, dataDir = pluginDataDir()) => join(dataDir, "calls", `${safeId(conversationId)}.json`);
-
-export function rememberCall(conversationId: string, stepIdx: number, call: SeenCall, dataDir = pluginDataDir()): void {
-	const calls = readJsonFile<Record<string, SeenCall>>(callsPath(conversationId, dataDir), {});
-	calls[stepIdx] = call;
-	writeJsonAtomic(callsPath(conversationId, dataDir), calls);
-}
-
-/** The call PreToolUse saw at `stepIdx`, removed from the store. */
-export function takeCall(conversationId: string, stepIdx: number, dataDir = pluginDataDir()): SeenCall | undefined {
-	const calls = readJsonFile<Record<string, SeenCall>>(callsPath(conversationId, dataDir), {});
-	const call = calls[stepIdx];
-	if (!call) return undefined;
-	delete calls[stepIdx];
-	writeJsonAtomic(callsPath(conversationId, dataDir), calls);
-	return call;
-}
-
 // --- Session metadata & experiment arm log (for extensions/metrics/agy.ts) ---
 
 export interface AgySessionRecord {

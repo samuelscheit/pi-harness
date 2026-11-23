@@ -8,6 +8,8 @@
 // - `edit_blocks`      (agy/edit-runtime.ts -> extensions/bash/edit-blocks.ts)
 // - `workflow`         (extensions/workflow/run.ts, stop.ts, steer.ts, render.ts)
 // - `explore`          (extensions/explore: the same in-process Haiku explorer Pi runs outside t3)
+// - `submit_result`    in a t3 thread a harness delegation runs in (extensions/workflow/delegation.ts):
+//                      the child's result, checked against the delegation's schema, for its parent
 // - saved workflows    (workflows/*.ts + <repo>/.pi/workflows/*.ts, e.g. fix_loop)
 
 import { readFileSync } from "node:fs";
@@ -16,7 +18,10 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { getAgentDir, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { stringify } from "yaml";
+import { type JsonObject, validateToolArguments } from "@earendil-works/pi-ai";
 import { EDIT_BLOCKS_HELP } from "../../extensions/bash/edit-blocks.ts";
+import { RESULT_HEADING } from "../../extensions/workflow/child.ts";
+import { delegationsDir, readState, SUBMIT_TOOL, specOfThread, writeState } from "../../extensions/workflow/delegation.ts";
 import explore, { DEFAULT_BUDGET, EXPLORE_DESCRIPTION, EXPLORE_PARAMETERS, EXPLORE_TOOL, exploreQuestion, exploreText } from "../../extensions/explore/index.ts";
 import { ask, EXPLORER_MODEL } from "../../extensions/explore/explorer.ts";
 import { selectRanges } from "../../extensions/explore/ranges.ts";
@@ -46,7 +51,16 @@ export interface HarnessMcpOptions {
 	modelRuntime?: () => Promise<ModelRuntime>;
 	/** The explorer's model (tests). */
 	exploreModel?: string;
+	/** The t3 thread this server's agent runs in; default `T3CODE_THREAD_ID`. */
+	threadId?: string;
+	/** How long submit_result waits for the parent to mark its delegation with the thread (tests). */
+	submitWaitMs?: number;
 }
+
+const SUBMIT_WAIT_MS = 30_000;
+
+/** t3 names the threads of delegated tasks so: only there can a harness delegation run. */
+const DELEGATED_THREAD = "thread:delegated-task:";
 
 /** A tool's JSON schema with the optional `cwd` every pi-harness MCP tool takes. */
 const withCwd = (schema: Record<string, unknown>, description: string): Record<string, unknown> => ({
@@ -247,6 +261,47 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 	const sessionKey = options.conversationId ?? sharedConversationId();
 	const arms = () => (sessionKey ? agyArms(sessionKey, harnessRoot, true) : []);
 
+	// A child on another provider than Pi: the delegation whose spec its parent marked with this
+	// thread (t3 names it to the parent within seconds of starting the task).
+	const thread = options.threadId ?? process.env.T3CODE_THREAD_ID;
+	const submitWaitMs = options.submitWaitMs ?? SUBMIT_WAIT_MS;
+	const delegation = async () => {
+		const until = Date.now() + submitWaitMs;
+		for (;;) {
+			const spec = thread ? specOfThread(delegations, thread) : undefined;
+			if (spec || Date.now() >= until) return spec;
+			await new Promise((resolve) => setTimeout(resolve, 250));
+		}
+	};
+	const delegations = delegationsDir(agentDir);
+	// Listed when the session starts, before its task arrives: in every thread of a delegated task.
+	const submitTool = (): McpToolDefinition[] =>
+		thread?.startsWith(DELEGATED_THREAD)
+			? [
+					{
+						name: SUBMIT_TOOL,
+						description: "Submit this run's result: an object matching the JSON Schema your task asks for (it is checked against it). Call it last; a later call in the same run replaces the result.",
+						inputSchema: { type: "object", additionalProperties: true },
+					},
+				]
+			: [];
+	const submit = async (args: Record<string, unknown>): Promise<McpCallResult> => {
+		const spec = await delegation();
+		if (!spec) return err(`No harness delegation runs in this thread${thread ? ` (${thread})` : ""}: there is no result to submit.`);
+		if (!spec.schema) return err("This delegation asks for no result: end your run with your answer as your final message.");
+		let result: unknown;
+		try {
+			result = validateToolArguments({ name: SUBMIT_TOOL, description: "", parameters: spec.schema as never }, { type: "toolCall", id: SUBMIT_TOOL, name: SUBMIT_TOOL, arguments: args as JsonObject });
+		} catch (error) {
+			return err(`${error instanceof Error ? error.message : String(error)}\n\nThe result must match this JSON Schema:\n${JSON.stringify(spec.schema, null, 2)}`);
+		}
+		const run = spec.run ?? 1;
+		const previous = readState(delegations, spec.id);
+		writeState(delegations, spec.id, { sessionId: thread ?? "", cost: 0, ...(previous?.run === run ? previous : {}), run, done: false, submitted: true, result });
+		// A parent that is a model reads the task's result: t3's summary, the run's final message.
+		return ok(`Result recorded. End your run now: your final message must end with\n${RESULT_HEADING}${JSON.stringify(result, null, 2)}\n\`\`\``);
+	};
+
 	const listTools = (): McpToolDefinition[] => {
 		const withheld = withheldTools(arms());
 		const saved = getSavedWorkflows(defaultCwd);
@@ -264,7 +319,7 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 				"Optional working directory for this workflow run.",
 			),
 		}));
-		return [...staticTools, ...savedDefs].filter((tool) => !withheld.has(tool.name));
+		return [...staticTools, ...savedDefs, ...submitTool()].filter((tool) => !withheld.has(tool.name));
 	};
 
 	const callTool = async (name: string, args: Record<string, unknown>): Promise<McpCallResult> => {
@@ -272,6 +327,7 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 		const convId = typeof args.conversation_id === "string" && args.conversation_id.trim() ? args.conversation_id.trim() : defaultConvId();
 
 		if (withheldTools(arms()).has(name)) return err(`${name} is not available in this session.`);
+		if (name === SUBMIT_TOOL) return submit(args);
 
 		if (name === "note_improvement") {
 			const scope = args.scope === "harness" ? "harness" : args.scope === "project" ? "project" : undefined;

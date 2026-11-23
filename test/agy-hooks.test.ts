@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { runGoalAction } from "../agy/goal-runtime.ts";
 import { handleHookEvent } from "../agy/hooks/dispatch.ts";
-import { callsPath, loadGoalState, loadOwnWrites, loadRulesSeen, readAgySessionRecords } from "../agy/state.ts";
+import { loadGoalState, loadOwnWrites, loadRulesSeen, readAgySessionRecords } from "../agy/state.ts";
 
 let dir: string;
 let dataDir: string;
@@ -18,7 +18,7 @@ let harnessDir: string;
 let repoDir: string;
 
 // The environment of a T3 session, which this suite may run in, decides whose state hooks keep.
-const T3_ENV = ["T3CODE_THREAD_ID", "AGY_ACP_FORCE_FILE_STORAGE", "ANTIGRAVITY_CONVERSATION_ID", "PI_HARNESS_CONVERSATION_ID"];
+const T3_ENV = ["T3CODE_THREAD_ID", "AGY_ACP_FORCE_FILE_STORAGE", "ANTIGRAVITY_CONVERSATION_ID", "PI_HARNESS_CONVERSATION_ID", "GEMINI_HOME"];
 
 beforeEach(() => {
 	for (const key of T3_ENV) delete process.env[key];
@@ -124,27 +124,26 @@ describe("agy lifecycle hooks", () => {
 		assert.equal(readAgySessionRecords(dataDir).size, 1);
 	});
 
-	test("an ACP PostToolUse names no tool: the edit PreToolUse saw at its step completes own-writes", () => {
+	test("under ACP an edit completes at the agent's next call, so its own changes commit and foreign ones do not", () => {
 		initGitRepo(repoDir);
 		process.env.T3CODE_THREAD_ID = "thread-2";
 		process.env.AGY_ACP_FORCE_FILE_STORAGE = "1";
 		const fileA = join(repoDir, "a.txt");
 		const opts = { dataDir, harnessRoot: harnessDir };
-		// ACP payloads: PreToolUse has the call without an id, PostToolUse only the step.
+		// ACP payloads: PreToolUse has the call without an id; PostToolUse names no tool and says step 0.
 		handleHookEvent({ hookEventName: "PreToolUse", conversationId: "acp-2", stepIdx: 3, toolCall: { name: "replace_file_content", args: { TargetFile: fileA } } }, opts);
 		writeFileSync(fileA, "agent change\n");
-		handleHookEvent({ hookEventName: "PostToolUse", conversationId: "acp-2", stepIdx: 3, error: "" }, opts);
+		assert.deepEqual(handleHookEvent({ hookEventName: "PostToolUse", conversationId: "acp-2", stepIdx: 0, error: "" }, opts), {});
+		assert.equal(loadOwnWrites("thread-2", dataDir).pending.size, 1, "not known to be done yet");
+		writeFileSync(join(repoDir, "b.txt"), "foreign\n");
+		const all = handleHookEvent({ hookEventName: "PreToolUse", conversationId: "acp-2", stepIdx: 4, toolCall: { name: "run_command", args: { CommandLine: "git commit -am all", Cwd: repoDir } } }, opts);
+		assert.equal(all.decision, "deny");
+		assert.match(String(all.reason), /b\.txt/);
 		const own = loadOwnWrites("thread-2", dataDir);
 		assert.equal(own.pending.size, 0);
 		assert.equal(own.files.get(fileA)?.changes, 1);
-		const commit = handleHookEvent({ hookEventName: "PreToolUse", conversationId: "acp-2", stepIdx: 4, toolCall: { name: "run_command", args: { CommandLine: "git commit -am mine", Cwd: repoDir } } }, opts);
-		assert.equal(commit.decision, "allow");
-		// A denied call gets no PostToolUse, so it is not remembered.
-		const reset = handleHookEvent({ hookEventName: "PreToolUse", conversationId: "acp-2", stepIdx: 5, toolCall: { name: "run_command", args: { CommandLine: "git reset --hard", Cwd: repoDir } } }, opts);
-		assert.equal(reset.decision, "deny");
-		assert.deepEqual(Object.keys(JSON.parse(readFileSync(callsPath("thread-2", dataDir), "utf8"))), ["4"]);
-		// A step PreToolUse did not see (an unmatched tool) only counts as work.
-		assert.deepEqual(handleHookEvent({ hookEventName: "PostToolUse", conversationId: "acp-2", stepIdx: 9, error: "" }, opts), {});
+		const mine = handleHookEvent({ hookEventName: "PreToolUse", conversationId: "acp-2", stepIdx: 5, toolCall: { name: "run_command", args: { CommandLine: "git commit -m mine a.txt", Cwd: repoDir } } }, opts);
+		assert.equal(mine.decision, "allow");
 	});
 
 	test("T3's own helper sessions (no thread) are left alone", () => {

@@ -15,6 +15,7 @@ import { hashArm } from "../extensions/lib/experiments.ts";
 import { handleJsonRpc } from "../agy/mcp/protocol.ts";
 import { createHarnessMcpConfig } from "../agy/mcp/server.ts";
 import { loadOwnWrites } from "../agy/state.ts";
+import { delegationsDir, readState, writeSpec } from "../extensions/workflow/delegation.ts";
 import { HARNESS_ROOT } from "../extensions/lib/repository.ts";
 
 let dir: string;
@@ -147,6 +148,36 @@ describe("pi-harness MCP server", () => {
 		} finally {
 			child.kill();
 		}
+	});
+});
+
+describe("submit_result over MCP: a delegated child on Antigravity", () => {
+	test("listed in delegated threads; waits for the parent to mark its delegation; checked against the schema; the run's state carries the result", async () => {
+		const agentDir = join(dir, "agent");
+		const delegations = delegationsDir(agentDir);
+		const schema = { type: "object", properties: { ok: { type: "boolean" }, n: { type: "integer" } }, required: ["ok"] };
+		const server = (threadId: string) => createHarnessMcpConfig({ cwd: repoDir, dataDir, agentDir, harnessRoot: dir, threadId, submitWaitMs: 1500 });
+		const call = async (config: ReturnType<typeof createHarnessMcpConfig>, args: Record<string, unknown>) =>
+			((await handleJsonRpc(config, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "submit_result", arguments: args } })) as { result: { content: { text: string }[]; isError?: boolean } }).result;
+		const names = (config: ReturnType<typeof createHarnessMcpConfig>) => config.listTools().map((t) => t.name);
+		assert.ok(!names(server("thread-plain")).includes("submit_result"), "not in a thread no delegated task runs in");
+		const child = server("thread:delegated-task:x");
+		assert.ok(names(child).includes("submit_result"));
+		assert.match((await call(child, { ok: true })).content[0]!.text, /No harness delegation runs in this thread \(thread:delegated-task:x\)/);
+		// The parent marks the spec with the thread while the child's call waits.
+		writeSpec(delegations, { id: "d-1", schema });
+		setTimeout(() => writeSpec(delegations, { id: "d-1", schema, threadId: "thread:delegated-task:x", run: 2 }), 300);
+		const wrong = await call(child, { ok: "maybe" });
+		assert.equal(wrong.isError, true);
+		assert.match(wrong.content[0]!.text, /The result must match this JSON Schema:\n\{\n {2}"type": "object"/);
+		assert.equal(readState(delegations, "d-1"), undefined);
+		const right = await call(child, { ok: true, n: "3" });
+		assert.ok(!right.isError, right.content[0]!.text);
+		assert.match(right.content[0]!.text, /^Result recorded\. End your run now: your final message must end with\n\n\nResult \(submit_result\):\n```json\n\{\n {2}"ok": true,\n {2}"n": 3\n\}\n```$/);
+		assert.deepEqual(readState(delegations, "d-1"), { sessionId: "thread:delegated-task:x", cost: 0, run: 2, done: false, submitted: true, result: { ok: true, n: 3 } });
+		writeSpec(delegations, { id: "d-1", threadId: "thread:delegated-task:other" });
+		writeSpec(delegations, { id: "d-plain", threadId: "thread:delegated-task:x" });
+		assert.match((await call(child, {})).content[0]!.text, /asks for no result/);
 	});
 });
 

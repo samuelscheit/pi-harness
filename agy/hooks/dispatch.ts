@@ -27,12 +27,10 @@ import {
 	loadThreadWaitState,
 	pluginDataDir,
 	recordAgySession,
-	rememberCall,
 	saveGoalState,
 	saveOwnWrites,
 	saveRulesSeen,
 	saveThreadWaitState,
-	takeCall,
 } from "../state.ts";
 
 export interface HookPayload {
@@ -158,18 +156,20 @@ function startSession(payload: HookPayload, dataDir: string, harnessRoot: string
 
 const callIdOf = (payload: HookPayload, now: number) => payload.toolCall?.id ?? `step-${payload.stepIdx ?? now}`;
 
-function handlePreToolUse(payload: HookPayload, dataDir: string, now: number): Record<string, unknown> {
-	const result = preToolDecision(payload, dataDir, now);
-	// ACP's PostToolUse names no tool: it finds the call by its step. A denied call gets none.
-	if (result.decision === "allow" && payload.toolCall && payload.toolCall.id === undefined && payload.stepIdx !== undefined) {
-		const args = typeof payload.toolCall.args === "object" && payload.toolCall.args ? payload.toolCall.args : {};
-		rememberCall(agyConversationId(payload.conversationId), payload.stepIdx, { name: payload.toolCall.name ?? "", args }, dataDir);
-	}
-	return result;
+/**
+ * ACP (T3) gives PostToolUse no tool and step 0, so an edit's end is known only when the next call
+ * comes (the agent runs its tools one after another): then its pending changes are done.
+ */
+function endPendingChanges(conversationId: string, dataDir: string): void {
+	const files = loadOwnWrites(conversationId, dataDir);
+	if (files.pending.size === 0) return;
+	for (const callId of [...files.pending.keys()]) changeEnds(files, callId, false);
+	saveOwnWrites(conversationId, files, dataDir);
 }
 
-function preToolDecision(payload: HookPayload, dataDir: string, now: number): Record<string, unknown> {
+function handlePreToolUse(payload: HookPayload, dataDir: string, now: number): Record<string, unknown> {
 	const conversationId = agyConversationId(payload.conversationId);
+	if (payload.toolCall && payload.toolCall.id === undefined) endPendingChanges(conversationId, dataDir);
 	const cwd = payload.cwd || payload.workspacePaths?.[0] || process.cwd();
 	const rawName = payload.toolCall?.name ?? "";
 	const rawArgs = payload.toolCall?.args && typeof payload.toolCall.args === "object" ? payload.toolCall.args : {};
@@ -264,11 +264,8 @@ function preToolDecision(payload: HookPayload, dataDir: string, now: number): Re
 
 function handlePostToolUse(payload: HookPayload, dataDir: string, now: number): Record<string, unknown> {
 	const conversationId = agyConversationId(payload.conversationId);
-	// Under ACP the payload has only the step: the call is the one PreToolUse saw at it, and the
-	// transcript's step numbers are not the hooks', so its last entry is the result.
-	const seen = payload.toolCall === undefined && payload.stepIdx !== undefined ? takeCall(conversationId, payload.stepIdx, dataDir) : undefined;
-	const toolCall = payload.toolCall ?? (seen ? { name: seen.name, args: seen.args } : undefined);
-	const resultStep = seen ? undefined : payload.stepIdx;
+	// Under ACP (T3) the payload names no tool: only the work counter applies (endPendingChanges).
+	const toolCall = payload.toolCall;
 	const rawName = toolCall?.name ?? "";
 	const callId = callIdOf(payload, now);
 	const failed = Boolean(payload.error);
@@ -294,7 +291,7 @@ function handlePostToolUse(payload: HookPayload, dataDir: string, now: number): 
 
 		// Record delegated children from delegate_task results for both goal wait and thread-wait guard.
 		if (isToolNamed(name, "delegate_task") && !failed) {
-			const content = readTranscriptStepContent(payload.transcriptPath, resultStep);
+			const content = readTranscriptStepContent(payload.transcriptPath, payload.stepIdx);
 			const data = content ? parseObject(content.trim()) : undefined;
 			const taskId = str(data?.taskId);
 			const childThreadId = str(data?.childThreadId) ?? str(data?.threadId);
@@ -325,7 +322,7 @@ function handlePostToolUse(payload: HookPayload, dataDir: string, now: number): 
 	if (isToolNamed(name, "t3_thread_wait")) {
 		const threadId = str(args.threadId);
 		if (threadId && !failed) {
-			const content = readTranscriptStepContent(payload.transcriptPath, resultStep);
+			const content = readTranscriptStepContent(payload.transcriptPath, payload.stepIdx);
 			const data = content ? parseObject(content.trim()) : undefined;
 			if (data?.timedOut === true) {
 				const envId = str(args.environmentId);

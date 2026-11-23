@@ -401,8 +401,8 @@ describe("a delegated child's submitted result releases its jobs", () => {
 		writeSpec(delegationsDir(join(dir, "agent")), spec);
 		faux.setResponses([
 			bash("sleep 2; echo done"),
+			// submit_result ends its run: no closing message.
 			call("submit_result", { n: 1 }),
-			fauxAssistantMessage("Submitted while the job runs."),
 			call("submit_result", { n: 2 }),
 			...Array.from({ length: 20 }, () => fauxAssistantMessage("ok")),
 		]);

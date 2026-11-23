@@ -48,6 +48,7 @@ import { WAKE_MESSAGE } from "../extensions/workflow/parent-turn.ts";
 import { questionsUi } from "../extensions/workflow/ask.ts";
 import { toolsDeclaration, tsType } from "../extensions/workflow/signatures.ts";
 import { parseCompact } from "../extensions/workflow/delegate.ts";
+import { childThreadOf } from "../extensions/workflow/delegate-tool.ts";
 import { parse as parseYaml } from "yaml";
 import { priced } from "./priced.ts";
 
@@ -270,7 +271,8 @@ async function newSession(extensions: ((pi: ExtensionAPI) => void)[], sessionMan
  * `failWait`: while it says so, t3_thread_wait fails as the bridge's fetch does when its HTTP request is cut or refused.
  * `parentRun`: whether the calling thread has an active run; without one delegate_task is refused as t3 refuses it.
  */
-function fakeT3(childRuntime: ModelRuntime, options: { waitMs?: number; failWait?: () => boolean; parentRun?: () => boolean } = {}) {
+function fakeT3(childRuntime: ModelRuntime, options: { waitMs?: number; failWait?: () => boolean; parentRun?: () => boolean; provider?: string } = {}) {
+	const provider = options.provider ? { providerInstanceId: options.provider } : {};
 	const waitMs = options.waitMs ?? 80;
 	let ids = 0;
 	const finishedWithin = async (run: Promise<void>, ms: number) => Promise.race([run.then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), ms))]);
@@ -341,7 +343,7 @@ function fakeT3(childRuntime: ModelRuntime, options: { waitMs?: number; failWait
 			}
 			const { threadId, runId } = known;
 			const done = await finishedWithin(fx.threads.get(threadId)!.runs.get(runId)!, waitMs);
-			return { taskId: `task-${threadId}`, childThreadId: threadId, childRunId: runId, link: `t3://${threadId}`, status: done ? "completed" : "running", waitTimedOut: !done };
+			return { taskId: `task-${threadId}`, childThreadId: threadId, childRunId: runId, link: `t3://${threadId}`, status: done ? "completed" : "running", waitTimedOut: !done, ...provider };
 		});
 		tool("t3_thread_send", async (args) => {
 			const request = String(args.clientRequestId);
@@ -376,7 +378,7 @@ function fakeT3(childRuntime: ModelRuntime, options: { waitMs?: number; failWait
 			pending.answer(pending.questions.map((_q, i) => (typeof answers[`${requestId}:${i}`] === "string" ? (answers[`${requestId}:${i}`] as string) : undefined)));
 			return { requestId, status: "answered" };
 		});
-		tool("task_status", async (args) => ({ taskId: args.taskId, status: "completed", summary: summaryOf(threadOf(args.taskId)) }));
+		tool("task_status", async (args) => ({ taskId: args.taskId, status: "completed", summary: summaryOf(threadOf(args.taskId)), ...provider }));
 		tool("task_cancel", async (args) => {
 			await fx.threads.get(threadOf(args.taskId)!)?.session.abort();
 			return { taskId: args.taskId, status: "cancel_requested" };
@@ -388,9 +390,9 @@ function fakeT3(childRuntime: ModelRuntime, options: { waitMs?: number; failWait
  * Run `code` as a workflow from a parent session in "t3": the parent's model calls the workflow tool
  * once, then answers; children answer with `child(context)`. Returns the tool result's details and text.
  */
-async function runInT3(code: string, child: FauxResponseStep, opts: { childRuntime?: ModelRuntime; budget?: number; signal?: AbortSignal; failWait?: () => boolean } = {}) {
+async function runInT3(code: string, child: FauxResponseStep, opts: { childRuntime?: ModelRuntime; budget?: number; signal?: AbortSignal; failWait?: () => boolean; provider?: string } = {}) {
 	const childRuntime = opts.childRuntime ?? runtime;
-	const parent = await newSession([workflowExtension(runtime), fakeT3(childRuntime, opts.failWait ? { failWait: opts.failWait } : {})]);
+	const parent = await newSession([workflowExtension(runtime), fakeT3(childRuntime, { ...(opts.failWait ? { failWait: opts.failWait } : {}), ...(opts.provider ? { provider: opts.provider } : {}) })]);
 	parent.setActiveToolsByName([...parent.getActiveToolNames(), "workflow"]);
 	const dispatch: FauxResponseStep = (...args) => {
 		const [context] = args;
@@ -416,6 +418,47 @@ const toolNames = (context: Context) => {
 	return [...names].sort();
 };
 const callsOf = (name: string) => fx.calls.filter((c) => c.name === name);
+
+describe("delegate() in t3 with a child on another provider (Antigravity)", () => {
+	// The fake's child is a Pi session, whose own report the parent must not need: only what
+	// submit_result writes (agy/mcp/server.ts writes the same state) and t3's run and summary count.
+	test("its run ends with t3's; the text is t3's summary, the result what it submitted; the spec names its thread and run", async () => {
+		const specs: (DelegationSpec | undefined)[] = [];
+		const { details, text } = await runInT3(
+			"const a = delegate({ target: { model: 'faux/faux-1' }, schema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] } });\nconst one = await a.run('check it');\nawait new Promise((r) => setTimeout(r, 0));\nreturn JSON.stringify({ one, two: await a.run('again') });",
+			async (context) => {
+				// The child's answer comes after t3 told the parent the thread (the fake answers within its wait).
+				await new Promise((r) => setTimeout(r, 150));
+				specs.push(readdirSync(delegationsDir(fx.agentDir)).filter((f) => f.endsWith(".json") && !f.endsWith(".result.json")).map((f) => readSpec(delegationsDir(fx.agentDir), f.slice(0, -5)))[0]);
+				const again = textOf(lastMessage(context).content).includes("again");
+				return fauxAssistantMessage([{ type: "text", text: again ? "Again." : "Checked." }, fauxToolCall("submit_result", { ok: !again })], { stopReason: "toolUse" });
+			},
+			{ provider: "antigravity" },
+		);
+		assert.equal(details.status, "completed", details.error);
+		const { one, two } = value(text);
+		assert.deepEqual([one.result, two.result], [{ ok: true }, { ok: false }]);
+		assert.match(one.text, /^Checked\./, "t3's summary of the run");
+		assert.deepEqual(specs.map((s) => [s?.threadId, s?.run]), [["thread-1", 1], ["thread-1", 2]]);
+	});
+
+	test("the delegate_task extension reads the child's thread from t3's answer", () => {
+		assert.equal(childThreadOf([{ type: "text", text: JSON.stringify({ taskId: "t", childThreadId: "thread:delegated-task:1" }) }]), "thread:delegated-task:1");
+		assert.equal(childThreadOf([{ type: "text", text: "not json" }, { type: "image" }]), undefined);
+		assert.equal(childThreadOf([{ type: "text", text: JSON.stringify({ taskId: "t" }) }]), undefined);
+	});
+
+	test("a result it never submitted, or a system prompt it cannot take, fails the run with the reason", async () => {
+		const missing = await runInT3("return (await delegate({ target: { model: 'faux/faux-1' }, schema: { type: 'object' } }).run('x')).text;", () => say("No result."), { provider: "antigravity" });
+		assert.equal(missing.details.status, "failed");
+		assert.match(missing.details.error ?? "", /it finished without calling submit_result/);
+		const system = await runInT3("return (await delegate({ target: { model: 'faux/faux-1' }, system: 'Be terse.' }).run('x')).text;", () => say("Done."), { provider: "antigravity" });
+		assert.match(system.details.error ?? "", /its provider \(antigravity\) cannot take the delegation's system prompt: delegate that to a Pi model/);
+		const plain = await runInT3("return (await delegate({ target: { model: 'faux/faux-1' } }).run('x')).text;", () => say("Plain answer."), { provider: "antigravity" });
+		assert.equal(plain.details.status, "completed", plain.details.error);
+		assert.match(plain.text, /Plain answer\./);
+	});
+});
 
 describe("delegate() in t3", () => {
 	test("one run: the system prompt and tool subset apply in the child; title, role and target reach t3 as given; files are cleaned up", async () => {

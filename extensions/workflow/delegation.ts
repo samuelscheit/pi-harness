@@ -15,6 +15,11 @@
 // (written after every response, so the parent counts it against the budget while the child runs),
 // and per run whether it is done, its final text, the submitted result or why it failed.
 //
+// A t3 child on another provider than Pi (Antigravity) has no child.ts: the parent records the
+// child's thread and the current run on the spec, the child's `submit_result` (agy/mcp/server.ts)
+// finds the spec by its thread and writes the run's result to the state, and the parent ends the
+// run with the t3 run, taking t3's summary as its text (delegate.ts `Transport.native`).
+//
 // The parent deletes both files when the agent is done; files older than a day (a parent that
 // crashed) are removed when the harness starts.
 
@@ -42,6 +47,13 @@ export interface DelegationSpec {
 	exploreDepth?: number;
 	/** The template the child was forked from, and when it was built. */
 	template?: { name: string; builtAt: string; note?: string };
+	/**
+	 * The child's t3 thread and the run it is in, written by the parent (t3 names the thread within
+	 * seconds): a child on another provider than Pi finds its delegation by its thread
+	 * (agy/mcp/server.ts `submit_result`).
+	 */
+	threadId?: string;
+	run?: number;
 }
 
 /** A template resolved for a delegation (template/store.ts `templateUse`): the session file the child forks. */
@@ -212,6 +224,22 @@ export function readSpec(dir: string, id: string): DelegationSpec | undefined {
 	const spec = readObject(specPath(dir, id)) as DelegationSpec | undefined;
 	if (!spec || spec.id !== id || (spec.system !== undefined && typeof spec.system !== "string") || (spec.tools !== undefined && !Array.isArray(spec.tools))) return undefined;
 	return spec;
+}
+
+/** The spec of the delegation whose child runs in t3 thread `threadId`, if any. */
+export function specOfThread(dir: string, threadId: string): DelegationSpec | undefined {
+	let names: string[];
+	try {
+		names = readdirSync(dir);
+	} catch {
+		return undefined;
+	}
+	for (const name of names) {
+		if (!name.endsWith(".json") || name.endsWith(".result.json")) continue;
+		const spec = readSpec(dir, name.slice(0, -".json".length));
+		if (spec?.threadId === threadId) return spec;
+	}
+	return undefined;
 }
 
 export function writeState(dir: string, id: string, state: DelegationState): void {

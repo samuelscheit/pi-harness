@@ -15,12 +15,14 @@
 //   refuses them), checked first: a fork takes its source's provider, model, options, system
 //   prompt and tools, so it goes with none of target, system and tools;
 // - the result: the child (child.ts) ends its run's final message with the submitted object, so it
-//   is part of the task's result wherever t3 reports it.
+//   is part of the task's result wherever t3 reports it. A child on another provider than Pi finds
+//   its delegation by its thread (agy/mcp/server.ts `submit_result`): t3's answer names the
+//   thread, which the spec records.
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { modelFinder } from "../template/index.ts";
 import { templateNames, templateUse } from "../template/store.ts";
-import { DELEGATE_EXTENSION, type DelegationSpec, delegationsDir, prepareDelegation } from "./delegation.ts";
+import { DELEGATE_EXTENSION, type DelegationSpec, delegationsDir, prepareDelegation, readSpec, writeSpec } from "./delegation.ts";
 import { T3_DELEGATE } from "./t3.ts";
 
 /** The bridge also registers each tool under a hidden canonical name. */
@@ -54,6 +56,8 @@ export function extendDelegateTool(pi: ExtensionAPI, agentDir: string, specOf: (
 	pi.on("before_agent_start", extend);
 	pi.on("turn_start", extend);
 
+	/** The spec each call in flight prepared, by tool call. */
+	const specs = new Map<string, string>();
 	pi.on("tool_call", async (event, ctx) => {
 		if (!DELEGATE_TOOLS.has(event.toolName)) return;
 		const input = event.input as Record<string, unknown>;
@@ -61,7 +65,9 @@ export function extendDelegateTool(pi: ExtensionAPI, agentDir: string, specOf: (
 		try {
 			const own = input.fork === true && input.forkThreadId === undefined ? specOf(ctx) : undefined;
 			const template = typeof input.template === "string" ? await templateUse(input.template, ctx.cwd, agentDir, modelFinder((provider, id) => ctx.modelRegistry.find(provider, id))) : undefined;
-			prepared = prepareDelegation(input, delegationsDir(agentDir), { callerSessionId: ctx.sessionManager.getSessionId(), ...(own ? { inherit: own } : {}), ...(template ? { template } : {}) }).input;
+			const delegation = prepareDelegation(input, delegationsDir(agentDir), { callerSessionId: ctx.sessionManager.getSessionId(), ...(own ? { inherit: own } : {}), ...(template ? { template } : {}) });
+			prepared = delegation.input;
+			if (delegation.spec) specs.set(event.toolCallId, delegation.spec.id);
 		} catch (error) {
 			return { block: true, reason: error instanceof Error ? error.message : String(error) };
 		}
@@ -70,4 +76,26 @@ export function extendDelegateTool(pi: ExtensionAPI, agentDir: string, specOf: (
 		for (const key of Object.keys(input)) delete input[key];
 		Object.assign(input, prepared);
 	});
+	pi.on("tool_result", (event) => {
+		const id = specs.get(event.toolCallId);
+		if (id === undefined) return;
+		specs.delete(event.toolCallId);
+		const threadId = childThreadOf(event.content);
+		const spec = readSpec(delegationsDir(agentDir), id);
+		if (threadId && spec) writeSpec(delegationsDir(agentDir), { ...spec, threadId, run: 1 });
+	});
+}
+
+/** The child's thread in t3's delegate_task answer (JSON text), if it names one. */
+export function childThreadOf(content: readonly { type: string; text?: string }[]): string | undefined {
+	for (const block of content) {
+		if (block.type !== "text" || !block.text) continue;
+		try {
+			const value = JSON.parse(block.text) as { childThreadId?: unknown };
+			if (typeof value.childThreadId === "string") return value.childThreadId;
+		} catch {
+			// Not t3's JSON answer.
+		}
+	}
+	return undefined;
 }

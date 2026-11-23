@@ -229,7 +229,12 @@ export interface T3ChildIds {
 	link?: string;
 	/** The run of the latest message. */
 	runId?: string;
+	/** The child's provider instance (t3's `providerInstanceId`): `pi`, or another provider. */
+	provider?: string;
 }
+
+/** Whether a t3 provider instance runs Pi (the default instance `pi`, or a named one `pi-…`). */
+export const isPiInstance = (provider: string) => /^pi($|[-_])/.test(provider);
 
 /** Called while a run waits on something other than its work (a question, an approval); resolves to whether it answered something. */
 export type Waiting = (child: T3Child, signal: AbortSignal) => Promise<boolean>;
@@ -240,6 +245,7 @@ export class T3Child {
 	threadId: string | undefined;
 	link: string | undefined;
 	runId: string | undefined;
+	provider: string | undefined;
 	/** The last run's thread status and t3's summary of it. */
 	status = "";
 	summary: string | undefined;
@@ -262,6 +268,7 @@ export class T3Child {
 		if (this.threadId) ids.threadId = this.threadId;
 		if (this.link) ids.link = this.link;
 		if (this.runId) ids.runId = this.runId;
+		if (this.provider) ids.provider = this.provider;
 		return ids;
 	}
 
@@ -270,6 +277,7 @@ export class T3Child {
 		this.threadId = ids.threadId ?? this.threadId;
 		this.link = ids.link ?? this.link;
 		this.runId = ids.runId ?? this.runId;
+		this.provider = ids.provider ?? this.provider;
 	}
 
 	/**
@@ -299,6 +307,7 @@ export class T3Child {
 			this.threadId = str(task.childThreadId);
 			this.link = str(task.link);
 			this.runId = str(task.childRunId);
+			this.provider = str(task.providerInstanceId);
 			if (!this.taskId || !this.threadId) throw new Error(`t3 delegate_task started no thread: ${JSON.stringify(task).slice(0, 300)}`);
 			started(this.ids);
 			// Cancelled while t3 was starting it.
@@ -347,6 +356,7 @@ export class T3Child {
 		try {
 			const task = await this.t3.call("task_status", { taskId: this.taskId }, signal);
 			this.summary = str(task.summary) ?? str(task.latestTerminalSummary);
+			this.provider = str(task.providerInstanceId) ?? this.provider;
 		} catch {
 			// Only bookkeeping: the child's own report is the result.
 		}
