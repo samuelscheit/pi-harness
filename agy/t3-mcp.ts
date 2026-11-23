@@ -1,0 +1,137 @@
+// A client of T3's MCP endpoint (the `t3-code` server) for agy's `tool` CLI (agy/bin/tool.ts).
+//
+// T3 gives every process of an Antigravity thread's agent its endpoint and authorization
+// (`T3_ACP_MCP_ENDPOINT`, `T3_ACP_MCP_AUTHORIZATION`), as it does for its stdio bridge
+// (t3code apps/server/src/mcp/AcpMcpStdioBridge.ts), whose protocol this follows: streamable HTTP
+// MCP, a session opened by `initialize` and ended by DELETE, answers as JSON or as server-sent events.
+
+export interface McpTool {
+	name: string;
+	description?: string;
+	inputSchema?: Record<string, unknown>;
+}
+
+export interface McpToolResult {
+	content?: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[];
+	structuredContent?: unknown;
+	isError?: boolean;
+}
+
+interface Envelope {
+	jsonrpc?: string;
+	id?: string | number;
+	method?: string;
+	result?: unknown;
+	error?: unknown;
+}
+
+const PROTOCOL_VERSION = "2025-06-18";
+
+/** The JSON-RPC messages of a response body: one JSON value, or the `data:` events of a stream. */
+export function responseMessages(contentType: string | null, body: string): Envelope[] {
+	if (!body.trim()) return [];
+	if (!contentType?.includes("text/event-stream")) {
+		const parsed = JSON.parse(body) as Envelope | Envelope[];
+		return Array.isArray(parsed) ? parsed : [parsed];
+	}
+	const messages: Envelope[] = [];
+	for (const event of body.split(/\r?\n\r?\n/)) {
+		const data = event
+			.split(/\r?\n/)
+			.filter((line) => line.startsWith("data:"))
+			.map((line) => line.slice(5).replace(/^ /, ""))
+			.join("\n");
+		if (data) messages.push(JSON.parse(data) as Envelope);
+	}
+	return messages;
+}
+
+export class T3Mcp {
+	private session: string | null = null;
+	private version: string | null = null;
+	private nextId = 0;
+	private opened: Promise<void> | undefined;
+
+	private readonly endpoint: string;
+	private readonly authorization: string;
+	private readonly fetchImpl: typeof fetch;
+
+	constructor(endpoint: string, authorization: string, fetchImpl: typeof fetch = fetch) {
+		this.endpoint = endpoint;
+		this.authorization = authorization;
+		this.fetchImpl = fetchImpl;
+	}
+
+	/** T3's endpoint of this process's thread, if T3 started it. */
+	static fromEnv(env: NodeJS.ProcessEnv = process.env): T3Mcp | undefined {
+		const endpoint = env.T3_ACP_MCP_ENDPOINT;
+		const authorization = env.T3_ACP_MCP_AUTHORIZATION;
+		return endpoint && authorization ? new T3Mcp(endpoint, authorization) : undefined;
+	}
+
+	private headers(): Record<string, string> {
+		return {
+			accept: "application/json, text/event-stream",
+			authorization: this.authorization,
+			...(this.session ? { "mcp-session-id": this.session } : {}),
+			...(this.version ? { "mcp-protocol-version": this.version } : {}),
+		};
+	}
+
+	private async send(message: Envelope): Promise<Envelope[]> {
+		const response = await this.fetchImpl(this.endpoint, { method: "POST", headers: { "content-type": "application/json", ...this.headers() }, body: JSON.stringify(message) });
+		this.session = response.headers.get("mcp-session-id") ?? this.session;
+		const body = await response.text();
+		if (!response.ok) throw new Error(`T3's MCP endpoint answered HTTP ${response.status}${body ? `: ${body.slice(0, 300)}` : ""}`);
+		const replies: Envelope[] = [];
+		for (const envelope of responseMessages(response.headers.get("content-type"), body)) {
+			// A request of the server's own (a ping, a question): nothing here can answer it.
+			if (envelope.id !== undefined && typeof envelope.method === "string") {
+				await this.send({ jsonrpc: "2.0", id: envelope.id, ...(envelope.method === "ping" ? { result: {} } : { error: { code: -32601, message: "not supported by the tool CLI" } }) });
+				continue;
+			}
+			replies.push(envelope);
+		}
+		return replies;
+	}
+
+	private async request(method: string, params: unknown): Promise<unknown> {
+		const id = `agy-tool-${this.nextId++}`;
+		const reply = (await this.send({ jsonrpc: "2.0", id, method, params } as Envelope)).find((envelope) => envelope.id === id);
+		if (!reply) throw new Error(`T3's MCP ${method} gave no answer`);
+		if (reply.error !== undefined) throw new Error(`T3's MCP ${method} failed: ${JSON.stringify(reply.error)}`);
+		return reply.result;
+	}
+
+	private open(): Promise<void> {
+		this.opened ??= (async () => {
+			const result = (await this.request("initialize", { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "pi-harness-agy-tool", version: "0.0.0" } })) as { protocolVersion?: string };
+			this.version = result?.protocolVersion ?? PROTOCOL_VERSION;
+			await this.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+		})();
+		return this.opened;
+	}
+
+	async listTools(): Promise<McpTool[]> {
+		await this.open();
+		const tools: McpTool[] = [];
+		let cursor: string | undefined;
+		do {
+			const page = (await this.request("tools/list", cursor ? { cursor } : {})) as { tools?: McpTool[]; nextCursor?: string };
+			tools.push(...(page.tools ?? []));
+			cursor = page.nextCursor;
+		} while (cursor);
+		return tools;
+	}
+
+	async callTool(name: string, args: Record<string, unknown>): Promise<McpToolResult> {
+		await this.open();
+		return (await this.request("tools/call", { name, arguments: args })) as McpToolResult;
+	}
+
+	/** End the session T3 opened for this client. */
+	async close(): Promise<void> {
+		if (!this.session) return;
+		await this.fetchImpl(this.endpoint, { method: "DELETE", headers: this.headers() }).catch(() => undefined);
+	}
+}

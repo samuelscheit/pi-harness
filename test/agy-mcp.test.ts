@@ -207,6 +207,90 @@ describe("explore over MCP", () => {
 	});
 });
 
+/** Runs agy's `tool` CLI in `cwd` without blocking the event loop (a test server may answer it). */
+function runTool(args: string[], options: { cwd: string; env?: NodeJS.ProcessEnv; input?: string }): Promise<{ code: number | null; stdout: string; stderr: string }> {
+	return new Promise((resolve) => {
+		const child = spawn(process.execPath, [join(HARNESS_ROOT, "agy", "bin", "tool.ts"), ...args], { cwd: options.cwd, env: { ...process.env, ...options.env } });
+		let stdout = "";
+		let stderr = "";
+		child.stdout.on("data", (chunk) => (stdout += chunk));
+		child.stderr.on("data", (chunk) => (stderr += chunk));
+		child.on("close", (code) => resolve({ code, stdout, stderr }));
+		child.stdin.end(options.input ?? "");
+	});
+}
+
+describe("tool CLI: Pi's `tool` for agy shells", () => {
+	test("lists and calls the harness tools with Pi's syntax; unknown tools and bad arguments are usage errors", async () => {
+		// In arm B of the running explore experiment, whose tool arm A lacks.
+		const conversation = Array.from({ length: 50 }, (_, i) => `cli-${i}`).find((id) => hashArm(id, "explore") === "B")!;
+		const env = { PLUGIN_DATA: dataDir, ANTIGRAVITY_CONVERSATION_ID: conversation };
+		const list = await runTool(["--help"], { cwd: repoDir, env });
+		assert.equal(list.code, 0);
+		for (const name of ["edit", "read", "goal", "workflow", "explore", "fix_loop", "note_improvement"]) assert.match(list.stdout, new RegExp(`^  ${name} `, "m"), name);
+		const set = await runTool(["goal", "set", "--objective", "ship it"], { cwd: repoDir, env });
+		assert.equal(set.code, 0, set.stderr);
+		assert.match((await runTool(["goal", "show"], { cwd: repoDir, env })).stdout, /ship it/);
+		writeFileSync(join(repoDir, "x.txt"), "one\ntwo\nthree\n");
+		mkdirSync(join(repoDir, "sub"));
+		assert.equal((await runTool(["read", "../x.txt", "--offset", "2", "--limit", "1"], { cwd: join(repoDir, "sub"), env })).stdout, "two\n", "a path is the shell's, after a cd");
+		const unknown = await runTool(["nope"], { cwd: repoDir, env });
+		assert.deepEqual([unknown.code, /unknown tool "nope"/.test(unknown.stderr)], [2, true]);
+		const bad = await runTool(["goal", "--bogus", "1"], { cwd: repoDir, env });
+		assert.equal(bad.code, 2);
+	});
+
+	test("inside T3 it reaches T3's tools through its MCP endpoint: session, authorization, SSE answers, server requests", async () => {
+		const { createServer } = await import("node:http");
+		const seen: { method: string; rpc?: string; auth?: string; session?: string }[] = [];
+		const server = createServer((req, res) => {
+			let body = "";
+			req.on("data", (chunk) => (body += chunk));
+			req.on("end", () => {
+				const message = body ? (JSON.parse(body) as { id?: string; method?: string; params?: { cursor?: string; arguments?: { text?: string } } }) : {};
+				seen.push({ method: req.method!, ...(message.method ? { rpc: message.method } : {}), auth: req.headers.authorization, session: req.headers["mcp-session-id"] as string | undefined });
+				const sse = (...messages: unknown[]) => {
+					res.writeHead(200, { "content-type": "text/event-stream", "mcp-session-id": "s-1" });
+					res.end(messages.map((m) => `event: message\ndata: ${JSON.stringify(m)}\n\n`).join(""));
+				};
+				if (req.method === "DELETE" || !message.id) return void res.writeHead(202).end();
+				if (message.method === "initialize") return sse({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "t3" } } });
+				if (message.method === "tools/list")
+					return sse({
+						jsonrpc: "2.0",
+						id: message.id,
+						result: message.params?.cursor
+							? { tools: [{ name: "goal", description: "shadowed by the harness's", inputSchema: { type: "object" } }] }
+							: { tools: [{ name: "t3_echo", description: "Echo text.", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } }], nextCursor: "2" },
+					});
+				if (message.method === "tools/call")
+					// A server request (ping) before the answer, as a stream may carry.
+					return sse({ jsonrpc: "2.0", id: "srv-1", method: "ping" }, { jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: `echo: ${message.params?.arguments?.text}` }] } });
+				res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: {} }));
+			});
+		});
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		try {
+			const { port } = server.address() as { port: number };
+			const env = { PLUGIN_DATA: dataDir, T3_ACP_MCP_ENDPOINT: `http://127.0.0.1:${port}/mcp`, T3_ACP_MCP_AUTHORIZATION: "Bearer secret" };
+			const call = await runTool(["t3_echo", "--text", "hi there"], { cwd: repoDir, env });
+			assert.deepEqual([call.code, call.stdout], [0, "echo: hi there\n"], call.stderr);
+			assert.ok(seen.every((r) => r.auth === "Bearer secret"));
+			assert.deepEqual(seen.map((r) => r.rpc ?? r.method), ["initialize", "notifications/initialized", "tools/list", "tools/list", "tools/call", "ping", "DELETE"].map((m) => (m === "ping" ? "POST" : m)), "both pages, the ping answered, the session ended");
+			assert.ok(seen.slice(1).every((r) => r.session === "s-1"));
+			seen.length = 0;
+			// A harness tool never asks T3; the list names T3's tools, a name the harness has stays the harness's.
+			assert.equal((await runTool(["goal", "show"], { cwd: repoDir, env })).code, 0);
+			assert.deepEqual(seen, []);
+			const list = await runTool(["--help"], { cwd: repoDir, env });
+			assert.match(list.stdout, /^ {2}t3_echo +Echo text\.$/m);
+			assert.doesNotMatch(list.stdout, /shadowed/);
+		} finally {
+			server.close();
+		}
+	});
+});
+
 describe("standalone tool CLI", () => {
 	test("tool edit - applies stdin SEARCH/REPLACE blocks and updates own-writes", () => {
 		const target = join(repoDir, "sample.txt");
