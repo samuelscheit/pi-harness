@@ -93,15 +93,41 @@ export interface T3Options {
 	parent?: ParentTurn;
 }
 
-/** t3's data from a tool's outcome: the MCP result's `structuredContent`, else its text as JSON. */
+/** The text blocks of an MCP result envelope (`{ content: [{ type: "text", text }] }`), else undefined. */
+function envelopeText(value: unknown): string | undefined {
+	const content = (value as { content?: unknown } | undefined)?.content;
+	if (!Array.isArray(content)) return undefined;
+	return content.flatMap((block: { type?: string; text?: string }) => (block?.type === "text" && block.text ? [block.text] : [])).join("\n");
+}
+
+/**
+ * t3's data from a tool's outcome: the MCP result's `structuredContent`, else its text as JSON.
+ * t3's bridge may hand back a whole MCP result as the data (structured content or text holding
+ * `{ content: [{ type: "text", text: "<json>" }] }`): such envelopes are unwrapped.
+ */
 export function t3Data(name: string, value: unknown, text: string): T3Data {
 	const structured = (value as { structuredContent?: unknown } | undefined)?.structuredContent;
-	if (structured && typeof structured === "object") return structured as T3Data;
-	try {
-		const parsed: unknown = JSON.parse(text);
-		if (parsed && typeof parsed === "object") return parsed as T3Data;
-	} catch {
-		// Not JSON.
+	let data: unknown = structured && typeof structured === "object" ? structured : undefined;
+	if (data === undefined) {
+		try {
+			data = JSON.parse(text);
+		} catch {
+			// Not JSON.
+		}
+	}
+	for (let depth = 0; depth < 4 && data && typeof data === "object"; depth++) {
+		const inner = envelopeText(data);
+		if (inner === undefined) return ((data as { structuredContent?: unknown }).structuredContent as T3Data | undefined) ?? (data as T3Data);
+		const nested = (data as { structuredContent?: unknown }).structuredContent;
+		if (nested && typeof nested === "object") {
+			data = nested;
+			continue;
+		}
+		try {
+			data = JSON.parse(inner);
+		} catch {
+			break;
+		}
 	}
 	throw new Error(`t3 ${name} returned no data: ${text.slice(0, 300)}`);
 }

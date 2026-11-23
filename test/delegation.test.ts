@@ -144,6 +144,12 @@ describe("spec, marker and state", () => {
 		assert.deepEqual(t3Data("x", { content: [], structuredContent: { a: 1 } }, ""), { a: 1 });
 		assert.deepEqual(t3Data("x", "text", '{"b":2}'), { b: 2 });
 		assert.throws(() => t3Data("delegate_task", "oops", "oops"), /t3 delegate_task returned no data: oops/);
+		const task = { taskId: "node:t", childThreadId: "thread:c" };
+		const envelope = { content: [{ type: "text", text: JSON.stringify(task) }] };
+		assert.deepEqual(t3Data("delegate_task", { structuredContent: envelope }, ""), task, "an envelope as structured content is unwrapped");
+		assert.deepEqual(t3Data("delegate_task", "text", JSON.stringify(envelope)), task, "an envelope as text is unwrapped");
+		assert.deepEqual(t3Data("delegate_task", { structuredContent: { content: [], structuredContent: task } }, ""), task, "a nested structuredContent wins");
+		assert.throws(() => t3Data("delegate_task", "text", JSON.stringify({ content: [{ type: "text", text: "not json" }] })), /returned no data/);
 	});
 });
 
