@@ -142,10 +142,7 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 			name: "goal",
 			description: [
 				"Set, show, or finish this session's goal: an objective to keep working on until it is achieved. Finish it as achieved (its check command, if any, must exit 0) or blocked with a reason, or wait, naming the running background job every remaining step depends on.",
-				// `agy acp` ignores a Stop hook's `continue`, so inside T3 nothing holds the turn.
-				process.env.T3CODE_THREAD_ID
-					? "Nothing holds your turn while it is active: keep working until you can mark it achieved or blocked before you end the turn."
-					: "While active, the Stop hook holds your turn until you do.",
+				"While it is active, ending your turn brings its continuation as your next message, until you do.",
 			].join(" "),
 			inputSchema: {
 				type: "object",

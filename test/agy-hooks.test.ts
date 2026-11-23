@@ -9,7 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { runGoalAction } from "../agy/goal-runtime.ts";
-import { handleHookEvent } from "../agy/hooks/dispatch.ts";
+import { handleHookEvent, queueContinuation } from "../agy/hooks/dispatch.ts";
+import type { T3Mcp } from "../agy/t3-mcp.ts";
 import { loadGoalState, loadOwnWrites, loadRulesSeen, readAgySessionRecords } from "../agy/state.ts";
 
 let dir: string;
@@ -18,7 +19,7 @@ let harnessDir: string;
 let repoDir: string;
 
 // The environment of a T3 session, which this suite may run in, decides whose state hooks keep.
-const T3_ENV = ["T3CODE_THREAD_ID", "AGY_ACP_FORCE_FILE_STORAGE", "ANTIGRAVITY_CONVERSATION_ID", "PI_HARNESS_CONVERSATION_ID", "GEMINI_HOME"];
+const T3_ENV = ["T3CODE_THREAD_ID", "AGY_ACP_FORCE_FILE_STORAGE", "ANTIGRAVITY_CONVERSATION_ID", "PI_HARNESS_CONVERSATION_ID", "GEMINI_HOME", "T3_ACP_MCP_ENDPOINT", "T3_ACP_MCP_AUTHORIZATION"];
 
 beforeEach(() => {
 	for (const key of T3_ENV) delete process.env[key];
@@ -144,6 +145,31 @@ describe("agy lifecycle hooks", () => {
 		assert.equal(own.files.get(fileA)?.changes, 1);
 		const mine = handleHookEvent({ hookEventName: "PreToolUse", conversationId: "acp-2", stepIdx: 5, toolCall: { name: "run_command", args: { CommandLine: "git commit -m mine a.txt", Cwd: repoDir } } }, opts);
 		assert.equal(mine.decision, "allow");
+	});
+
+	test("under T3 an active goal is held at each turn's end by a continuation queued to the thread", async () => {
+		const opts = { dataDir, harnessRoot: harnessDir, now: 1_000 };
+		const turnEnd = { hookEventName: "PostInvocation", invocationNum: 1, conversationId: "acp-goal" };
+		process.env.T3CODE_THREAD_ID = "thread-g";
+		process.env.AGY_ACP_FORCE_FILE_STORAGE = "1";
+		assert.deepEqual(handleHookEvent(turnEnd, opts), {}, "no goal: nothing to hold");
+		await runGoalAction({ action: "set", objective: "Ship the parser" }, { conversationId: "thread-g", cwd: repoDir, dataDir });
+		assert.deepEqual(handleHookEvent(turnEnd, opts), {}, "without T3's endpoint (the agy CLI) Stop holds it");
+		process.env.T3_ACP_MCP_ENDPOINT = "http://127.0.0.1:1/mcp";
+		try {
+			const held = handleHookEvent(turnEnd, opts);
+			assert.match(String(held.continueWith), /Ship the parser/);
+			await runGoalAction({ action: "achieved" }, { conversationId: "thread-g", cwd: repoDir, dataDir });
+			assert.deepEqual(handleHookEvent(turnEnd, opts), {}, "an achieved goal holds nothing");
+		} finally {
+			delete process.env.T3_ACP_MCP_ENDPOINT;
+		}
+		const sent: unknown[] = [];
+		let closed = false;
+		const mcp = { callTool: async (name: string, args: unknown) => (sent.push({ name, args }), { content: [] }), close: async () => void (closed = true) };
+		await queueContinuation("Keep going.", mcp as unknown as T3Mcp, "thread-g");
+		assert.deepEqual(sent, [{ name: "t3_thread_send", args: { threadId: "thread-g", message: "Keep going.", mode: "queue" } }]);
+		assert.ok(closed, "its MCP session ends");
 	});
 
 	test("T3's own helper sessions (no thread) are left alone", () => {

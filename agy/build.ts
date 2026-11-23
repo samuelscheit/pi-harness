@@ -3,16 +3,17 @@
 // Layout written under `<pluginsParentDir>/pi-harness/`:
 //   plugin.json        manifest
 //   rules/AGENTS.md    compiled prompt/AGENTS.md + prompt/rules/*.md (under agy's 24 KB limit)
-//   hooks.json         PreToolUse, PostToolUse, SessionStart, PreInvocation, Stop -> agy/hooks/dispatch.ts
+//   hooks.json         PreToolUse, PostToolUse, SessionStart, PreInvocation, PostInvocation, Stop -> agy/hooks/dispatch.ts
 //   mcp_config.json    pi-harness MCP server + vendor/pi-lens MCP server (with layered config)
 //
 // Inside T3, `agy acp` reads no plugins.json: T3 (apps/server/src/provider/acp/AntigravityPlugins.ts)
-// applies the plugins registered in its profile itself: MCP servers into the session, rules into
-// `systemPrompt.append`, hooks into the profile's `config/hooks.json`. ACP has no SessionStart,
-// ignores injectSteps and a Stop hook's `continue`, and its PostToolUse names no tool; the hooks
-// (agy/hooks/dispatch.ts) record such a session on its first PreInvocation, without experiments,
-// and find a PostToolUse's call by the step PreToolUse saw. State is keyed by the T3 thread
-// (agyConversationId), the one id hooks and the MCP server share there.
+// applies the plugins registered in its profile itself: MCP servers into the session, rules and what
+// SessionStart injects into `systemPrompt.append` (it runs that hook itself), hooks into the
+// profile's `config/hooks.json`. ACP ignores injected steps, runs Stop only when the session closes
+// and names no tool in PostToolUse; so there (agy/hooks/dispatch.ts) an edit completes at the next
+// call, and PostInvocation (once per turn) holds an active goal by queueing its continuation to the
+// thread through T3. State is keyed by the T3 thread (agyConversationId), the one id hooks and the
+// MCP server share there.
 
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -85,6 +86,7 @@ export function buildAgyPlugin(options: BuildAgyPluginOptions = {}): BuildAgyPlu
 				},
 			],
 			PreInvocation: [{ type: "command", command: hookCmd("PreInvocation"), timeout: 15 }],
+			PostInvocation: [{ type: "command", command: hookCmd("PostInvocation"), timeout: 15 }],
 			Stop: [{ type: "command", command: hookCmd("Stop"), timeout: 15 }],
 		},
 	};
