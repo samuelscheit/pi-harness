@@ -7,7 +7,6 @@
 
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { changeEnds, changeStarts, commitRefusal, toolPath } from "../../extensions/bash/commit.ts";
 import { setsidCommands } from "../../extensions/bash/detach.ts";
 import { refusalText } from "../../extensions/bash/commands.ts";
@@ -17,6 +16,7 @@ import { sectionText } from "../../extensions/goal/goal.ts";
 import { agyArms, armBodies, sharedConversationId } from "../experiments.ts";
 import { HARNESS_ROOT, RELEASE } from "../../extensions/lib/repository.ts";
 import { ago, parseObject, str } from "../../extensions/lib/t3-result.ts";
+import { isEntry } from "../entry.ts";
 import { evaluateGoalStop, goalSectionHash } from "../goal-runtime.ts";
 import { T3Mcp } from "../t3-mcp.ts";
 import { compileAgyRules, diffRuleSections } from "../rules.ts";
@@ -493,7 +493,7 @@ async function main(): Promise<void> {
 	process.stdout.write(`${JSON.stringify(result)}\n`);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isEntry(import.meta.url)) {
 	main().catch((error) => {
 		process.stderr.write(`pi-harness agy hook error: ${error instanceof Error ? error.stack || error.message : String(error)}\n`);
 		// Fail open on unexpected internal errors so we never brick the user's agy session.

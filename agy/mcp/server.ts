@@ -15,7 +15,6 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { getAgentDir, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { stringify } from "yaml";
 import { type JsonObject, validateToolArguments } from "@earendil-works/pi-ai";
@@ -36,6 +35,7 @@ import { steerRun } from "../../extensions/workflow/steer.ts";
 import { lockHeld, stopRun } from "../../extensions/workflow/stop.ts";
 import { applyEditBlocks } from "../edit-runtime.ts";
 import { type GoalActionInput, runGoalAction } from "../goal-runtime.ts";
+import { isEntry } from "../entry.ts";
 import { agyArms, sharedConversationId, withheldTools } from "../experiments.ts";
 import { agyConversationId, pluginDataDir } from "../state.ts";
 import { type McpCallResult, type McpServerConfig, type McpToolDefinition, serveStdio } from "./protocol.ts";
@@ -426,6 +426,6 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 	};
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isEntry(import.meta.url)) {
 	serveStdio(createHarnessMcpConfig());
 }

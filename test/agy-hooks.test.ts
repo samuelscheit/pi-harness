@@ -4,7 +4,8 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { HARNESS_ROOT } from "../extensions/lib/repository.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
@@ -170,6 +171,16 @@ describe("agy lifecycle hooks", () => {
 		await queueContinuation("Keep going.", mcp as unknown as T3Mcp, "thread-g");
 		assert.deepEqual(sent, [{ name: "t3_thread_send", args: { threadId: "thread-g", message: "Keep going.", mode: "queue" } }]);
 		assert.ok(closed, "its MCP session ends");
+	});
+
+	test("the dispatcher runs when started through a symlinked release path, as agy starts it", () => {
+		symlinkSync(HARNESS_ROOT, join(dir, "current"));
+		const out = execFileSync(process.execPath, [join(dir, "current", "agy", "hooks", "dispatch.ts"), "--event", "PreToolUse"], {
+			input: JSON.stringify({ conversationId: "link", toolCall: { id: "c", name: "run_command", args: { CommandLine: "git reset --hard", Cwd: repoDir } } }),
+			env: { ...process.env, PLUGIN_DATA: dataDir },
+			encoding: "utf8",
+		});
+		assert.equal(JSON.parse(out).decision, "deny");
 	});
 
 	test("T3's own helper sessions (no thread) are left alone", () => {

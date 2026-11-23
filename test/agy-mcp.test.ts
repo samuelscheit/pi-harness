@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
@@ -110,8 +110,10 @@ describe("pi-harness MCP server", () => {
 		assert.ok(own.files.has(f2));
 	});
 
-	test("stdio JSON-RPC transport responds cleanly without corrupting stdout", async () => {
-		const serverPath = join(HARNESS_ROOT, "agy", "mcp", "server.ts");
+	test("stdio JSON-RPC transport responds cleanly without corrupting stdout, started through a symlinked release path", async () => {
+		// As agy starts it: ~/.pi/agent/harness/current is a symlink to the release.
+		symlinkSync(HARNESS_ROOT, join(dir, "current"));
+		const serverPath = join(dir, "current", "agy", "mcp", "server.ts");
 		const child = spawn(process.execPath, [serverPath], {
 			cwd: repoDir,
 			env: { ...process.env, PLUGIN_DATA: dataDir },
