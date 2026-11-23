@@ -203,6 +203,14 @@
 //   `t3_thread_wait` (2026-11-21). Pi needs no such mark: the harness reports its jobs to t3 as awaited
 //   tasks (background-items) and waits with `goal` `wait`, which also names delegated children. The
 //   bridge no longer registers the tool. Inside the template literal t3 writes out as Pi's extension.
+// - antigravity-plugins (branch feat/antigravity-plugins, "feat(server): Antigravity sessions load the
+//   plugins registered in their profile" and "feat(server): run Antigravity plugins' SessionStart
+//   hooks for ACP sessions"): `agy acp` never reads plugins.json, so T3's Antigravity threads got none
+//   of the pi-harness plugin (rules, MCP tools, hooks). A thread's session now gets its profile's
+//   plugins: their MCP servers, their rules and what their SessionStart hooks inject (experiment arms)
+//   appended to the system prompt, their hooks as the profile's `config/hooks.json`; text generation
+//   stays on when that file holds only those hooks. The installed build also gave the agent no thread
+//   environment (`T3CODE_THREAD_ID`), which main passes; the patch merges it, as main does.
 //
 // Usage: node scripts/patch-t3.ts [path/to/T3 Code.app]   (default: T3 Code (Nightly))
 // Idempotent per patch: one already applied (its marker present) is skipped. The original archive
@@ -232,6 +240,127 @@ export interface Patch {
 	/** [anchor, replacement]: each anchor must occur exactly once when the patch is applied. */
 	edits: [anchor: string, replacement: string][];
 }
+
+const TEXT_GENERATION_GATE = 'const isAntigravityTextGenerationAvailable = fn("isAntigravityTextGenerationAvailable")(function* (profileDirectory) {';
+
+/**
+ * t3code's AntigravityPlugins.ts in the installed bundle's terms: plain synchronous Node (the bundle
+ * imports NodeFS, NodePath and NodeChildProcess), so it needs none of the bundle's minified names.
+ */
+export const ANTIGRAVITY_PLUGINS = String.raw`/** pi-harness (scripts/patch-t3.ts antigravity-plugins): agy acp ignores the profile's plugins.json, so T3 applies its plugins. */
+function piHarnessReadJson(file) {
+	try {
+		return JSON.parse(NodeFS.readFileSync(file, "utf8"));
+	} catch {
+		return void 0;
+	}
+}
+const piHarnessIsRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+function piHarnessAntigravityPlugins(home) {
+	const registry = piHarnessReadJson(NodePath.join(home, "config", "plugins.json"));
+	const entries = piHarnessIsRecord(registry) && Array.isArray(registry.entries) ? registry.entries : [];
+	const directories = [];
+	for (const entry of entries) {
+		if (!piHarnessIsRecord(entry) || typeof entry.path !== "string") continue;
+		const root = NodePath.resolve(home, entry.path);
+		if (NodeFS.existsSync(NodePath.join(root, "plugin.json"))) {
+			directories.push(root);
+			continue;
+		}
+		let children = [];
+		try {
+			children = NodeFS.readdirSync(root).sort();
+		} catch {}
+		for (const child of children) if (NodeFS.existsSync(NodePath.join(root, child, "plugin.json"))) directories.push(NodePath.join(root, child));
+	}
+	const mcpServers = [];
+	const hooks = {};
+	const rules = [];
+	for (const directory of directories) {
+		const config = piHarnessReadJson(NodePath.join(directory, "mcp_config.json"));
+		const servers = piHarnessIsRecord(config) && piHarnessIsRecord(config.mcpServers) ? config.mcpServers : {};
+		for (const [name, server] of Object.entries(servers)) {
+			if (!piHarnessIsRecord(server) || typeof server.command !== "string") continue;
+			mcpServers.push({
+				name,
+				command: server.command,
+				args: Array.isArray(server.args) ? server.args.filter((arg) => typeof arg === "string") : [],
+				env: piHarnessIsRecord(server.env) ? Object.entries(server.env).filter(([, value]) => typeof value === "string").map(([key, value]) => ({ name: key, value })) : []
+			});
+		}
+		const pluginHooks = piHarnessReadJson(NodePath.join(directory, "hooks.json"));
+		if (piHarnessIsRecord(pluginHooks)) Object.assign(hooks, pluginHooks);
+		let files = [];
+		try {
+			files = NodeFS.readdirSync(NodePath.join(directory, "rules")).filter((file) => file.endsWith(".md")).sort();
+		} catch {}
+		for (const file of files) {
+			try {
+				const text = NodeFS.readFileSync(NodePath.join(directory, "rules", file), "utf8").trim();
+				if (text) rules.push(text);
+			} catch {}
+		}
+	}
+	return { mcpServers, hooks, rules: rules.join("\n\n") };
+}
+const piHarnessHooksText = (hooks) => JSON.stringify(hooks) + "\n";
+function piHarnessHooksArePluginHooks(home) {
+	const { hooks } = piHarnessAntigravityPlugins(home);
+	if (Object.keys(hooks).length === 0) return false;
+	try {
+		return NodeFS.readFileSync(NodePath.join(home, "config", "hooks.json"), "utf8") === piHarnessHooksText(hooks);
+	} catch {
+		return false;
+	}
+}
+function piHarnessApplyAntigravityPlugins(home, input, env) {
+	const plugins = piHarnessAntigravityPlugins(home);
+	const hooksFile = NodePath.join(home, "config", "hooks.json");
+	try {
+		if (Object.keys(plugins.hooks).length === 0) NodeFS.rmSync(hooksFile, { force: true });
+		else {
+			const text = piHarnessHooksText(plugins.hooks);
+			let installed;
+			try {
+				installed = NodeFS.readFileSync(hooksFile, "utf8");
+			} catch {}
+			if (installed !== text) {
+				NodeFS.mkdirSync(NodePath.dirname(hooksFile), { recursive: true });
+				const temporary = hooksFile + "." + process.pid + "." + Date.now() + ".tmp";
+				NodeFS.writeFileSync(temporary, text);
+				NodeFS.renameSync(temporary, hooksFile);
+			}
+		}
+	} catch {}
+	const payload = JSON.stringify({ hookEventName: "SessionStart", cwd: input.cwd, workspacePaths: [input.cwd], ...env.T3CODE_THREAD_ID ? { conversationId: env.T3CODE_THREAD_ID } : {} });
+	const injected = [];
+	for (const spec of Object.values(plugins.hooks)) {
+		if (!piHarnessIsRecord(spec) || !Array.isArray(spec.SessionStart)) continue;
+		for (const handler of spec.SessionStart) {
+			if (!piHarnessIsRecord(handler) || (handler.type ?? "command") !== "command" || typeof handler.command !== "string") continue;
+			const seconds = typeof handler.timeout === "number" && handler.timeout > 0 ? handler.timeout : 30;
+			const run = NodeChildProcess.spawnSync("/bin/sh", ["-c", handler.command], { cwd: input.cwd, env, input: payload, timeout: seconds * 1e3, encoding: "utf8" });
+			if (run.status !== 0) continue;
+			let output;
+			try {
+				output = JSON.parse(run.stdout.trim());
+			} catch {
+				continue;
+			}
+			if (piHarnessIsRecord(output) && Array.isArray(output.injectSteps)) for (const step of output.injectSteps) if (piHarnessIsRecord(step) && piHarnessIsRecord(step.systemMessage) && typeof step.systemMessage.systemMessage === "string") injected.push(step.systemMessage.systemMessage);
+		}
+	}
+	const withPlugins = (servers) => servers.length === 0 ? servers : [...servers, ...plugins.mcpServers];
+	const prompt = [input.sessionSystemPromptAppend, plugins.rules, ...injected].filter(Boolean).join("\n\n");
+	return {
+		...input,
+		mcpServers: [...input.mcpServers ?? [], ...plugins.mcpServers],
+		...input.acpMcpServers === void 0 ? {} : { acpMcpServers: withPlugins(input.acpMcpServers) },
+		...input.httpMcpServers === void 0 ? {} : { httpMcpServers: withPlugins(input.httpMcpServers) },
+		...prompt ? { sessionSystemPromptAppend: prompt } : {}
+	};
+}
+`;
 
 /** In order: a later patch's anchors may contain an earlier one's result. */
 export const PATCHES: Patch[] = [
@@ -1416,6 +1545,54 @@ export const PATCHES: Patch[] = [
 			[
 				"    for (const tool of catalog) {\n      const name = tool.name;\n",
 				"    for (const tool of catalog) {\n      const name = tool.name;\n      // Pi has no provider background tasks to mark awaited (t3 implements it for Claude only).\n      if (name === \"t3_background_wait\") continue;\n",
+			],
+		],
+	},
+	{
+		name: "antigravity-plugins",
+		file: 'fn("AntigravityDriver.makeRuntime")',
+		marker: "piHarnessApplyAntigravityPlugins",
+		edits: [
+			[TEXT_GENERATION_GATE, `${ANTIGRAVITY_PLUGINS}${TEXT_GENERATION_GATE}`],
+			[
+				"\t\tconst info = yield* fs.stat(configurationPath);\n",
+				'\t\tif (name === "hooks.json" && piHarnessHooksArePluginHooks(profileDirectory)) continue;\n\t\tconst info = yield* fs.stat(configurationPath);\n',
+			],
+			[
+				[
+					"\t\t\tconst runtime = yield* makeAntigravityAcpRuntime({",
+					"\t\t\t\t...input,",
+					"\t\t\t\truntimeVersion: executable.version,",
+					"\t\t\t\tauthMethod: auth.authMethod,",
+					"\t\t\t\tchildProcessSpawner: spawner,",
+					"\t\t\t\tspawn: buildAntigravityAcpSpawnInput({",
+					"\t\t\t\t\tinstallation: executable,",
+					"\t\t\t\t\tprofile,",
+					"\t\t\t\t\tcwd: input.cwd,",
+					"\t\t\t\t\tbaseEnv: processEnvironment,",
+					"\t\t\t\t\tauth,",
+					"\t\t\t\t\truntimeTempDirectory",
+					"\t\t\t\t})",
+					"\t\t\t}).pipe(provideService(SecureRandom, random));",
+				].join("\n"),
+				[
+					"\t\t\tconst { processEnvironment: threadEnvironment, ...runtimeInput } = input;",
+					"\t\t\tconst piHarnessSpawn = buildAntigravityAcpSpawnInput({",
+					"\t\t\t\tinstallation: executable,",
+					"\t\t\t\tprofile,",
+					"\t\t\t\tcwd: input.cwd,",
+					"\t\t\t\tbaseEnv: threadEnvironment === void 0 ? processEnvironment : { ...processEnvironment, ...threadEnvironment },",
+					"\t\t\t\tauth,",
+					"\t\t\t\truntimeTempDirectory",
+					"\t\t\t});",
+					"\t\t\tconst runtime = yield* makeAntigravityAcpRuntime({",
+					"\t\t\t\t...threadEnvironment?.T3CODE_THREAD_ID === void 0 ? runtimeInput : piHarnessApplyAntigravityPlugins(profileDirectory, runtimeInput, piHarnessSpawn.env ?? {}),",
+					"\t\t\t\truntimeVersion: executable.version,",
+					"\t\t\t\tauthMethod: auth.authMethod,",
+					"\t\t\t\tchildProcessSpawner: spawner,",
+					"\t\t\t\tspawn: piHarnessSpawn",
+					"\t\t\t}).pipe(provideService(SecureRandom, random));",
+				].join("\n"),
 			],
 		],
 	},

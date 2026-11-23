@@ -12,7 +12,11 @@ import { afterEach, beforeEach, describe, test } from "node:test";
 import { Agent, getGlobalDispatcher, setGlobalDispatcher, fetch as undiciFetch } from "undici";
 import { integrity, packedFiles, readFile, readHeader, replaceFiles } from "../scripts/lib/asar.ts";
 import { withHugePs } from "./fixtures/huge-ps.ts";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import {
+	ANTIGRAVITY_PLUGINS,
 	afterPatch,
 	elapsedSeconds,
 	keepPatched,
@@ -181,6 +185,7 @@ const ALL = [
 	"notification-origin",
 	"rollback-registers-thread",
 	"bridge-no-background-wait",
+	"antigravity-plugins",
 ];
 
 describe("patchBundle", () => {
@@ -283,6 +288,44 @@ describe("patchBundle", () => {
 		assert.equal(text, patchBundle(bundle).text);
 		assert.ok(!text.includes("PI_BACKGROUND_WORK_TASK") && !text.includes("pi-background-work"));
 		assert.deepEqual(patchBundle(text).applied, [], "the earlier patches' markers survive it");
+	});
+
+	test("antigravity-plugins: a profile's plugins applied to a thread's session as t3code does it", () => {
+		const root = realpathSync(mkdtempSync(join(tmpdir(), "patch-t3-agy-")));
+		try {
+			const home = join(root, "home");
+			const plugin = join(root, "plugins", "harness");
+			mkdirSync(join(plugin, "rules"), { recursive: true });
+			mkdirSync(join(root, "plugins", "stray"), { recursive: true });
+			mkdirSync(join(home, "config"), { recursive: true });
+			writeFileSync(join(plugin, "plugin.json"), "{}");
+			writeFileSync(join(plugin, "mcp_config.json"), JSON.stringify({ mcpServers: { harness: { command: "node", args: ["s.ts", 1], env: { A: "1", B: 2 } }, remote: { serverUrl: "https://x" } } }));
+			// Echoes the thread and the payload's event as one injected message.
+			const echo = `payload=$(cat); printf '{"injectSteps":[{"systemMessage":{"systemMessage":"%s %s"}}]}' "$T3CODE_THREAD_ID" "$(printf '%s' "$payload" | grep -o SessionStart)"`;
+			const hooks = { harness: { SessionStart: [{ type: "command", command: echo }, { type: "command", command: "exit 1" }, { command: "echo nope" }], PreToolUse: [] } };
+			writeFileSync(join(plugin, "hooks.json"), JSON.stringify(hooks));
+			writeFileSync(join(plugin, "rules", "b.md"), "Rule B.\n");
+			writeFileSync(join(plugin, "rules", "a.md"), "Rule A.\n");
+			writeFileSync(join(home, "config", "plugins.json"), JSON.stringify({ entries: [{ path: join(root, "plugins") }, { path: join(root, "missing") }] }));
+			const api = new Function("NodeFS", "NodePath", "NodeChildProcess", `${ANTIGRAVITY_PLUGINS}\nreturn { piHarnessApplyAntigravityPlugins, piHarnessHooksArePluginHooks };`)(NodeFS, NodePath, NodeChildProcess) as {
+				piHarnessApplyAntigravityPlugins: (home: string, input: Record<string, unknown>, env: Record<string, string | undefined>) => Record<string, unknown>;
+				piHarnessHooksArePluginHooks: (home: string) => boolean;
+			};
+			assert.equal(api.piHarnessHooksArePluginHooks(home), false);
+			const t3 = { name: "t3-code", command: "t3", args: [], env: [] };
+			const applied = api.piHarnessApplyAntigravityPlugins(home, { cwd: root, mcpServers: [t3], httpMcpServers: [], acpMcpServers: [t3], sessionSystemPromptAppend: "PR." }, { PATH: process.env.PATH, T3CODE_THREAD_ID: "thread-9" });
+			const harness = { name: "harness", command: "node", args: ["s.ts"], env: [{ name: "A", value: "1" }] };
+			assert.deepEqual(applied.mcpServers, [t3, harness]);
+			assert.deepEqual(applied.acpMcpServers, [t3, harness]);
+			assert.deepEqual(applied.httpMcpServers, [], "an unused list stays empty, so t3's own server is the one sent");
+			assert.equal(applied.sessionSystemPromptAppend, "PR.\n\nRule A.\n\nRule B.\n\nthread-9 SessionStart");
+			assert.deepEqual(JSON.parse(readFileSync(join(home, "config", "hooks.json"), "utf8")), hooks);
+			assert.equal(api.piHarnessHooksArePluginHooks(home), true, "text generation stays on");
+			writeFileSync(join(home, "config", "hooks.json"), JSON.stringify({ ...hooks, other: {} }));
+			assert.equal(api.piHarnessHooksArePluginHooks(home), false);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 
 	test("refuses a bundle where an anchor is missing or ambiguous, naming the patch", () => {
@@ -1341,7 +1384,7 @@ describe("keeping t3 patched", () => {
 			const original = readFileSync(archive);
 			assert.match(
 				await keepPatched(app, tell),
-				new RegExp(`^patched apps/server/dist/chunk0\\.mjs, apps/server/dist/chunk1\\.mjs, apps/server/dist/chunk2\\.mjs, apps/server/dist/chunk3\\.mjs \\(${ALL.join(", ")};`),
+				new RegExp(`^patched apps/server/dist/chunk0\\.mjs, apps/server/dist/chunk1\\.mjs, apps/server/dist/chunk2\\.mjs, apps/server/dist/chunk3\\.mjs, apps/server/dist/chunk4\\.mjs \\(${ALL.join(", ")};`),
 			);
 			assert.deepEqual(readFileSync(`${archive}.pre-pi-harness`), original);
 			for (const path of Object.keys(chunks)) assert.equal(readFile(archive, path).toString(), patchedChunk(path), path);
@@ -1366,7 +1409,7 @@ describe("keeping t3 patched", () => {
 			const earlier = patchBundle(chunks[adapterChunk]!, chunkPatches[adapterChunk]!.filter((patch) => !fork(patch))).text;
 			writeArchive(archive, { ...chunks, [adapterChunk]: earlier });
 			const original = readFileSync(archive);
-			assert.match(await keepPatched(app, tell), /\(delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, thread-identity-search, background-released, background-released-contract, keyed-lock-contended, background-tasks-from-pi, task-id-resolution, thread-wait-description, thread-wait-report-contract, thread-wait-report;/);
+			assert.match(await keepPatched(app, tell), /\(delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, thread-identity-search, background-released, background-released-contract, keyed-lock-contended, background-tasks-from-pi, task-id-resolution, thread-wait-description, thread-wait-report-contract, thread-wait-report, antigravity-plugins;/);
 			assert.ok(!existsSync(`${archive}.pre-pi-harness`), "an already patched archive is not t3's own");
 			for (const path of Object.keys(chunks)) assert.equal(readFile(archive, path).toString(), patchedChunk(path), path);
 
