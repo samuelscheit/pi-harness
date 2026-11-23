@@ -31,6 +31,7 @@ import { steerRun } from "../../extensions/workflow/steer.ts";
 import { lockHeld, stopRun } from "../../extensions/workflow/stop.ts";
 import { applyEditBlocks } from "../edit-runtime.ts";
 import { type GoalActionInput, runGoalAction } from "../goal-runtime.ts";
+import { agyArms, sharedConversationId, withheldTools } from "../experiments.ts";
 import { agyConversationId, pluginDataDir } from "../state.ts";
 import { type McpCallResult, type McpServerConfig, type McpToolDefinition, serveStdio } from "./protocol.ts";
 
@@ -242,7 +243,12 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 		},
 	];
 
+	// The session's experiment arms (agy/experiments.ts), when the server knows the session.
+	const sessionKey = options.conversationId ?? sharedConversationId();
+	const arms = () => (sessionKey ? agyArms(sessionKey, harnessRoot, true) : []);
+
 	const listTools = (): McpToolDefinition[] => {
+		const withheld = withheldTools(arms());
 		const saved = getSavedWorkflows(defaultCwd);
 		const savedDefs: McpToolDefinition[] = [...saved.values()].map((wf) => ({
 			name: wf.name,
@@ -258,12 +264,14 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 				"Optional working directory for this workflow run.",
 			),
 		}));
-		return [...staticTools, ...savedDefs];
+		return [...staticTools, ...savedDefs].filter((tool) => !withheld.has(tool.name));
 	};
 
 	const callTool = async (name: string, args: Record<string, unknown>): Promise<McpCallResult> => {
 		const cwd = typeof args.cwd === "string" && args.cwd.trim() ? resolve(defaultCwd, args.cwd.trim()) : defaultCwd;
 		const convId = typeof args.conversation_id === "string" && args.conversation_id.trim() ? args.conversation_id.trim() : defaultConvId();
+
+		if (withheldTools(arms()).has(name)) return err(`${name} is not available in this session.`);
 
 		if (name === "note_improvement") {
 			const scope = args.scope === "harness" ? "harness" : args.scope === "project" ? "project" : undefined;

@@ -6,7 +6,7 @@
 // and writes the JSON response to stdout.
 
 import { readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { changeEnds, changeStarts, commitRefusal, toolPath } from "../../extensions/bash/commit.ts";
 import { setsidCommands } from "../../extensions/bash/detach.ts";
@@ -14,7 +14,7 @@ import { refusalText } from "../../extensions/bash/commands.ts";
 import { gitRefusal } from "../../extensions/bash/git.ts";
 import { messageFileRefusal } from "../../extensions/bash/message.ts";
 import { sectionText } from "../../extensions/goal/goal.ts";
-import { hashArm, runningExperiments } from "../../extensions/lib/experiments.ts";
+import { agyArms, armBodies, sharedConversationId } from "../experiments.ts";
 import { HARNESS_ROOT, RELEASE } from "../../extensions/lib/repository.ts";
 import { ago, parseObject, str } from "../../extensions/lib/t3-result.ts";
 import { evaluateGoalStop, goalSectionHash } from "../goal-runtime.ts";
@@ -114,11 +114,10 @@ function readTranscriptStepContent(transcriptPath: string | undefined, stepIdx: 
 }
 
 /**
- * Record the session and seed its rules. The agy CLI calls it on SessionStart, with `experiments`:
- * prompt-body experiments are assigned and arm B's body injected. Under T3 (ACP) there is no
- * SessionStart and injection is unsupported, so the first PreInvocation records it without arms.
- * Experiments with tools never run in agy: its MCP tools are the same in every session, so arm A
- * would have them too.
+ * Record the session with its experiment arms (agy/experiments.ts) and seed its rules. On
+ * SessionStart (run by the agy CLI, or by T3 for `agy acp`) arm B's bodies are injected. A session
+ * without one (a T3 that does not run it) is recorded by its first PreInvocation, without arms:
+ * nothing can deliver their bodies.
  */
 function startSession(payload: HookPayload, dataDir: string, harnessRoot: string, now: number, experiments: boolean): Record<string, unknown> {
 	const key = agyConversationId(payload.conversationId);
@@ -134,24 +133,9 @@ function startSession(payload: HookPayload, dataDir: string, harnessRoot: string
 		dataDir,
 	);
 
-	// Assign prompt-body A/B experiments deterministically from the conversation; settings-only and
-	// tool experiments cannot be enforced in agy, so they are skipped.
-	const running = experiments ? runningExperiments(join(harnessRoot, "prompt", "experiments")) : [];
-	const arms: { experiment: string; arm: "A" | "B"; forced: boolean; assignedAt: number }[] = [];
-	const injectSteps: { systemMessage: { systemMessage: string } }[] = [];
-
-	for (const exp of running) {
-		if (!exp.body || exp.tools.length > 0) continue;
-		const arm = hashArm(key, exp.name);
-		arms.push({ experiment: exp.name, arm, forced: false, assignedAt: now });
-		if (arm === "B") {
-			injectSteps.push({
-				systemMessage: {
-					systemMessage: `[pi-harness experiment: ${exp.name}]\n\n${exp.body}`,
-				},
-			});
-		}
-	}
+	const assigned = experiments ? agyArms(key, harnessRoot, sharedConversationId() !== undefined) : [];
+	const arms = assigned.map(({ experiment, arm }) => ({ experiment: experiment.name, arm, forced: false, assignedAt: now }));
+	const injectSteps = armBodies(assigned).map((systemMessage) => ({ systemMessage: { systemMessage } }));
 
 	recordAgySession(
 		{

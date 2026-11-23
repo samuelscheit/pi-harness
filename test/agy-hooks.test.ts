@@ -87,16 +87,27 @@ describe("agy lifecycle hooks", () => {
 		assert.equal(rec.arms.find((a) => a.experiment === "concise")?.arm, "B");
 	});
 
-	test("SessionStart runs no experiment with tools: agy's MCP tools are the same in every session", () => {
-		writeFileSync(join(harnessDir, "prompt", "experiments", "tooly.md"), ["---", "status: running", "hypothesis: test", "tools: explore", "---", "Ask `explore` first."].join("\n"));
-		for (let i = 0; i < 20; i += 1) {
-			const res = handleHookEvent({ hookEventName: "SessionStart", conversationId: `tooly-${i}`, workspacePaths: [repoDir] }, { dataDir, harnessRoot: harnessDir, now: 1 });
-			assert.deepEqual(res, {});
-		}
-		assert.ok([...readAgySessionRecords(dataDir).values()].every((r) => r.arms.length === 0));
+	test("experiments with tools run only where the MCP server knows the session; settings and restricted ones never", () => {
+		const experiment = (name: string, ...frontmatter: string[]) =>
+			writeFileSync(join(harnessDir, "prompt", "experiments", `${name}.md`), ["---", "status: running", "hypothesis: test", ...frontmatter, "---", `Body of ${name}.`].join("\n"));
+		experiment("tooly", "tools: explore");
+		experiment("tuned", "settings:", "  thinking: high");
+		experiment("delegated-only", "sessions: delegated");
+		experiment("plain");
+		const start = (conversationId: string) => handleHookEvent({ hookEventName: "SessionStart", conversationId, workspacePaths: [repoDir] }, { dataDir, harnessRoot: harnessDir, now: 1 });
+		const armsOf = (id: string) => readAgySessionRecords(dataDir).get(id)!.arms.map((a) => a.experiment).sort();
+		// The agy CLI alone: the server cannot tell sessions apart.
+		start("cli-1");
+		assert.deepEqual(armsOf("cli-1"), ["plain"]);
+		// From a T3 thread both know its id.
+		process.env.T3CODE_THREAD_ID = "thread-x";
+		const res = start("cli-2");
+		assert.deepEqual(armsOf("cli-2"), ["plain", "tooly"]);
+		const bodies = ((res.injectSteps ?? []) as { systemMessage: { systemMessage: string } }[]).map((s) => s.systemMessage.systemMessage);
+		for (const a of readAgySessionRecords(dataDir).get("cli-2")!.arms) assert.equal(bodies.some((b) => b.includes(`Body of ${a.experiment}.`)), a.arm === "B", `${a.experiment} arm ${a.arm}`);
 	});
 
-	test("an ACP (T3) session: recorded on its first PreInvocation without arms, its state kept under the T3 thread", () => {
+	test("an ACP session T3 ran no SessionStart for: recorded on its first PreInvocation without arms, its state kept under the T3 thread", () => {
 		writeFileSync(join(harnessDir, "prompt", "experiments", "concise.md"), ["---", "status: running", "hypothesis: test", "---", "Keep replies extra concise."].join("\n"));
 		process.env.T3CODE_THREAD_ID = "thread-1";
 		process.env.AGY_ACP_FORCE_FILE_STORAGE = "1";
@@ -105,7 +116,7 @@ describe("agy lifecycle hooks", () => {
 		assert.deepEqual(handleHookEvent(payload, { dataDir, harnessRoot: harnessDir, now: 5 }), {});
 		const record = readAgySessionRecords(dataDir).get("acp-session-1");
 		assert.ok(record, "recorded under the Antigravity id, by which metrics find the transcript");
-		assert.deepEqual(record.arms, [], "no experiment: ACP cannot inject its prompt");
+		assert.deepEqual(record.arms, [], "no experiment: nothing delivered its prompt");
 		assert.equal(record.cwd, repoDir);
 		assert.ok(loadRulesSeen("thread-1", dataDir), "its rules state is the thread's");
 		// A second invocation records nothing new.

@@ -11,6 +11,7 @@ import type { JsonObject } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@earendil-works/pi-ai/compat";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { disposeExplorers } from "../extensions/explore/explorer.ts";
+import { hashArm } from "../extensions/lib/experiments.ts";
 import { handleJsonRpc } from "../agy/mcp/protocol.ts";
 import { createHarnessMcpConfig } from "../agy/mcp/server.ts";
 import { loadOwnWrites } from "../agy/state.ts";
@@ -31,7 +32,8 @@ afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("pi-harness MCP server", () => {
 	test("exposes note_improvement, goal, edit_blocks, workflow, and saved workflows like fix_loop", async () => {
-		const config = createHarnessMcpConfig({ cwd: repoDir, dataDir, harnessRoot: HARNESS_ROOT, conversationId: "mcp-1" });
+		// A harness without experiments: none withholds a tool.
+		const config = createHarnessMcpConfig({ cwd: repoDir, dataDir, harnessRoot: dir, conversationId: "mcp-1" });
 		const init = (await handleJsonRpc(config, { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } })) as {
 			result: { serverInfo: { name: string } };
 		};
@@ -148,6 +150,26 @@ describe("pi-harness MCP server", () => {
 	});
 });
 
+describe("experiments over MCP", () => {
+	test("a known session's arm A lacks the experiment's tools; arm B gets them; an unknown session runs no experiment", async () => {
+		const harnessRoot = join(dir, "harness");
+		mkdirSync(join(harnessRoot, "prompt", "experiments"), { recursive: true });
+		writeFileSync(join(harnessRoot, "prompt", "experiments", "explore.md"), ["---", "status: running", "hypothesis: test", "tools: explore", "---", "Ask explore first."].join("\n"));
+		const idIn = (arm: "A" | "B") => Array.from({ length: 50 }, (_, i) => `conv-${i}`).find((id) => hashArm(id, "explore") === arm)!;
+		const session = async (conversationId: string | undefined) => {
+			const config = createHarnessMcpConfig({ cwd: repoDir, dataDir, harnessRoot, ...(conversationId ? { conversationId } : {}) });
+			const list = (await handleJsonRpc(config, { jsonrpc: "2.0", id: 2, method: "tools/list" })) as { result: { tools: { name: string }[] } };
+			const call = (await handleJsonRpc(config, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "explore", arguments: { question: "" } } })) as { result: { content: { text: string }[] } };
+			return { explore: list.result.tools.some((t) => t.name === "explore"), call: call.result.content[0]!.text };
+		};
+		const a = await session(idIn("A"));
+		assert.equal(a.explore, false);
+		assert.match(a.call, /not available in this session/);
+		assert.deepEqual(await session(idIn("B")), { explore: true, call: "explore requires a non-empty `question`." });
+		assert.deepEqual(await session(undefined), { explore: true, call: "explore requires a non-empty `question`." });
+	});
+});
+
 describe("explore over MCP", () => {
 	test("an explorer in the given cwd answers; the ranges come verbatim; it changes files only on request", async () => {
 		const faux = registerFauxProvider({ models: [{ id: "faux-1" }] });
@@ -162,7 +184,7 @@ describe("explore over MCP", () => {
 			const worktree = join(dir, "worktree");
 			mkdirSync(join(worktree, "src"), { recursive: true });
 			writeFileSync(join(worktree, "src", "b.ts"), "export function cost() {\n\treturn 1;\n}\n");
-			const config = createHarnessMcpConfig({ cwd: repoDir, dataDir, agentDir: join(dir, "agent"), harnessRoot: HARNESS_ROOT, conversationId: "mcp-explore", modelRuntime: async () => runtime, exploreModel: "faux/faux-1" });
+			const config = createHarnessMcpConfig({ cwd: repoDir, dataDir, agentDir: join(dir, "agent"), harnessRoot: dir, conversationId: "mcp-explore", modelRuntime: async () => runtime, exploreModel: "faux/faux-1" });
 			const call = (name: string, args: JsonObject) => fauxAssistantMessage([fauxToolCall(name, args)], { stopReason: "toolUse" });
 			faux.setResponses([call("grep", { pattern: "cost", path: "src" }), call("report", { answer: "cost() is in src/b.ts:1.", ranges: "src/b.ts:1-3 definition" })]);
 
