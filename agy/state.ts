@@ -17,6 +17,16 @@ export function pluginDataDir(): string {
 	return process.env.PLUGIN_DATA || process.env.PI_HARNESS_AGY_DATA || join(process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi/agent"), "agy-data");
 }
 
+/**
+ * The key of a conversation's state (own-writes, goal, thread-wait, calls), the same in hooks, the
+ * MCP server and the `tool` CLI. Inside T3 every process the agent starts inherits its thread id
+ * (`T3CODE_THREAD_ID`); the hooks' Antigravity session id never reaches the MCP server there. An
+ * explicit `ANTIGRAVITY_CONVERSATION_ID` wins over a thread id inherited from a T3 terminal.
+ */
+export function agyConversationId(hookConversationId?: string): string {
+	return process.env.ANTIGRAVITY_CONVERSATION_ID || process.env.T3CODE_THREAD_ID || hookConversationId || process.env.PI_HARNESS_CONVERSATION_ID || "default";
+}
+
 /** Safe filename component derived from an arbitrary conversation id. */
 export function safeId(id: string): string {
 	const cleaned = id.replace(/[^a-zA-Z0-9._-]/g, "_");
@@ -205,6 +215,31 @@ export function loadRulesSeen(conversationId: string, dataDir = pluginDataDir())
 
 export function saveRulesSeen(conversationId: string, state: RulesSeenState, dataDir = pluginDataDir()): void {
 	writeJsonAtomic(rulesSeenPath(conversationId, dataDir), state);
+}
+
+// --- Tool calls PreToolUse saw, for PostToolUse: under ACP (T3) its payload has no toolCall ---
+
+export interface SeenCall {
+	name: string;
+	args: Record<string, unknown>;
+}
+
+export const callsPath = (conversationId: string, dataDir = pluginDataDir()) => join(dataDir, "calls", `${safeId(conversationId)}.json`);
+
+export function rememberCall(conversationId: string, stepIdx: number, call: SeenCall, dataDir = pluginDataDir()): void {
+	const calls = readJsonFile<Record<string, SeenCall>>(callsPath(conversationId, dataDir), {});
+	calls[stepIdx] = call;
+	writeJsonAtomic(callsPath(conversationId, dataDir), calls);
+}
+
+/** The call PreToolUse saw at `stepIdx`, removed from the store. */
+export function takeCall(conversationId: string, stepIdx: number, dataDir = pluginDataDir()): SeenCall | undefined {
+	const calls = readJsonFile<Record<string, SeenCall>>(callsPath(conversationId, dataDir), {});
+	const call = calls[stepIdx];
+	if (!call) return undefined;
+	delete calls[stepIdx];
+	writeJsonAtomic(callsPath(conversationId, dataDir), calls);
+	return call;
 }
 
 // --- Session metadata & experiment arm log (for extensions/metrics/agy.ts) ---

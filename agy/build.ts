@@ -5,6 +5,14 @@
 //   rules/AGENTS.md    compiled prompt/AGENTS.md + prompt/rules/*.md (under agy's 24 KB limit)
 //   hooks.json         PreToolUse, PostToolUse, SessionStart, PreInvocation, Stop -> agy/hooks/dispatch.ts
 //   mcp_config.json    pi-harness MCP server + vendor/pi-lens MCP server (with layered config)
+//
+// Inside T3, `agy acp` reads no plugins.json: T3 (apps/server/src/provider/acp/AntigravityPlugins.ts)
+// applies the plugins registered in its profile itself: MCP servers into the session, rules into
+// `systemPrompt.append`, hooks into the profile's `config/hooks.json`. ACP has no SessionStart,
+// ignores injectSteps and a Stop hook's `continue`, and its PostToolUse names no tool; the hooks
+// (agy/hooks/dispatch.ts) record such a session on its first PreInvocation, without experiments,
+// and find a PostToolUse's call by the step PreToolUse saw. State is keyed by the T3 thread
+// (agyConversationId), the one id hooks and the MCP server share there.
 
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";

@@ -17,20 +17,22 @@ import { sectionText } from "../../extensions/goal/goal.ts";
 import { hashArm, runningExperiments } from "../../extensions/lib/experiments.ts";
 import { HARNESS_ROOT, RELEASE } from "../../extensions/lib/repository.ts";
 import { ago, parseObject, str } from "../../extensions/lib/t3-result.ts";
-import { hasSettings } from "../../extensions/lib/variants.ts";
 import { evaluateGoalStop, goalSectionHash } from "../goal-runtime.ts";
 import { compileAgyRules, diffRuleSections } from "../rules.ts";
 import {
+	agyConversationId,
 	loadGoalState,
 	loadOwnWrites,
 	loadRulesSeen,
 	loadThreadWaitState,
 	pluginDataDir,
 	recordAgySession,
+	rememberCall,
 	saveGoalState,
 	saveOwnWrites,
 	saveRulesSeen,
 	saveThreadWaitState,
+	takeCall,
 } from "../state.ts";
 
 export interface HookPayload {
@@ -111,13 +113,20 @@ function readTranscriptStepContent(transcriptPath: string | undefined, stepIdx: 
 	return undefined;
 }
 
-function handleSessionStart(payload: HookPayload, dataDir: string, harnessRoot: string, now: number): Record<string, unknown> {
-	const conversationId = payload.conversationId ?? "default";
+/**
+ * Record the session and seed its rules. The agy CLI calls it on SessionStart, with `experiments`:
+ * prompt-body experiments are assigned and arm B's body injected. Under T3 (ACP) there is no
+ * SessionStart and injection is unsupported, so the first PreInvocation records it without arms.
+ * Experiments with tools never run in agy: its MCP tools are the same in every session, so arm A
+ * would have them too.
+ */
+function startSession(payload: HookPayload, dataDir: string, harnessRoot: string, now: number, experiments: boolean): Record<string, unknown> {
+	const key = agyConversationId(payload.conversationId);
 	const cwd = payload.cwd || payload.workspacePaths?.[0] || process.cwd();
 	const compiled = compileAgyRules(harnessRoot);
 
 	saveRulesSeen(
-		conversationId,
+		key,
 		{
 			hash: compiled.hash,
 			sections: Object.fromEntries(compiled.sections.map((s) => [s.name, s.hash])),
@@ -125,15 +134,15 @@ function handleSessionStart(payload: HookPayload, dataDir: string, harnessRoot: 
 		dataDir,
 	);
 
-	// Assign prompt-body A/B experiments deterministically from conversationId.
-	// Settings-only experiments cannot be enforced by agy hooks, so skip them.
-	const running = runningExperiments(join(harnessRoot, "prompt", "experiments"));
+	// Assign prompt-body A/B experiments deterministically from the conversation; settings-only and
+	// tool experiments cannot be enforced in agy, so they are skipped.
+	const running = experiments ? runningExperiments(join(harnessRoot, "prompt", "experiments")) : [];
 	const arms: { experiment: string; arm: "A" | "B"; forced: boolean; assignedAt: number }[] = [];
 	const injectSteps: { systemMessage: { systemMessage: string } }[] = [];
 
 	for (const exp of running) {
-		if (!exp.body || (hasSettings(exp.settings) && !exp.body)) continue;
-		const arm = hashArm(conversationId, exp.name);
+		if (!exp.body || exp.tools.length > 0) continue;
+		const arm = hashArm(key, exp.name);
 		arms.push({ experiment: exp.name, arm, forced: false, assignedAt: now });
 		if (arm === "B") {
 			injectSteps.push({
@@ -146,7 +155,8 @@ function handleSessionStart(payload: HookPayload, dataDir: string, harnessRoot: 
 
 	recordAgySession(
 		{
-			conversationId,
+			// The Antigravity id: metrics find the transcript by it.
+			conversationId: payload.conversationId ?? key,
 			cwd,
 			workspacePaths: payload.workspacePaths ?? (cwd ? [cwd] : []),
 			...(payload.modelName ? { modelName: payload.modelName } : {}),
@@ -162,12 +172,24 @@ function handleSessionStart(payload: HookPayload, dataDir: string, harnessRoot: 
 	return injectSteps.length > 0 ? { injectSteps } : {};
 }
 
+const callIdOf = (payload: HookPayload, now: number) => payload.toolCall?.id ?? `step-${payload.stepIdx ?? now}`;
+
 function handlePreToolUse(payload: HookPayload, dataDir: string, now: number): Record<string, unknown> {
-	const conversationId = payload.conversationId ?? "default";
+	const result = preToolDecision(payload, dataDir, now);
+	// ACP's PostToolUse names no tool: it finds the call by its step. A denied call gets none.
+	if (result.decision === "allow" && payload.toolCall && payload.toolCall.id === undefined && payload.stepIdx !== undefined) {
+		const args = typeof payload.toolCall.args === "object" && payload.toolCall.args ? payload.toolCall.args : {};
+		rememberCall(agyConversationId(payload.conversationId), payload.stepIdx, { name: payload.toolCall.name ?? "", args }, dataDir);
+	}
+	return result;
+}
+
+function preToolDecision(payload: HookPayload, dataDir: string, now: number): Record<string, unknown> {
+	const conversationId = agyConversationId(payload.conversationId);
 	const cwd = payload.cwd || payload.workspacePaths?.[0] || process.cwd();
 	const rawName = payload.toolCall?.name ?? "";
 	const rawArgs = payload.toolCall?.args && typeof payload.toolCall.args === "object" ? payload.toolCall.args : {};
-	const callId = payload.toolCall?.id ?? `step-${payload.stepIdx ?? now}`;
+	const callId = callIdOf(payload, now);
 
 	// 1. Track own-writes before any file editing/writing tool runs.
 	if (EDIT_TOOLS.has(rawName)) {
@@ -257,9 +279,14 @@ function handlePreToolUse(payload: HookPayload, dataDir: string, now: number): R
 }
 
 function handlePostToolUse(payload: HookPayload, dataDir: string, now: number): Record<string, unknown> {
-	const conversationId = payload.conversationId ?? "default";
-	const rawName = payload.toolCall?.name ?? "";
-	const callId = payload.toolCall?.id ?? `step-${payload.stepIdx ?? now}`;
+	const conversationId = agyConversationId(payload.conversationId);
+	// Under ACP the payload has only the step: the call is the one PreToolUse saw at it, and the
+	// transcript's step numbers are not the hooks', so its last entry is the result.
+	const seen = payload.toolCall === undefined && payload.stepIdx !== undefined ? takeCall(conversationId, payload.stepIdx, dataDir) : undefined;
+	const toolCall = payload.toolCall ?? (seen ? { name: seen.name, args: seen.args } : undefined);
+	const resultStep = seen ? undefined : payload.stepIdx;
+	const rawName = toolCall?.name ?? "";
+	const callId = callIdOf(payload, now);
 	const failed = Boolean(payload.error);
 
 	// 1. Complete own-writes tracking.
@@ -270,7 +297,7 @@ function handlePostToolUse(payload: HookPayload, dataDir: string, now: number): 
 	}
 
 	// 2. Update goal work counter & loop-guard reset for non-goal tool calls.
-	const { name, args } = unwrapTool(payload.toolCall);
+	const { name, args } = unwrapTool(toolCall);
 	if (!isToolNamed(name, "goal")) {
 		const goalState = loadGoalState(conversationId, dataDir);
 		let changed = false;
@@ -283,7 +310,7 @@ function handlePostToolUse(payload: HookPayload, dataDir: string, now: number): 
 
 		// Record delegated children from delegate_task results for both goal wait and thread-wait guard.
 		if (isToolNamed(name, "delegate_task") && !failed) {
-			const content = readTranscriptStepContent(payload.transcriptPath, payload.stepIdx);
+			const content = readTranscriptStepContent(payload.transcriptPath, resultStep);
 			const data = content ? parseObject(content.trim()) : undefined;
 			const taskId = str(data?.taskId);
 			const childThreadId = str(data?.childThreadId) ?? str(data?.threadId);
@@ -314,7 +341,7 @@ function handlePostToolUse(payload: HookPayload, dataDir: string, now: number): 
 	if (isToolNamed(name, "t3_thread_wait")) {
 		const threadId = str(args.threadId);
 		if (threadId && !failed) {
-			const content = readTranscriptStepContent(payload.transcriptPath, payload.stepIdx);
+			const content = readTranscriptStepContent(payload.transcriptPath, resultStep);
 			const data = content ? parseObject(content.trim()) : undefined;
 			if (data?.timedOut === true) {
 				const envId = str(args.environmentId);
@@ -340,8 +367,10 @@ function handlePostToolUse(payload: HookPayload, dataDir: string, now: number): 
 	return {};
 }
 
-function handlePreInvocation(payload: HookPayload, dataDir: string, harnessRoot: string): Record<string, unknown> {
-	const conversationId = payload.conversationId ?? "default";
+function handlePreInvocation(payload: HookPayload, dataDir: string, harnessRoot: string, now: number): Record<string, unknown> {
+	const conversationId = agyConversationId(payload.conversationId);
+	// No SessionStart before it: an ACP (T3) session, recorded now.
+	if (!loadRulesSeen(conversationId, dataDir)) startSession(payload, dataDir, harnessRoot, now, false);
 	const injectSteps: { systemMessage: { systemMessage: string } }[] = [];
 
 	// 1. Active goal injection & blocked-goal reactivation on new user input.
@@ -406,15 +435,23 @@ function handlePreInvocation(payload: HookPayload, dataDir: string, harnessRoot:
 }
 
 function handleStop(payload: HookPayload, dataDir: string, now: number): Record<string, unknown> {
-	const conversationId = payload.conversationId ?? "default";
+	const conversationId = agyConversationId(payload.conversationId);
 	const decision = evaluateGoalStop(conversationId, payload, dataDir, now);
 	return decision.decision === "continue"
 		? { decision: "continue", ...(decision.reason ? { reason: decision.reason } : {}) }
 		: { decision: "allow" };
 }
 
+/**
+ * A session T3 runs for itself (titles, commit messages): T3 starts every `agy acp` with
+ * `AGY_ACP_FORCE_FILE_STORAGE`, and only a thread's session with its thread id. It installs the
+ * plugin hooks for every session in its profile, so they skip these.
+ */
+const t3HelperSession = () => process.env.AGY_ACP_FORCE_FILE_STORAGE === "1" && !process.env.T3CODE_THREAD_ID;
+
 /** Pure entrypoint for all agy hook events (also called directly by unit tests). */
 export function handleHookEvent(payload: HookPayload, options: DispatchOptions = {}): Record<string, unknown> {
+	if (t3HelperSession()) return {};
 	const dataDir = options.dataDir ?? pluginDataDir();
 	const harnessRoot = options.harnessRoot ?? HARNESS_ROOT;
 	const now = options.now ?? Date.now();
@@ -422,13 +459,13 @@ export function handleHookEvent(payload: HookPayload, options: DispatchOptions =
 
 	switch (event) {
 		case "SessionStart":
-			return handleSessionStart(payload, dataDir, harnessRoot, now);
+			return startSession(payload, dataDir, harnessRoot, now, true);
 		case "PreToolUse":
 			return handlePreToolUse(payload, dataDir, now);
 		case "PostToolUse":
 			return handlePostToolUse(payload, dataDir, now);
 		case "PreInvocation":
-			return handlePreInvocation(payload, dataDir, harnessRoot);
+			return handlePreInvocation(payload, dataDir, harnessRoot, now);
 		case "Stop":
 			return handleStop(payload, dataDir, now);
 		default:

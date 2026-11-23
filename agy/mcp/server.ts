@@ -7,6 +7,7 @@
 // - `goal`             (agy/goal-runtime.ts -> extensions/goal/goal.ts)
 // - `edit_blocks`      (agy/edit-runtime.ts -> extensions/bash/edit-blocks.ts)
 // - `workflow`         (extensions/workflow/run.ts, stop.ts, steer.ts, render.ts)
+// - `explore`          (extensions/explore: the same in-process Haiku explorer Pi runs outside t3)
 // - saved workflows    (workflows/*.ts + <repo>/.pi/workflows/*.ts, e.g. fix_loop)
 
 import { readFileSync } from "node:fs";
@@ -16,6 +17,9 @@ import { pathToFileURL } from "node:url";
 import { getAgentDir, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { stringify } from "yaml";
 import { EDIT_BLOCKS_HELP } from "../../extensions/bash/edit-blocks.ts";
+import explore, { DEFAULT_BUDGET, EXPLORE_DESCRIPTION, EXPLORE_PARAMETERS, EXPLORE_TOOL, exploreQuestion, exploreText } from "../../extensions/explore/index.ts";
+import { ask, EXPLORER_MODEL } from "../../extensions/explore/explorer.ts";
+import { selectRanges } from "../../extensions/explore/ranges.ts";
 import { MAX_OBJECTIVE } from "../../extensions/goal/goal.ts";
 import { appendNote, backlogPath, formatNote } from "../../extensions/improvements/index.ts";
 import { HARNESS_ROOT, SOURCE_ROOT } from "../../extensions/lib/repository.ts";
@@ -27,7 +31,7 @@ import { steerRun } from "../../extensions/workflow/steer.ts";
 import { lockHeld, stopRun } from "../../extensions/workflow/stop.ts";
 import { applyEditBlocks } from "../edit-runtime.ts";
 import { type GoalActionInput, runGoalAction } from "../goal-runtime.ts";
-import { pluginDataDir } from "../state.ts";
+import { agyConversationId, pluginDataDir } from "../state.ts";
 import { type McpCallResult, type McpServerConfig, type McpToolDefinition, serveStdio } from "./protocol.ts";
 
 const WORKFLOW_API = readFileSync(new URL("../../extensions/workflow/api.d.ts", import.meta.url), "utf8").split("// ---\n")[1]?.trim() ?? "";
@@ -39,7 +43,15 @@ export interface HarnessMcpOptions {
 	harnessRoot?: string;
 	conversationId?: string;
 	modelRuntime?: () => Promise<ModelRuntime>;
+	/** The explorer's model (tests). */
+	exploreModel?: string;
 }
+
+/** A tool's JSON schema with the optional `cwd` every pi-harness MCP tool takes. */
+const withCwd = (schema: Record<string, unknown>, description: string): Record<string, unknown> => ({
+	...schema,
+	properties: { ...((schema.properties as Record<string, unknown> | undefined) ?? {}), cwd: { type: "string", description } },
+});
 
 const ok = (text: string): McpCallResult => ({ content: [{ type: "text", text }] });
 const err = (text: string): McpCallResult => ({ content: [{ type: "text", text }], isError: true });
@@ -49,7 +61,7 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 	const agentDir = options.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? getAgentDir() ?? join(homedir(), ".pi/agent");
 	const dataDir = options.dataDir ?? pluginDataDir();
 	const harnessRoot = options.harnessRoot ?? SOURCE_ROOT;
-	const defaultConvId = () => options.conversationId ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? process.env.PI_HARNESS_CONVERSATION_ID ?? "default";
+	const defaultConvId = () => options.conversationId ?? agyConversationId();
 
 	let sharedRuntime: Promise<ModelRuntime> | undefined;
 	const getRuntime = options.modelRuntime ?? (() => (sharedRuntime ??= ModelRuntime.create()));
@@ -113,8 +125,13 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 		},
 		{
 			name: "goal",
-			description:
-				"Set, show, or finish this session's goal: an objective the session keeps working on until achieved. While active, the Stop hook holds your turn until you mark it achieved (running its check command, if any, which must exit 0), blocked with a reason, or wait (naming the running background jobs every remaining step depends on).",
+			description: [
+				"Set, show, or finish this session's goal: an objective to keep working on until it is achieved. Finish it as achieved (its check command, if any, must exit 0) or blocked with a reason, or wait, naming the running background job every remaining step depends on.",
+				// `agy acp` ignores a Stop hook's `continue`, so inside T3 nothing holds the turn.
+				process.env.T3CODE_THREAD_ID
+					? "Nothing holds your turn while it is active: keep working until you can mark it achieved or blocked before you end the turn."
+					: "While active, the Stop hook holds your turn until you do.",
+			].join(" "),
 			inputSchema: {
 				type: "object",
 				properties: {
@@ -218,6 +235,11 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 				additionalProperties: false,
 			},
 		},
+		{
+			name: EXPLORE_TOOL,
+			description: EXPLORE_DESCRIPTION,
+			inputSchema: withCwd(JSON.parse(JSON.stringify(EXPLORE_PARAMETERS)), "Directory the explorer works in, e.g. the worktree you work in; defaults to the MCP server cwd."),
+		},
 	];
 
 	const listTools = (): McpToolDefinition[] => {
@@ -225,14 +247,16 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 		const savedDefs: McpToolDefinition[] = [...saved.values()].map((wf) => ({
 			name: wf.name,
 			description: `${wf.meta.description} (saved pi-harness workflow; default budget $${wf.meta.budget})`,
-			inputSchema: {
-				...wf.meta.parameters,
-				properties: {
-					...((wf.meta.parameters.properties as Record<string, unknown> | undefined) ?? {}),
-					cwd: { type: "string", description: "Optional working directory for this workflow run." },
-					budget: { type: "number", description: `Optional USD budget override (default $${wf.meta.budget}).` },
+			inputSchema: withCwd(
+				{
+					...wf.meta.parameters,
+					properties: {
+						...((wf.meta.parameters.properties as Record<string, unknown> | undefined) ?? {}),
+						budget: { type: "number", description: `Optional USD budget override (default $${wf.meta.budget}).` },
+					},
 				},
-			},
+				"Optional working directory for this workflow run.",
+			),
 		}));
 		return [...staticTools, ...savedDefs];
 	};
@@ -303,6 +327,19 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 			const env = await makeRunEnv(cwd);
 			const result = await runWorkflow({ source: code, filename: INLINE_FILE, inline: true }, budget, env);
 			return result.details.ok ? ok(result.text) : err(result.text);
+		}
+
+		if (name === EXPLORE_TOOL) {
+			const question = typeof args.question === "string" ? args.question.trim() : "";
+			if (!question) return err("explore requires a non-empty `question`.");
+			const paths = Array.isArray(args.paths) ? args.paths.filter((p): p is string => typeof p === "string") : undefined;
+			const budget = typeof args.budget_tokens === "number" ? Math.min(60_000, Math.max(500, Math.round(args.budget_tokens))) : DEFAULT_BUDGET;
+			const runtime = await getRuntime();
+			// Explorers of explorers are Pi sessions (depth 1 and below), as in Pi.
+			const nested = (child: Parameters<typeof explore>[0]) => explore(child, { modelRuntime: getRuntime, agentDir, depth: 1, ...(options.exploreModel ? { model: options.exploreModel } : {}) });
+			const { report, turns } = await ask(convId, { cwd, agentDir, runtime, model: options.exploreModel ?? EXPLORER_MODEL, nested }, exploreQuestion(question, paths));
+			// No dedupe of earlier ranges: the server cannot see when Antigravity compacts the conversation.
+			return ok(exploreText(report, turns, selectRanges(cwd, report.ranges, budget, [])));
 		}
 
 		// Saved workflow tool (e.g. fix_loop or project .pi/workflows/<name>.ts).

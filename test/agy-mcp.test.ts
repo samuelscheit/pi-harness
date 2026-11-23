@@ -3,10 +3,14 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
+import type { JsonObject } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@earendil-works/pi-ai/compat";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { disposeExplorers } from "../extensions/explore/explorer.ts";
 import { handleJsonRpc } from "../agy/mcp/protocol.ts";
 import { createHarnessMcpConfig } from "../agy/mcp/server.ts";
 import { loadOwnWrites } from "../agy/state.ts";
@@ -17,7 +21,8 @@ let dataDir: string;
 let repoDir: string;
 
 beforeEach(() => {
-	dir = mkdtempSync(join(tmpdir(), "agy-mcp-"));
+	for (const key of ["T3CODE_THREAD_ID", "AGY_ACP_FORCE_FILE_STORAGE", "ANTIGRAVITY_CONVERSATION_ID", "PI_HARNESS_CONVERSATION_ID"]) delete process.env[key];
+	dir = realpathSync(mkdtempSync(join(tmpdir(), "agy-mcp-")));
 	dataDir = join(dir, "data");
 	repoDir = join(dir, "repo");
 	mkdirSync(repoDir, { recursive: true });
@@ -36,7 +41,7 @@ describe("pi-harness MCP server", () => {
 			result: { tools: { name: string }[] };
 		};
 		const names = list.result.tools.map((t) => t.name);
-		for (const expected of ["note_improvement", "goal", "edit_blocks", "workflow", "fix_loop"]) {
+		for (const expected of ["note_improvement", "goal", "edit_blocks", "workflow", "explore", "fix_loop"]) {
 			assert.ok(names.includes(expected), `expected tool ${expected} in ${names.join(", ")}`);
 		}
 	});
@@ -139,6 +144,43 @@ describe("pi-harness MCP server", () => {
 			assert.equal(pingResp.id, 2);
 		} finally {
 			child.kill();
+		}
+	});
+});
+
+describe("explore over MCP", () => {
+	test("an explorer in the given cwd answers; the ranges come verbatim; it changes files only on request", async () => {
+		const faux = registerFauxProvider({ models: [{ id: "faux-1" }] });
+		try {
+			const runtime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null });
+			runtime.registerProvider("faux", {
+				baseUrl: "http://localhost:0",
+				apiKey: "faux",
+				api: faux.api,
+				models: [{ id: "faux-1", name: "Faux", api: faux.api, reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200_000, maxTokens: 8000 }],
+			});
+			const worktree = join(dir, "worktree");
+			mkdirSync(join(worktree, "src"), { recursive: true });
+			writeFileSync(join(worktree, "src", "b.ts"), "export function cost() {\n\treturn 1;\n}\n");
+			const config = createHarnessMcpConfig({ cwd: repoDir, dataDir, agentDir: join(dir, "agent"), harnessRoot: HARNESS_ROOT, conversationId: "mcp-explore", modelRuntime: async () => runtime, exploreModel: "faux/faux-1" });
+			const call = (name: string, args: JsonObject) => fauxAssistantMessage([fauxToolCall(name, args)], { stopReason: "toolUse" });
+			faux.setResponses([call("grep", { pattern: "cost", path: "src" }), call("report", { answer: "cost() is in src/b.ts:1.", ranges: "src/b.ts:1-3 definition" })]);
+
+			const res = (await handleJsonRpc(config, {
+				jsonrpc: "2.0",
+				id: 9,
+				method: "tools/call",
+				params: { name: "explore", arguments: { question: "Where is cost?", paths: ["src"], cwd: worktree } },
+			})) as { result: { content: { text: string }[]; isError?: boolean } };
+			assert.ok(!res.result.isError, res.result.content[0]?.text);
+			assert.equal(res.result.content[0]!.text, "cost() is in src/b.ts:1.\n\nsrc/b.ts:1-3 (definition)\n```\nexport function cost() {\n\treturn 1;\n}\n```");
+			assert.equal(faux.getPendingResponseCount(), 0);
+
+			const empty = (await handleJsonRpc(config, { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "explore", arguments: { question: "  " } } })) as { result: { isError?: boolean } };
+			assert.equal(empty.result.isError, true);
+		} finally {
+			disposeExplorers("mcp-explore");
+			faux.unregister();
 		}
 	});
 });

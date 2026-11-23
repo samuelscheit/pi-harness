@@ -15,8 +15,9 @@ import { EDIT_BLOCKS_HELP } from "../../extensions/bash/edit-blocks.ts";
 import { appendNote, backlogPath, formatNote } from "../../extensions/improvements/index.ts";
 import { applyEditBlocks } from "../edit-runtime.ts";
 import { type GoalActionInput, runGoalAction } from "../goal-runtime.ts";
+import { agyConversationId } from "../state.ts";
 
-const conversationId = () => process.env.ANTIGRAVITY_CONVERSATION_ID || process.env.PI_HARNESS_CONVERSATION_ID || "default";
+const conversationId = agyConversationId;
 
 async function readStdin(): Promise<string> {
 	const chunks: Buffer[] = [];

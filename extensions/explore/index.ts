@@ -21,8 +21,8 @@ import { callKind } from "../lib/call-kind.ts";
 import { shellEffect } from "../metrics/shell.ts";
 import { delegationsDir, parseMarker, readSpec } from "../workflow/delegation.ts";
 import { contextT3 } from "../workflow/t3.ts";
-import { ask, disposeExplorers, EXPLORER_MODEL } from "./explorer.ts";
-import { renderSelection, type Shown, selectRanges } from "./ranges.ts";
+import { ask, disposeExplorers, EXPLORER_MODEL, type Report } from "./explorer.ts";
+import { renderSelection, type Selection, type Shown, selectRanges } from "./ranges.ts";
 import { askT3, disposeT3Explorers } from "./t3-explorer.ts";
 
 export const EXPLORE_TOOL = "explore";
@@ -30,6 +30,32 @@ export const DEFAULT_BUDGET = 12_000;
 /** Explorer levels below the calling agent: an explorer at this depth has no `explore` of its own. */
 export const MAX_DEPTH = 3;
 export const HINT = `Hint: this is another turn reading code right after one. If more reading follows, ask \`${EXPLORE_TOOL}\` one question instead: a cheap model searches in its own context and returns the answer with the exact code ranges, for one turn of yours.`;
+
+/** The tool's description and parameters, shared by Pi and the agy MCP server (agy/mcp/server.ts). */
+export const EXPLORE_DESCRIPTION = [
+	"Ask a cheap explorer model one question about the code (where something is, how it works, what a change must touch).",
+	"It works in its own context and returns a concise answer plus the exact code ranges you need, read verbatim from the files, under a token budget.",
+	"It has full tools: it can run commands (tests, builds), search the web, change files when you ask for a change (the result lists the files it changed), and ask sub-explorers.",
+	"It remembers earlier questions of this session, so follow-ups are cheap; independent questions can run in parallel.",
+].join(" ");
+
+export const EXPLORE_PARAMETERS = Type.Object({
+	question: Type.String({ description: "One specific question, with what you need it for (e.g. 'Where is the session's cost computed and which callers pass it to the UI? I need to add a currency field.')." }),
+	paths: Type.Optional(Type.Array(Type.String(), { description: "Files or directories to start from, if you know them." })),
+	budget_tokens: Type.Optional(Type.Integer({ minimum: 500, maximum: 60_000, description: `Most tokens of code ranges to return, default ${DEFAULT_BUDGET}.` })),
+});
+
+export const exploreQuestion = (question: string, paths?: readonly string[]) => (paths?.length ? `${question}\n\nStart from: ${paths.join(", ")}` : question);
+
+/** The caller's result text: the explorer's answer (marked when it was stopped), the files it changed, and the selected ranges verbatim. */
+export function exploreText(report: Report, turns: number, selection: Selection): string {
+	const answer = [
+		...(report.truncated ? [`[The explorer was stopped after ${turns} turns without a report; its last words:]`] : []),
+		report.answer,
+		...(report.changed.length ? [`\n[The explorer changed: ${report.changed.join(", ")}]`] : []),
+	].join("\n");
+	return renderSelection(answer, selection);
+}
 
 export interface ExploreOptions {
 	modelRuntime?: () => Promise<ModelRuntime>;
@@ -52,6 +78,9 @@ export interface ExploreDetails {
 	/** Files the explorer changed. */
 	changed: string[];
 }
+
+/** What a selection showed, for the dedupe of later calls. */
+export const shownOf = (selection: Selection): Shown[] => selection.shown.map(({ path, start, end, hash }) => ({ path, start, end, hash }));
 
 // Process state, so a reload (which evaluates the extension anew) keeps the runtime.
 const processState = globalThis as { __harnessExploreRuntime?: Promise<ModelRuntime> };
@@ -107,26 +136,17 @@ export default function explore(pi: ExtensionAPI, options: ExploreOptions = {}) 
 		name: EXPLORE_TOOL,
 		label: "Explore",
 		defaultActive: false,
-		description: [
-			"Ask a cheap explorer model one question about the code (where something is, how it works, what a change must touch).",
-			"It works in its own context and returns a concise answer plus the exact code ranges you need, read verbatim from the files, under a token budget.",
-			"It has full tools: it can run commands (tests, builds), search the web, change files when you ask for a change (the result lists the files it changed), and ask sub-explorers.",
-			"It remembers earlier questions of this session, so follow-ups are cheap; independent questions can run in parallel.",
-		].join(" "),
+		description: EXPLORE_DESCRIPTION,
 		promptSnippet: "Ask a cheap explorer model a question about the code; get the answer and the exact code ranges",
 		promptGuidelines: [
 			`Before reading code yourself, ask \`${EXPLORE_TOOL}\` when finding or understanding it would take more than one read or search: locating code, tracing calls and references, collecting what a change must touch. One specific question per call; ask follow-ups instead of reading on yourself. Read yourself only a single range you already know.`,
 			`The ranges \`${EXPLORE_TOOL}\` returns are the files' exact current text: edit from them directly, without reading them again.`,
 		],
-		parameters: Type.Object({
-			question: Type.String({ description: "One specific question, with what you need it for (e.g. 'Where is the session's cost computed and which callers pass it to the UI? I need to add a currency field.')." }),
-			paths: Type.Optional(Type.Array(Type.String(), { description: "Files or directories to start from, if you know them." })),
-			budget_tokens: Type.Optional(Type.Integer({ minimum: 500, maximum: 60_000, description: `Most tokens of code ranges to return, default ${DEFAULT_BUDGET}.` })),
-		}),
+		parameters: EXPLORE_PARAMETERS,
 		async execute(_callId, params, signal, _onUpdate, ctx) {
 			const session = ctx.sessionManager;
 			const parentSessionFile = session.getSessionFile();
-			const question = params.paths?.length ? `${params.question}\n\nStart from: ${params.paths.join(", ")}` : params.question;
+			const question = exploreQuestion(params.question, params.paths);
 			const depth = depthOf(ctx);
 			const nestedAllowed = depth + 1 < MAX_DEPTH;
 			// Inside t3 the explorer is a t3 child thread the user can watch; else an in-process session.
@@ -155,13 +175,8 @@ export default function explore(pi: ExtensionAPI, options: ExploreOptions = {}) 
 					})();
 			const { report, sessionId, link, turns } = asked;
 			const selection = selectRanges(ctx.cwd, report.ranges, params.budget_tokens ?? DEFAULT_BUDGET, seenRanges(ctx));
-			const details: ExploreDetails = { shown: selection.shown.map(({ path, start, end, hash }) => ({ path, start, end, hash })), childSessions: link ? [sessionId] : [], explorer: asked.explorer, turns, changed: report.changed };
-			const answer = [
-				...(report.truncated ? [`[The explorer was stopped after ${turns} turns without a report; its last words:]`] : []),
-				report.answer,
-				...(report.changed.length ? [`\n[The explorer changed: ${report.changed.join(", ")}]`] : []),
-			].join("\n");
-			return { content: [{ type: "text", text: renderSelection(answer, selection) }], details };
+			const details: ExploreDetails = { shown: shownOf(selection), childSessions: link ? [sessionId] : [], explorer: asked.explorer, turns, changed: report.changed };
+			return { content: [{ type: "text", text: exploreText(report, turns, selection) }], details };
 		},
 	});
 

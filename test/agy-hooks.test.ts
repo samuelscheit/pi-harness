@@ -4,21 +4,25 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { runGoalAction } from "../agy/goal-runtime.ts";
 import { handleHookEvent } from "../agy/hooks/dispatch.ts";
-import { loadGoalState, readAgySessionRecords } from "../agy/state.ts";
+import { callsPath, loadGoalState, loadOwnWrites, loadRulesSeen, readAgySessionRecords } from "../agy/state.ts";
 
 let dir: string;
 let dataDir: string;
 let harnessDir: string;
 let repoDir: string;
 
+// The environment of a T3 session, which this suite may run in, decides whose state hooks keep.
+const T3_ENV = ["T3CODE_THREAD_ID", "AGY_ACP_FORCE_FILE_STORAGE", "ANTIGRAVITY_CONVERSATION_ID", "PI_HARNESS_CONVERSATION_ID"];
+
 beforeEach(() => {
-	dir = mkdtempSync(join(tmpdir(), "agy-hooks-"));
+	for (const key of T3_ENV) delete process.env[key];
+	dir = realpathSync(mkdtempSync(join(tmpdir(), "agy-hooks-")));
 	dataDir = join(dir, "data");
 	harnessDir = join(dir, "harness");
 	repoDir = join(dir, "repo");
@@ -81,6 +85,66 @@ describe("agy lifecycle hooks", () => {
 		assert.equal(rec.cwd, repoDir);
 		assert.equal(rec.modelName, "gemini-4-neon");
 		assert.equal(rec.arms.find((a) => a.experiment === "concise")?.arm, "B");
+	});
+
+	test("SessionStart runs no experiment with tools: agy's MCP tools are the same in every session", () => {
+		writeFileSync(join(harnessDir, "prompt", "experiments", "tooly.md"), ["---", "status: running", "hypothesis: test", "tools: explore", "---", "Ask `explore` first."].join("\n"));
+		for (let i = 0; i < 20; i += 1) {
+			const res = handleHookEvent({ hookEventName: "SessionStart", conversationId: `tooly-${i}`, workspacePaths: [repoDir] }, { dataDir, harnessRoot: harnessDir, now: 1 });
+			assert.deepEqual(res, {});
+		}
+		assert.ok([...readAgySessionRecords(dataDir).values()].every((r) => r.arms.length === 0));
+	});
+
+	test("an ACP (T3) session: recorded on its first PreInvocation without arms, its state kept under the T3 thread", () => {
+		writeFileSync(join(harnessDir, "prompt", "experiments", "concise.md"), ["---", "status: running", "hypothesis: test", "---", "Keep replies extra concise."].join("\n"));
+		process.env.T3CODE_THREAD_ID = "thread-1";
+		process.env.AGY_ACP_FORCE_FILE_STORAGE = "1";
+		// ACP's PreInvocation payload: no SessionStart came before it.
+		const payload = { hookEventName: "PreInvocation", invocationNum: 1, initialNumSteps: 0, conversationId: "acp-session-1", workspacePaths: [repoDir] };
+		assert.deepEqual(handleHookEvent(payload, { dataDir, harnessRoot: harnessDir, now: 5 }), {});
+		const record = readAgySessionRecords(dataDir).get("acp-session-1");
+		assert.ok(record, "recorded under the Antigravity id, by which metrics find the transcript");
+		assert.deepEqual(record.arms, [], "no experiment: ACP cannot inject its prompt");
+		assert.equal(record.cwd, repoDir);
+		assert.ok(loadRulesSeen("thread-1", dataDir), "its rules state is the thread's");
+		// A second invocation records nothing new.
+		handleHookEvent({ ...payload, invocationNum: 2 }, { dataDir, harnessRoot: harnessDir, now: 6 });
+		assert.equal(readAgySessionRecords(dataDir).size, 1);
+	});
+
+	test("an ACP PostToolUse names no tool: the edit PreToolUse saw at its step completes own-writes", () => {
+		initGitRepo(repoDir);
+		process.env.T3CODE_THREAD_ID = "thread-2";
+		process.env.AGY_ACP_FORCE_FILE_STORAGE = "1";
+		const fileA = join(repoDir, "a.txt");
+		const opts = { dataDir, harnessRoot: harnessDir };
+		// ACP payloads: PreToolUse has the call without an id, PostToolUse only the step.
+		handleHookEvent({ hookEventName: "PreToolUse", conversationId: "acp-2", stepIdx: 3, toolCall: { name: "replace_file_content", args: { TargetFile: fileA } } }, opts);
+		writeFileSync(fileA, "agent change\n");
+		handleHookEvent({ hookEventName: "PostToolUse", conversationId: "acp-2", stepIdx: 3, error: "" }, opts);
+		const own = loadOwnWrites("thread-2", dataDir);
+		assert.equal(own.pending.size, 0);
+		assert.equal(own.files.get(fileA)?.changes, 1);
+		const commit = handleHookEvent({ hookEventName: "PreToolUse", conversationId: "acp-2", stepIdx: 4, toolCall: { name: "run_command", args: { CommandLine: "git commit -am mine", Cwd: repoDir } } }, opts);
+		assert.equal(commit.decision, "allow");
+		// A denied call gets no PostToolUse, so it is not remembered.
+		const reset = handleHookEvent({ hookEventName: "PreToolUse", conversationId: "acp-2", stepIdx: 5, toolCall: { name: "run_command", args: { CommandLine: "git reset --hard", Cwd: repoDir } } }, opts);
+		assert.equal(reset.decision, "deny");
+		assert.deepEqual(Object.keys(JSON.parse(readFileSync(callsPath("thread-2", dataDir), "utf8"))), ["4"]);
+		// A step PreToolUse did not see (an unmatched tool) only counts as work.
+		assert.deepEqual(handleHookEvent({ hookEventName: "PostToolUse", conversationId: "acp-2", stepIdx: 9, error: "" }, opts), {});
+	});
+
+	test("T3's own helper sessions (no thread) are left alone", () => {
+		process.env.AGY_ACP_FORCE_FILE_STORAGE = "1";
+		const res = handleHookEvent(
+			{ hookEventName: "PreToolUse", conversationId: "helper", stepIdx: 1, toolCall: { name: "run_command", args: { CommandLine: "git reset --hard", Cwd: repoDir } } },
+			{ dataDir, harnessRoot: harnessDir },
+		);
+		assert.deepEqual(res, {});
+		handleHookEvent({ hookEventName: "PreInvocation", conversationId: "helper", invocationNum: 1 }, { dataDir, harnessRoot: harnessDir });
+		assert.equal(readAgySessionRecords(dataDir).size, 0);
 	});
 
 	test("PreToolUse blocks dangerous git commands, message files, and setsid", () => {
