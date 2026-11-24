@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, test } from "node:test";
 import { runGoalAction } from "../agy/goal-runtime.ts";
 import { handleHookEvent, queueContinuation } from "../agy/hooks/dispatch.ts";
 import type { T3Mcp } from "../agy/t3-mcp.ts";
+import type { AskStatus } from "../extensions/goal/wait.ts";
 import { loadGoalState, loadOwnWrites, loadRulesSeen, readAgySessionRecords } from "../agy/state.ts";
 
 let dir: string;
@@ -171,6 +172,148 @@ describe("agy lifecycle hooks", () => {
 		await queueContinuation("Keep going.", mcp as unknown as T3Mcp, "thread-g");
 		assert.deepEqual(sent, [{ name: "t3_thread_send", args: { threadId: "thread-g", message: "Keep going.", mode: "queue" } }]);
 		assert.ok(closed, "its MCP session ends");
+	});
+
+	describe("goal wait", () => {
+		const NEXT = "Completion wakes this thread, so end your turn. Do not wait on it or poll it.";
+		/** T3's task_status: `node:run` runs (child thread:run), `node:done` completed, `thread:asks` waits on a question. */
+		const t3Status = (asked: string[]): AskStatus => async (taskId) => {
+			asked.push(taskId);
+			const data =
+				taskId === "node:run" || taskId === "thread:run"
+					? { taskId: "node:run", childThreadId: "thread:run", link: "[Fix parser](t3-thread://v2/x/thread:run)", status: "running", workState: "working", next: NEXT }
+					: taskId === "node:done"
+						? { taskId: "node:done", childThreadId: "thread:done", status: "completed", workState: "result_available", summary: "All green." }
+						: taskId === "thread:asks"
+							? { taskId: "node:asks", childThreadId: "thread:asks", status: "running", workState: "working", hasPendingQuestion: true }
+							: undefined;
+			return data ? { isError: false, text: JSON.stringify(data), data } : { isError: true, text: `task_not_found: ${taskId}`, data: undefined };
+		};
+		const pre = (conv: string, name: string, now = 5_000) => handleHookEvent({ hookEventName: "PreToolUse", conversationId: conv, stepIdx: 1, toolCall: { name, args: {} } }, { dataDir, harnessRoot: harnessDir, now });
+
+		test("under T3 an accepted wait lets the turn end until the next turn; T3 is asked about every task a step names", async () => {
+			process.env.T3CODE_THREAD_ID = "thread-w";
+			process.env.T3_ACP_MCP_ENDPOINT = "http://127.0.0.1:1/mcp";
+			const conv = "thread-w";
+			const turnEnd = { hookEventName: "PostInvocation", invocationNum: 1, conversationId: "acp-w" };
+			const opts = { dataDir, harnessRoot: harnessDir, now: 10_000 };
+			try {
+				const asked: string[] = [];
+				const goal = (input: Parameters<typeof runGoalAction>[0]) => runGoalAction(input, { conversationId: conv, cwd: repoDir, dataDir, askStatus: t3Status(asked), underT3: true });
+				await goal({ action: "set", objective: "Ship the parser" });
+				assert.match(String(handleHookEvent(turnEnd, opts).continueWith), /Ship the parser/, "without a wait the goal holds the turn");
+
+				// Note 2: a wait was accepted, yet the turn's end queued "Your goal is still active".
+				const accepted = await goal({ action: "wait", steps: [{ step: "Merge the fix", job: "task node:run" }] });
+				assert.ok(!accepted.isError, accepted.text);
+				assert.match(accepted.text, /"Merge the fix" → task node:run/);
+				assert.match(accepted.text, /T3 says task node:run runs now/);
+				assert.deepEqual(asked, ["node:run"]);
+				assert.match((await goal({ action: "show" })).text, /Waiting this turn on: task node:run/);
+				assert.deepEqual(handleHookEvent(turnEnd, opts), {}, "the accepted wait lets the turn end: no continuation is queued");
+				assert.deepEqual(handleHookEvent(turnEnd, opts), {}, "also when the hook runs twice");
+
+				// The child's completion starts the next turn: the wait is over and the task ended.
+				handleHookEvent({ hookEventName: "PreInvocation", conversationId: "acp-w", lastUserInput: "Delegated task node:run (Fix parser) [completed]: merged" }, opts);
+				const state = loadGoalState(conv, dataDir);
+				assert.equal(state.waiting, undefined);
+				assert.equal(state.delegatedTasks.find((t) => t.taskId === "node:run")?.active, false);
+				assert.doesNotMatch((await goal({ action: "show" })).text, /Waiting/);
+				assert.match(String(handleHookEvent(turnEnd, opts).continueWith), /Ship the parser/, "the woken turn is held again");
+
+				// A step naming the child's thread is resolved to its newest task through T3.
+				asked.length = 0;
+				pre(conv, "run_command");
+				const byThread = await goal({ action: "wait", steps: [{ step: "Review", job: "thread:run" }] });
+				assert.ok(!byThread.isError, byThread.text);
+				assert.deepEqual(asked, ["thread:run"]);
+			} finally {
+				delete process.env.T3_ACP_MCP_ENDPOINT;
+			}
+		});
+
+		test("under T3 a wait on what does not wake the thread is refused with what T3 said", async () => {
+			const asked: string[] = [];
+			const goal = (input: Parameters<typeof runGoalAction>[0]) => runGoalAction(input, { conversationId: "conv-refuse", cwd: repoDir, dataDir, askStatus: t3Status(asked), underT3: true });
+			assert.match((await goal({ action: "wait", steps: [{ step: "x", job: "task node:run" }] })).text, /No active goal/);
+			await goal({ action: "set", objective: "Ship" });
+			const pid = await goal({ action: "wait", steps: [{ step: "Read the test log", job: "pid 4242" }] });
+			assert.equal(pid.isError, true);
+			assert.match(pid.text, /No background job or delegated task is running/);
+			const done = await goal({ action: "wait", steps: [{ step: "Deploy", job: "task node:done" }] });
+			assert.equal(done.isError, true);
+			assert.match(done.text, /node:done does not run, so it will not wake you: its status is completed \(result_available\)\. Its result: All green\./);
+			const asks = await goal({ action: "wait", steps: [{ step: "Deploy", job: "thread:asks" }] });
+			assert.match(asks.text, /waits on your answer to its question/);
+			const mixed = await goal({ action: "wait", steps: [{ step: "Merge", job: "task node:run" }, { step: "Read the log", job: "pid 4242" }] });
+			assert.equal(mixed.isError, true);
+			assert.match(mixed.text, /These steps name no running job: "Read the log" \(pid 4242\)/);
+			assert.match(mixed.text, /the end of a background command does not/);
+			assert.equal(loadGoalState("conv-refuse", dataDir).waiting, undefined, "nothing refused is recorded as a wait");
+			assert.match(String(handleHookEvent({ hookEventName: "Stop", conversationId: "conv-refuse", terminationReason: "NO_TOOL_CALL" }, { dataDir, harnessRoot: harnessDir }).reason), /goal is still active/);
+		});
+
+		test("an idle re-wait needs a reason; only another tool's call counts as work, also under ACP", async () => {
+			const conv = "conv-rewait";
+			const goal = (input: Parameters<typeof runGoalAction>[0]) => runGoalAction(input, { conversationId: conv, cwd: repoDir, dataDir, askStatus: t3Status([]), underT3: true });
+			const wait = (reason?: string) => goal({ action: "wait", steps: [{ step: "Merge", job: "task node:run" }], ...(reason ? { reason } : {}) });
+			await goal({ action: "set", objective: "Ship" });
+			assert.ok(!(await wait()).isError);
+			// ACP: the goal call's own PostToolUse names no tool, and its PreToolUse names the goal tool.
+			handleHookEvent({ hookEventName: "PostToolUse", conversationId: conv, stepIdx: 0, error: "" }, { dataDir, harnessRoot: harnessDir });
+			pre(conv, "mcp_pi-harness_goal");
+			const again = await wait();
+			assert.equal(again.isError, true);
+			assert.match(again.text, /made no tool call since your last wait: waiting again is not progress/);
+			const reasoned = await wait("Everything left needs the merged fix.");
+			assert.ok(!reasoned.isError);
+			assert.match(reasoned.text, /Your reason to wait again: Everything left needs the merged fix\./);
+			pre(conv, "run_command");
+			assert.ok(!(await wait()).isError, "after other work a wait is a new decision");
+		});
+
+		test("in the agy CLI a wait names recorded tasks or agy's background work, which Stop confirms", async () => {
+			const conv = "conv-cli";
+			const transcriptPath = join(dir, "cli-transcript.jsonl");
+			writeFileSync(transcriptPath, `${JSON.stringify({ step_index: 7, content: JSON.stringify({ taskId: "task-1", childThreadId: "child-1", next: NEXT }) })}\n`);
+			handleHookEvent(
+				{ hookEventName: "PostToolUse", conversationId: conv, transcriptPath, stepIdx: 7, toolCall: { id: "d", name: "call_mcp_tool", args: { ServerName: "t3-code", ToolName: "delegate_task", Arguments: { task: "x", title: "Child X" } } } },
+				{ dataDir, harnessRoot: harnessDir, now: 2_000 },
+			);
+			const goal = (input: Parameters<typeof runGoalAction>[0]) => runGoalAction(input, { conversationId: conv, cwd: repoDir, dataDir, underT3: false });
+			const stop = (fullyIdle: boolean) => handleHookEvent({ hookEventName: "Stop", conversationId: conv, terminationReason: "NO_TOOL_CALL", fullyIdle }, { dataDir, harnessRoot: harnessDir, now: 9_000 });
+			await goal({ action: "set", objective: "Ship" });
+			assert.match(String(stop(true).reason), /task task-1: `delegated task: Child X`/, "the continue lists the running task");
+			assert.ok(!(await goal({ action: "wait", steps: [{ step: "Merge", job: "Child X" }] })).isError, "a part of its title names it");
+			assert.equal(stop(true).decision, "allow");
+
+			handleHookEvent({ hookEventName: "PreInvocation", conversationId: conv, lastUserInput: "go on" }, { dataDir, harnessRoot: harnessDir });
+			pre(conv, "run_command");
+			assert.ok(!(await goal({ action: "wait", steps: [{ step: "Read the test log", job: "background task" }] })).isError);
+			assert.equal(stop(false).decision, "allow", "agy runs background work: the wait holds");
+			pre(conv, "run_command");
+			assert.ok(!(await goal({ action: "wait", steps: [{ step: "Read the test log", job: "background task" }] })).isError);
+			const ended = stop(true);
+			assert.equal(ended.decision, "continue", "nothing runs any more: the wait no longer holds");
+			assert.equal(loadGoalState(conv, dataDir).waiting, undefined);
+
+			const unknown = await goal({ action: "wait", steps: [{ step: "Read the log", job: "pid 4242" }] });
+			assert.match(unknown.text, /These steps name no running job[\s\S]*- background task:[\s\S]*`background task`/);
+		});
+
+		test("without a goal, a turn ending while agy's background work runs is continued once per user message", () => {
+			const conv = "conv-pending";
+			const opts = { dataDir, harnessRoot: harnessDir };
+			const stop = (fullyIdle: boolean) => handleHookEvent({ hookEventName: "Stop", conversationId: conv, terminationReason: "NO_TOOL_CALL", fullyIdle }, opts);
+			assert.equal(stop(true).decision, "allow");
+			const told = stop(false);
+			assert.equal(told.decision, "continue");
+			assert.match(String(told.reason), /Your turn is about to end while background work runs[\s\S]*Do not end your turn to wait for it/);
+			assert.equal(stop(false).decision, "allow", "told once");
+			handleHookEvent({ hookEventName: "PreInvocation", conversationId: conv, lastUserInput: "next task" }, opts);
+			assert.equal(stop(false).decision, "continue", "a new user message re-arms it");
+			assert.equal(handleHookEvent({ hookEventName: "Stop", conversationId: conv, terminationReason: "USER_CANCELLED", fullyIdle: false }, opts).decision, "allow");
+		});
 	});
 
 	test("the dispatcher runs when started through a symlinked release path, as agy starts it", () => {

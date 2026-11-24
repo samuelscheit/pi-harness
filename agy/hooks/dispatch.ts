@@ -175,6 +175,21 @@ function handlePreToolUse(payload: HookPayload, dataDir: string, now: number): R
 	const rawName = payload.toolCall?.name ?? "";
 	const rawArgs = payload.toolCall?.args && typeof payload.toolCall.args === "object" ? payload.toolCall.args : {};
 	const callId = callIdOf(payload, now);
+	const { name, args } = unwrapTool(payload.toolCall);
+
+	// 0. Count the call as work, unless it is `goal`'s: a wait then tells whether anything was done
+	//    since the last one, and the goal's loop guard starts over. Counted here, as Pi counts at
+	//    the call's start, because under ACP PostToolUse names no tool (a `goal` call there counted
+	//    as work, so a repeated idle wait was never refused).
+	if (payload.toolCall && !isToolNamed(name, "goal")) {
+		const goalState = loadGoalState(conversationId, dataDir);
+		if (goalState.goal?.status === "active" || goalState.work > 0 || goalState.idle > 0) {
+			goalState.work += 1;
+			goalState.idle = 0;
+			goalState.notified = false;
+			saveGoalState(conversationId, goalState, dataDir);
+		}
+	}
 
 	// 1. Track own-writes before any file editing/writing tool runs.
 	if (EDIT_TOOLS.has(rawName)) {
@@ -219,7 +234,6 @@ function handlePreToolUse(payload: HookPayload, dataDir: string, now: number): R
 	}
 
 	// 3. Thread-wait guard against waiting on own delegated children or repeating a timed-out wait.
-	const { name, args } = unwrapTool(payload.toolCall);
 	if (isToolNamed(name, "t3_thread_wait")) {
 		const threadId = str(args.threadId);
 		if (threadId) {
@@ -278,44 +292,32 @@ function handlePostToolUse(payload: HookPayload, dataDir: string, now: number): 
 		saveOwnWrites(conversationId, files, dataDir);
 	}
 
-	// 2. Update goal work counter & loop-guard reset for non-goal tool calls.
+	// 2. Record delegated children from delegate_task results for both goal wait and thread-wait guard
+	//    (the agy CLI: under ACP no tool is named, and a wait asks T3 about the task it names).
 	const { name, args } = unwrapTool(toolCall);
-	if (!isToolNamed(name, "goal")) {
-		const goalState = loadGoalState(conversationId, dataDir);
-		let changed = false;
-		if (goalState.goal?.status === "active" || goalState.work > 0 || goalState.idle > 0) {
-			goalState.work += 1;
-			goalState.idle = 0;
-			goalState.notified = false;
-			changed = true;
-		}
+	if (isToolNamed(name, "delegate_task") && !failed) {
+		const content = readTranscriptStepContent(payload.transcriptPath, payload.stepIdx);
+		const data = content ? parseObject(content.trim()) : undefined;
+		const taskId = str(data?.taskId);
+		const childThreadId = str(data?.childThreadId) ?? str(data?.threadId);
+		const title = str(args.title) ?? /^\[(.+)\]\(/.exec(str(data?.link) ?? "")?.[1];
+		if (taskId) {
+			const goalState = loadGoalState(conversationId, dataDir);
+			const active = str(data?.next) !== undefined;
+			const idx = goalState.delegatedTasks.findIndex((t) => t.taskId === taskId);
+			const entry = { taskId, ...(childThreadId ? { threadId: childThreadId } : {}), ...(title ? { title } : {}), active, startedAt: now };
+			if (idx >= 0) goalState.delegatedTasks[idx] = entry;
+			else goalState.delegatedTasks.push(entry);
+			saveGoalState(conversationId, goalState, dataDir);
 
-		// Record delegated children from delegate_task results for both goal wait and thread-wait guard.
-		if (isToolNamed(name, "delegate_task") && !failed) {
-			const content = readTranscriptStepContent(payload.transcriptPath, payload.stepIdx);
-			const data = content ? parseObject(content.trim()) : undefined;
-			const taskId = str(data?.taskId);
-			const childThreadId = str(data?.childThreadId) ?? str(data?.threadId);
-			const title = str(args.title) ?? /^\[(.+)\]\(/.exec(str(data?.link) ?? "")?.[1];
-			if (taskId) {
-				const active = str(data?.next) !== undefined;
-				const idx = goalState.delegatedTasks.findIndex((t) => t.taskId === taskId);
-				const entry = { taskId, ...(childThreadId ? { threadId: childThreadId } : {}), ...(title ? { title } : {}), active, startedAt: now };
-				if (idx >= 0) goalState.delegatedTasks[idx] = entry;
-				else goalState.delegatedTasks.push(entry);
-				changed = true;
-
-				if (childThreadId) {
-					const tw = loadThreadWaitState(conversationId, dataDir);
-					if (!tw.children.some((c) => c.threadId === childThreadId)) {
-						tw.children.push({ taskId, threadId: childThreadId, ...(title ? { title } : {}) });
-						saveThreadWaitState(conversationId, tw, dataDir);
-					}
+			if (childThreadId) {
+				const tw = loadThreadWaitState(conversationId, dataDir);
+				if (!tw.children.some((c) => c.threadId === childThreadId)) {
+					tw.children.push({ taskId, threadId: childThreadId, ...(title ? { title } : {}) });
+					saveThreadWaitState(conversationId, tw, dataDir);
 				}
 			}
 		}
-
-		if (changed) saveGoalState(conversationId, goalState, dataDir);
 	}
 
 	// 3. Update thread-wait idle re-wait tracker.
@@ -357,10 +359,13 @@ function handlePreInvocation(payload: HookPayload, dataDir: string, harnessRoot:
 
 	// 1. Active goal injection & blocked-goal reactivation on new user input.
 	const goalState = loadGoalState(conversationId, dataDir);
-	let goalChanged = false;
+	// A new turn decides anew: a wait accepted in the last one no longer lets this one end.
+	let goalChanged = goalState.waiting !== undefined;
+	goalState.waiting = undefined;
 	const userInput = payload.lastUserInput?.trim();
 	if (userInput && userInput !== goalState.lastUserInput) {
 		goalState.lastUserInput = userInput;
+		goalState.pendingTold = false;
 		goalChanged = true;
 		if (goalState.goal?.status === "blocked") {
 			goalState.goal = { ...goalState.goal, status: "active", reason: undefined };

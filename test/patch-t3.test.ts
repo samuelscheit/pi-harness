@@ -187,6 +187,8 @@ const ALL = [
 	"bridge-no-background-wait",
 	"antigravity-plugins",
 	"antigravity-no-native-subagents",
+	"followup-held-for-child-work",
+	"followup-held-for-child-work-status",
 ];
 
 describe("patchBundle", () => {
@@ -376,6 +378,149 @@ describe("patchBundle", () => {
 		}
 		assert.deepEqual(after({ agentInfo: { version: "1.4.5" } }, "rules")?.antigravity, { disabledTools: ["invoke_subagent", "run_workflow"], systemPrompt: { append: "rules" } });
 		assert.deepEqual(after({ agentInfo: { version: "1.5.1" } }, "rules")?.antigravity, { disabledTools: ["invoke_subagent", "run_workflow"] }, "the prompt append stays gated to 1.4.5");
+	});
+	// The incident (2026-11-23, phishing_reporter, 01:05:18): the parent's follow-up task F (a t3_thread_send to
+	// its finished child) ran as child run 6, which ended "waiting on the suite and the review" while the
+	// child's review task and its awaited test job still ran; t3 delivered F at once as [completed].
+	test("followup-held-for-child-work: a follow-up task waits on the child's work, runs started meanwhile join it, task_status says it runs", { skip: !existsSync(original) && "t3 not installed" }, () => {
+		const { texts, fileOf, patched } = patchInstalled();
+		const runtimeFile = fileOf(PATCHES.find((patch) => patch.name === "followup-held-for-child-work")!);
+		const serverFile = fileOf(PATCHES.find((patch) => patch.name === "followup-held-for-child-work-status")!);
+		const text = patched.get(runtimeFile)!;
+		const fnSource = (body: string, name: string) => {
+			const start = body.indexOf(`function ${name}(`);
+			return body.slice(start, body.indexOf("\n}\n", start) + 2);
+		};
+		const effect = (value?: unknown) => ({
+			*[Symbol.iterator]() {
+				return value;
+			},
+			pipe() {
+				return this;
+			},
+		});
+		// t3's progress and the patch's rule, run as bundled; t3's predicates as t3code defines them.
+		const active = ["pending", "running", "waiting", "starting", "preparing", "queued"];
+		const { delegatedTaskProgress, followupHeldForChildWork } = new Function(
+			"deps",
+			`with (deps) { ${fnSource(text, "delegatedTaskProgress")}\n${fnSource(text, "followupHeldForChildWork")}\nreturn { delegatedTaskProgress, followupHeldForChildWork }; }`,
+		)({
+			isOrchestrationV2WorkActive: (status: string) => active.includes(status),
+			backgroundWorkHoldsCompletion: (tasks: { kind: string; awaited?: boolean }[]) => tasks.some((task) => task.awaited ?? (task.kind === "subagent" || task.kind === "background_task")),
+			runRanAfter: (a: { ordinal: number }, b: { ordinal: number }) => a.ordinal > b.ordinal,
+		});
+		assert.equal(fnSource(patched.get(serverFile)!, "followupHeldForChildWork"), fnSource(text, "followupHeldForChildWork"), "the MCP service judges with the same rule");
+
+		const parentId = "thread:parent";
+		const childId = "thread:child";
+		const originalId = "node:delegated-task:original";
+		const followupId = "node:delegated-task:thread-send:c51edc87";
+		const run = (ordinal: number, status: string, delegatedTaskId?: string) => ({ id: `run:child:${ordinal}`, ordinal, status, startedAt: "2026-11-23T23:39:30.000Z", ...(delegatedTaskId ? { delegatedTaskId } : {}), providerInstanceId: "pi", providerThreadId: "provider-thread:child", modelSelection: { instanceId: "pi", model: "opus" } });
+		const review = (status: string, delivery = "pending") => ({ id: "node:review", origin: "app_owned", status, completionDelivery: { state: delivery } });
+		const suiteJob = { pendingBackgroundTasks: [{ kind: "command", awaited: true }] };
+		const runs = [run(1, "completed", originalId), run(6, "completed", followupId)];
+		const child = (childRuns: unknown[], subagents: unknown[], providerThreads: unknown[] = []) => ({ runs: childRuns, messages: [], subagents, providerThreads });
+		const held = (records: ReturnType<typeof child>, taskId = followupId) => followupHeldForChildWork(records.runs, delegatedTaskProgress(records), taskId);
+
+		// The rule.
+		assert.equal(delegatedTaskProgress(child(runs, [review("running")])).state, "waiting_for_children");
+		assert.equal(held(child(runs, [review("running")])), true, "its run ended, the child's review runs: held");
+		assert.equal(held(child(runs, [], [suiteJob])), true, "so is one whose child's awaited job runs");
+		assert.equal(held(child(runs, [], [{ pendingBackgroundTasks: [{ kind: "command", awaited: false }] }])), false, "released work holds nothing");
+		assert.equal(held(child(runs, [review("completed", "delivered")])), false, "the child's work settled: its result is final");
+		assert.equal(held(child(runs, [review("completed", "pending")])), true, "a grandchild's result not yet delivered to the child still holds");
+		assert.equal(held(child([...runs, run(7, "running", followupId)], [review("completed", "delivered")])), true, "the child runs again for it (joined): held");
+		assert.equal(held(child([...runs, run(7, "completed", followupId)], [review("completed", "delivered")])), false, "that run ended with the work settled: done");
+		assert.equal(held(child([...runs, run(7, "running", "node:delegated-task:other")], [review("running")])), false, "a run of another task (queued while it ran) ends the hold");
+		assert.equal(held(child([...runs, run(7, "queued")].map((r) => (r.ordinal === 7 ? { ...r, queueHeld: true } : r)), [review("running")])), true, "a held queued run is no work");
+		assert.equal(held(child([run(1, "completed", originalId), run(6, "running", followupId)], [review("running")])), false, "its own run still runs: nothing to hold yet");
+		assert.equal(held(child(runs, [review("running")]), "node:delegated-task:older"), false, "an older task whose run is not the latest is not held");
+
+		// finalizeAppOwnedSubagent, run as bundled: which tasks of the child it finalizes.
+		const finalizeSource = text.slice(text.indexOf('const finalizeAppOwnedSubagent = fn("Orchestrator.finalizeAppOwnedSubagent")'), text.indexOf("\n\t});\n", text.indexOf('const finalizeAppOwnedSubagent = fn("Orchestrator.finalizeAppOwnedSubagent")')) + 4).replace("const finalizeAppOwnedSubagent = ", "");
+		const originalTask = { id: originalId, origin: "app_owned", childThreadId: childId, result: "first report", completionDelivery: { state: "delivered" } };
+		const followupTask = { id: followupId, origin: "app_owned", childThreadId: childId, result: null, completionDelivery: { state: "pending" } };
+		const finalized = (records: ReturnType<typeof child>, tasks: unknown[] = [originalTask, followupTask]) => {
+			const calls: string[] = [];
+			const finalize = new Function("deps", `with (deps) { return ${finalizeSource}; }`)({
+				fn: () => (body: unknown) => body,
+				delegatedTaskProgress,
+				followupHeldForChildWork,
+				projectionStore: {
+					getThreadRecords: (threadId: string) =>
+						effect(threadId === childId ? { ...records, thread: { id: childId, lineage: { relationshipToParent: "subagent", parentThreadId: parentId }, forkedFrom: { type: "node", nodeId: originalId } } } : { subagents: tasks, contextTransfers: [{ type: "subagent_result", sourceThreadId: childId }] }),
+				},
+				finalizeAppOwnedSubagentTask: (_child: unknown, options: { task: { id: string } }) => (calls.push(options.task.id), effect()),
+				runOutcome: (r: { status: string }) => r.status,
+				delegatedTaskTerminalStatus: (status: string) => status,
+			});
+			assert.equal(finalize(childId).next().done, true);
+			return calls;
+		};
+		assert.deepEqual(finalized(child(runs, [review("running")])), [], "the incident: the follow-up is not delivered while the review runs");
+		assert.deepEqual(finalized(child(runs, [], [suiteJob])), [], "nor while the suite runs");
+		assert.deepEqual(finalized(child(runs, [review("completed", "delivered")])), [followupId], "the work settled: delivered");
+		assert.deepEqual(finalized(child([...runs, run(7, "running", "node:delegated-task:other")], [review("running")])), [followupId], "a newer task took over: this one's own result is final");
+		const heldOriginal = { ...originalTask, result: null, completionDelivery: { state: "pending" } };
+		assert.deepEqual(finalized(child([run(1, "completed", originalId)], [review("running")]), [heldOriginal]), [], "the original task is held as before");
+		assert.deepEqual(finalized(child([run(1, "completed", originalId)], []), [heldOriginal]), [originalId]);
+
+		// recordSubagentFollowup, run as bundled: a run started while the follow-up is held joins it.
+		const followupStart = text.indexOf("const recordSubagentFollowup = ");
+		const followupSource = text.slice(followupStart, text.indexOf("\n\t});\n", followupStart) + 4).replace("const recordSubagentFollowup = ", "");
+		const pendingEvents = /yield\* ([\w$]+)\(events\);/.exec(followupSource)![1]!;
+		const isActiveRun = /\.filter\(([\w$]+)\)\.toSorted/.exec(followupSource)![1]!;
+		const mayStartSubagentFollowup = new Function(`${fnSource(text, "mayStartSubagentFollowup")}\nreturn mayStartSubagentFollowup;`)();
+		const wake = run(7, "starting");
+		const followUp = (records: ReturnType<typeof child>, heldTask: Record<string, unknown> | undefined, command: Record<string, unknown> = {}, original: Record<string, unknown> = originalTask) => {
+			const emitted: Record<string, any>[] = [];
+			const record = new Function("deps", `with (deps) { return ${followupSource}; }`)({
+				fnUntraced: (body: unknown) => body,
+				mayStartSubagentFollowup,
+				delegatedTaskProgress,
+				followupHeldForChildWork,
+				[pendingEvents]: () => effect([{ type: "message.updated", payload: { id: "message:7", runId: wake.id, createdAt: "2026-11-24T00:09:23.000Z" } }, { type: "run.created", payload: wake }]),
+				projectionStore: {
+					getThread: () => effect({ id: childId, title: "Chain cases", lineage: { relationshipToParent: "subagent", parentThreadId: parentId }, forkedFrom: { type: "node", nodeId: originalId } }),
+					getThreadRecords: (threadId: string, fields: string[], filter?: { subagentIds?: string[] }) => {
+						if (threadId === childId) return effect(records);
+						if (filter?.subagentIds?.[0] === followupId) return effect({ subagents: heldTask ? [heldTask] : [] });
+						return effect({ runs: [{ id: "run:parent:14", status: "running", ordinal: 14, rootNodeId: "node:14", providerThreadId: "provider-thread:parent" }], subagents: [original], providerTurns: [], attempts: [] });
+					},
+				},
+				mapDispatchError: () => (value: unknown) => value,
+				[isActiveRun]: (r: { status: string }) => ["preparing", "starting", "running"].includes(r.status),
+				latestExecutedRun: (all: unknown[]) => all.at(-1),
+				providerAdapters: { get: () => effect({ driver: "pi" }) },
+				idAllocator: { derive: { delegatedTaskNode: ({ commandId }: { commandId: string }) => `node:delegated-task:${commandId}`, delegatedTaskTurnItem: ({ commandId }: { commandId: string }) => `turn-item:${commandId}` } },
+				providerTurnForRun: () => undefined,
+				nextTurnItemOrdinal: () => effect(1400),
+				emit: () => (event: Record<string, unknown>) => (emitted.push(event), effect()),
+			});
+			// The child's own job woke it: t3 continues it with a provider message, as for the 01:09:23 wake.
+			const continuation = { type: "message.dispatch", commandId: "provider-continuation:message:7", threadId: childId, messageId: "message:7", text: "Background job ended", createdBy: "agent", creationSource: "provider", notification: { source: { kind: "background_task" } }, ...command };
+			assert.equal(record(continuation, []).next().done, true);
+			return emitted;
+		};
+		const joined = followUp(child(runs, [review("running")]), followupTask);
+		assert.deepEqual(joined.map((event) => [event.type, event.payload.id, event.payload.delegatedTaskId]), [["run.updated", wake.id, followupId]], "the wake joins the held follow-up: no new task");
+		assert.equal(followUp(child(runs, [], [suiteJob]), followupTask)[0]!.payload.delegatedTaskId, followupId, "also while only the child's job holds it");
+		const parentSend = followUp(child(runs, [review("running")]), followupTask, { commandId: "command:mcp:s2:thread-send:y", notification: undefined, creationSource: "mcp", senderThreadId: parentId });
+		assert.equal(parentSend[0]!.payload.delegatedTaskId, followupId, "the parent's next message joins it too: t3_thread_send then names that task");
+		const fresh = (emitted: Record<string, any>[]) => emitted.map((event) => event.type);
+		assert.deepEqual(fresh(followUp(child(runs, [review("completed", "delivered")]), followupTask)), ["run.updated", "node.updated", "subagent.updated", "turn-item.updated"], "work settled: a new task, as before");
+		assert.equal(followUp(child(runs, [review("completed", "delivered")]), followupTask)[0]!.payload.delegatedTaskId, "node:delegated-task:provider-continuation:message:7");
+		assert.equal(fresh(followUp(child(runs, [review("running")]), { ...followupTask, result: "done" })).length, 4, "a follow-up with a result takes no runs");
+		assert.equal(fresh(followUp(child(runs, [review("running")]), { ...followupTask, completionDelivery: { state: "disposed" } })).length, 4, "nor one whose delivery was disposed");
+		assert.equal(fresh(followUp(child(runs, [review("running")]), undefined)).length, 4, "nor one t3 does not know as the child's");
+		assert.equal(fresh(followUp(child(runs, [review("running")]), { ...followupTask, childThreadId: "thread:other" })).length, 4);
+		assert.deepEqual(followUp(child([run(1, "completed", originalId)], [review("running")]), followupTask, {}, heldOriginal), [], "the original task held: its runs stay its own, as before");
+
+		// task_status of a held follow-up: waiting_for_children (status running, `next`), not completed.
+		const server = patched.get(serverFile)!;
+		assert.ok(texts.get(serverFile)!.includes('const taskWorkState = childRun?.delegatedTaskId === task.id ? isTerminalTaskStatus(taskStatusForRun(taskResultRun)) ? "result_available" : "working"'));
+		assert.ok(server.includes('const taskWorkState = childRun?.delegatedTaskId === task.id ? followupHeldForChildWork(childControls.runs, progress, task.id) ? progress.state : isTerminalTaskStatus(taskStatusForRun(taskResultRun)) ? "result_available" : "working" : progress.state;'));
+		assert.ok(server.indexOf("const progress = delegatedTaskProgress(childControls);") < server.indexOf("followupHeldForChildWork(childControls.runs, progress, task.id) ? progress.state"), "the progress is computed before it is read");
 	});
 	test("patches t3's installed server bundle into valid JavaScript", { skip: !existsSync(original) && "t3 not installed" }, () => {
 		const { fileOf, patched, applied } = patchInstalled();
@@ -736,10 +881,14 @@ describe("patchBundle", () => {
 				projectionStore: {
 					getThread: () => effect({ id: childId, title: "Werkzeuge", lineage: { relationshipToParent: "subagent", parentThreadId: parentId }, forkedFrom: { type: "node", nodeId: originalId } }),
 					getThreadRecords: (threadId: string) => {
-						assert.equal(threadId, parentId, "the child's run comes from the pending events");
+						// followup-held-for-child-work reads the child's settled work; the new run comes from the pending events.
+						if (threadId === childId) return effect({ runs: [], messages: [], subagents: [], providerThreads: [] });
+						assert.equal(threadId, parentId);
 						return effect({ runs: parentRuns, subagents: [{ id: originalId, origin: "app_owned", childThreadId: childId, threadId: parentId, runId: "run:parent:9", ...original }], providerTurns: [], attempts: [] });
 					},
 				},
+				delegatedTaskProgress: () => ({ state: "working", resultRun: undefined }),
+				followupHeldForChildWork: () => false,
 				mapDispatchError: () => (value: unknown) => value,
 				[isActiveRun]: (run: { status: string }) => ["preparing", "starting", "running"].includes(run.status),
 				latestExecutedRun: (runs: unknown[]) => runs.at(-1),
@@ -1438,7 +1587,7 @@ describe("keeping t3 patched", () => {
 			const earlier = patchBundle(chunks[adapterChunk]!, chunkPatches[adapterChunk]!.filter((patch) => !fork(patch))).text;
 			writeArchive(archive, { ...chunks, [adapterChunk]: earlier });
 			const original = readFileSync(archive);
-			assert.match(await keepPatched(app, tell), /\(delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, thread-identity-search, background-released, background-released-contract, keyed-lock-contended, background-tasks-from-pi, task-id-resolution, thread-wait-description, thread-wait-report-contract, thread-wait-report, antigravity-plugins, antigravity-no-native-subagents;/);
+			assert.match(await keepPatched(app, tell), /\(delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, thread-identity-search, background-released, background-released-contract, keyed-lock-contended, background-tasks-from-pi, task-id-resolution, thread-wait-description, thread-wait-report-contract, thread-wait-report, antigravity-plugins, antigravity-no-native-subagents, followup-held-for-child-work-status;/);
 			assert.ok(!existsSync(`${archive}.pre-pi-harness`), "an already patched archive is not t3's own");
 			for (const path of Object.keys(chunks)) assert.equal(readFile(archive, path).toString(), patchedChunk(path), path);
 

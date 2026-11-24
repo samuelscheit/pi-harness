@@ -11,6 +11,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Arm } from "../extensions/lib/experiments.ts";
 import type { Goal } from "../extensions/goal/goal.ts";
+import type { WaitRecord } from "../extensions/goal/wait.ts";
 
 /** Directory holding all persistent agy harness state. */
 export function pluginDataDir(): string {
@@ -103,13 +104,6 @@ export function saveOwnWrites(conversationId: string, state: SessionFilesLike, d
 
 // --- Goal state (extensions/goal/goal.ts) ---
 
-export interface WaitRecordState {
-	since: number;
-	work: number;
-	nudges: number;
-	nudgeAt: number;
-}
-
 export interface AgyGoalState {
 	goal: Goal | null;
 	/** Transcript token count (input + output) when this goal was set, for incremental spend tracking. */
@@ -118,17 +112,19 @@ export interface AgyGoalState {
 	idle: number;
 	/** Whether the loop guard already stopped forcing for this stretch. */
 	notified: boolean;
-	/** Accepted `wait` job keys for the current turn (cleared on new work or turn resume). */
+	/** The jobs a `wait` accepted this turn names; the next turn (PreInvocation) clears it. */
 	waiting?: string[];
-	/** Count of non-goal tool calls since session start. */
+	/** Tool calls other than `goal` started so far (PreToolUse): a wait compares it to tell whether anything was done since the last one. */
 	work: number;
-	/** Previous wait stretches by job key. */
-	waits: Record<string, WaitRecordState>;
+	/** The jobs waited on, by key: since when it waits on each without other work. */
+	waits: Record<string, WaitRecord>;
+	/** Without a goal, the agent was told once since the user's last message that its turn ends while agy's background work runs. */
+	pendingTold?: boolean;
 	/** Hash of the last goal prompt section injected by PreInvocation. */
 	injectedHash?: string;
 	/** Last `lastUserInput` seen, to detect when the user replied to a blocked goal. */
 	lastUserInput?: string;
-	/** Active delegated tasks seen in this conversation (from delegate_task results). */
+	/** Delegated tasks seen: from delegate_task results (the agy CLI) and from waits T3 confirmed; active until their completion message. */
 	delegatedTasks: { taskId: string; threadId?: string; title?: string; active: boolean; startedAt: number }[];
 }
 

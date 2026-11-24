@@ -13,11 +13,14 @@ import {
 	MAX_OBJECTIVE,
 	overBudget,
 	type PendingJob,
+	pendingText,
 	sectionText,
 	type Spend,
 } from "../extensions/goal/goal.ts";
-import { CHECK_TIMEOUT_MS, MAX_IDLE_CONTINUES } from "../extensions/goal/index.ts";
+import { CHECK_TIMEOUT_MS, MAX_IDLE_CONTINUES, WAIT_NUDGE_MS } from "../extensions/goal/index.ts";
+import { type AskStatus, planWait, statusAnswer } from "../extensions/goal/wait.ts";
 import { runShell } from "../extensions/lib/process.ts";
+import { T3Mcp } from "./t3-mcp.ts";
 import { type AgyGoalState, loadGoalState, pluginDataDir, saveGoalState } from "./state.ts";
 
 const CHECK_TAIL = 4000;
@@ -71,6 +74,10 @@ export interface GoalActionOptions {
 	transcriptPath?: string;
 	dataDir?: string;
 	signal?: AbortSignal;
+	/** How `wait` asks T3 about a delegated task (tests); default T3's MCP endpoint, when inside a T3 thread. */
+	askStatus?: AskStatus;
+	/** Whether the session runs in a T3 thread (tests); default from the environment ({@link underT3}). */
+	underT3?: boolean;
 }
 
 export interface GoalActionResult {
@@ -84,8 +91,10 @@ export async function runGoalAction(input: GoalActionInput, options: GoalActionO
 	const spent = goalSpend(state, options.transcriptPath);
 
 	switch (input.action) {
-		case "show":
-			return { text: describeGoal(state.goal ?? undefined, spent) };
+		case "show": {
+			const waiting = state.goal?.status === "active" && state.waiting?.length ? `\nWaiting this turn on: ${state.waiting.join(", ")}. Ending the turn is fine; the job's end wakes you.` : "";
+			return { text: `${describeGoal(state.goal ?? undefined, spent)}${waiting}` };
+		}
 
 		case "clear":
 			state.goal = null;
@@ -188,43 +197,67 @@ export async function runGoalAction(input: GoalActionInput, options: GoalActionO
 			if (!state.goal || state.goal.status !== "active") {
 				return { text: "No active goal to wait on.", isError: true };
 			}
-			const steps = input.steps ?? [];
-			if (steps.length === 0) {
-				return { text: "action `wait` requires `steps`: each remaining step and the running background job/task it depends on.", isError: true };
-			}
-			const keys: string[] = [];
-			for (const s of steps) {
-				if (!s.step?.trim() || !s.job?.trim()) {
-					return { text: "Each entry in `steps` must have non-empty `step` and `job`.", isError: true };
-				}
-				keys.push(s.job.trim());
-			}
-			const repeated = keys.filter((k) => {
-				const prev = state.waits[k];
-				return prev !== undefined && prev.work === state.work;
-			});
-			if (repeated.length > 0 && !input.reason?.trim()) {
-				return {
-					text: `You already waited on ${repeated.join(", ")} without doing any other tool work since. Either do independent work now, or call \`wait\` with a \`reason\` explaining why nothing else can be done meanwhile.`,
-					isError: true,
-				};
-			}
 			const now = Date.now();
-			for (const k of keys) {
-				const prev = state.waits[k];
-				state.waits[k] = {
-					since: prev && prev.work === state.work ? prev.since : now,
-					work: state.work,
-					nudges: prev && prev.work === state.work ? prev.nudges : 0,
-					nudgeAt: now + 15 * 60_000,
-				};
+			const t3 = options.askStatus === undefined && underT3() ? T3Mcp.fromEnv() : undefined;
+			const ask: AskStatus = options.askStatus ?? (t3 ? async (taskId) => statusAnswer(await t3.callTool("task_status", { taskId })) : async () => undefined);
+			const known = state.delegatedTasks.map(taskJob);
+			const waits = new Map(Object.entries(state.waits));
+			const reason = input.reason?.trim();
+			const plan = await planWait({
+				steps: input.steps ?? [],
+				...(reason ? { reason } : {}),
+				pending: waitablePending(state, options.underT3 ?? underT3()),
+				ended: new Set(state.delegatedTasks.filter((t) => !t.active).map((t) => t.taskId)),
+				known,
+				ask,
+				waits,
+				work: state.work,
+				now,
+				nudgeMs: WAIT_NUDGE_MS,
+				naming: (options.underT3 ?? underT3())
+					? "Name each delegated task as `task <taskId>` or its child's thread id. In T3 only a delegated task's completion wakes an Antigravity thread; the end of a background command does not, so run commands you need in the foreground or delegate them."
+					: "Name each delegated task as `task <taskId>` or its child's thread id, and agy's own background commands or subagents as `background task`.",
+			}).finally(() => t3?.close());
+			if ("error" in plan) return { text: plan.error, isError: true };
+			for (const task of plan.tasks) {
+				const entry = { taskId: task.taskId, ...(task.ids[0] ? { threadId: task.ids[0] } : {}), ...(task.title ? { title: task.title } : {}), active: true, startedAt: now };
+				const idx = state.delegatedTasks.findIndex((t) => t.taskId === task.taskId);
+				if (idx >= 0) state.delegatedTasks[idx] = { ...entry, startedAt: state.delegatedTasks[idx]!.startedAt };
+				else state.delegatedTasks.push(entry);
 			}
-			state.waiting = [...new Set(keys)];
+			state.waits = Object.fromEntries(waits);
+			state.waiting = plan.keys;
 			state.idle = 0;
 			saveGoalState(options.conversationId, state, dataDir);
-			return { text: `Wait accepted for ${state.waiting.join(", ")}. End your turn now; the background job's completion will wake you.` };
+			return {
+				text: `Waiting is fine: every remaining step depends on a running job (${plan.resolved.map((s) => `"${s.step}" → ${s.found.key}`).join("; ")}).${plan.tasks.length ? ` T3 says ${plan.tasks.map((t) => `task ${t.taskId}`).join(", ")} runs now; its completion wakes you.` : ""}${reason && plan.again ? ` Your reason to wait again: ${reason}` : ""} End your turn now: the goal does not hold it, and the job's end wakes you with its result.`,
+			};
 		}
 	}
+}
+
+/** Inside a T3 thread (`agy acp`): T3's MCP endpoint holds the goal's continuation and answers task_status. */
+export const underT3 = (env: NodeJS.ProcessEnv = process.env) => Boolean(env.T3CODE_THREAD_ID && env.T3_ACP_MCP_ENDPOINT);
+
+/** agy's own background work (its background commands, subagents): the Stop hook knows it runs (`fullyIdle: false`). */
+export const AGY_BACKGROUND: PendingJob = { key: "background task", command: "agy background command or subagent", ids: ["background", "background task"] };
+
+const taskJob = (t: AgyGoalState["delegatedTasks"][number]): PendingJob => ({
+	key: `task ${t.taskId}`,
+	command: t.title ? `delegated task: ${t.title}` : "delegated task",
+	ids: [t.taskId, ...(t.threadId ? [t.threadId] : [])],
+	startedAt: t.startedAt,
+});
+
+/**
+ * The jobs a wait may name without asking T3. Under T3 none: its ACP hooks name no tool, so the
+ * conversation's tasks are not recorded as they start and end, and each task a step names is asked
+ * about (`task_status`). In the agy CLI the tasks PostToolUse recorded, and agy's own background
+ * work, which only its Stop hook can confirm.
+ */
+function waitablePending(state: AgyGoalState, t3: boolean): PendingJob[] {
+	if (t3) return [];
+	return [...state.delegatedTasks.filter((t) => t.active).map(taskJob), AGY_BACKGROUND];
 }
 
 export interface StopDecision {
@@ -244,7 +277,14 @@ export function evaluateGoalStop(
 
 	const state = loadGoalState(conversationId, dataDir);
 	const goal = state.goal;
-	if (!goal || goal.status !== "active") return { decision: "allow" };
+	if (!goal || goal.status !== "active") {
+		// Without a goal the turn may end, but not silently while agy's own background work runs: once
+		// per user message the agent is told to go on with what does not depend on it (Pi's pendingText).
+		if (payload.fullyIdle !== false || state.pendingTold) return { decision: "allow" };
+		state.pendingTold = true;
+		saveGoalState(conversationId, state, dataDir);
+		return { decision: "continue", reason: pendingText([AGY_BACKGROUND], now) };
+	}
 
 	const spent = goalSpend(state, payload.transcriptPath);
 	if (overBudget(goal, spent)) {
@@ -255,23 +295,11 @@ export function evaluateGoalStop(
 		return { decision: "continue", reason: budgetLimitText(state.goal, spent) };
 	}
 
-	const activeTasks: PendingJob[] = state.delegatedTasks
-		.filter((t) => t.active)
-		.map((t) => ({
-			key: `task ${t.taskId}`,
-			command: t.title ? `delegated task: ${t.title}` : "delegated task",
-			ids: [t.taskId, ...(t.threadId ? [t.threadId] : [])],
-			startedAt: t.startedAt,
-		}));
-
-	const hasBackground = payload.fullyIdle === false || activeTasks.length > 0;
-
-	if (state.waiting && state.waiting.length > 0 && hasBackground) {
-		// Wait accepted for this turn while background work is still running: allow stop and clear wait for next wakeup.
-		state.waiting = undefined;
-		saveGoalState(conversationId, state, dataDir);
-		return { decision: "allow" };
-	}
+	// A wait accepted this turn holds while every job it names runs: a task until its completion
+	// message, agy's own background work while its Stop hook says so. The next turn decides anew
+	// (PreInvocation clears it), as Pi's next run does.
+	const runs = (key: string) => (key === AGY_BACKGROUND.key ? payload.fullyIdle === false : state.delegatedTasks.some((t) => t.active && `task ${t.taskId}` === key));
+	if (state.waiting && state.waiting.length > 0 && state.waiting.every(runs)) return { decision: "allow" };
 	state.waiting = undefined;
 
 	if (state.idle >= MAX_IDLE_CONTINUES) {
@@ -283,11 +311,6 @@ export function evaluateGoalStop(
 	state.idle += 1;
 	saveGoalState(conversationId, state, dataDir);
 
-	const jobs: PendingJob[] = [
-		...activeTasks,
-		...(payload.fullyIdle === false && activeTasks.length === 0
-			? [{ key: "background task", command: "running agy background command/subagent", ids: ["background"] }]
-			: []),
-	];
+	const jobs: PendingJob[] = [...state.delegatedTasks.filter((t) => t.active).map(taskJob), ...(payload.fullyIdle === false ? [AGY_BACKGROUND] : [])];
 	return { decision: "continue", reason: continueText(goal, spent, jobs, now) };
 }

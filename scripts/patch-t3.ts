@@ -217,6 +217,20 @@
 //   read-only native children instead of T3 threads (2026-11-23, four batches in one thread). Every
 //   session/new, load and resume now sends `disabledTools: ["invoke_subagent", "run_workflow"]`,
 //   which agy applies as a denylist and skips unknown names in, so it is safe on any build.
+// - followup-held-for-child-work, followup-held-for-child-work-status (a follow-up task waits on the
+//   child's own work, as the original task does): t3 holds a child's original task while the child,
+//   its turn over, still waits on its own delegated tasks or awaited background jobs (workState
+//   `waiting_for_children`), but finalized a follow-up task (a `t3_thread_send` to the finished
+//   child, or the continuation t3 starts when the child runs again) the moment its run ended. A
+//   delegated child that ended its turn with "waiting on the suite and the review" was delivered to
+//   its parent as [completed] one second later, the parent's `goal` `wait` then found nothing running
+//   ("No background job or delegated task is running"), and the child's real report came as yet
+//   another task (2026-11-23, phishing_reporter, 01:05:18). Now a follow-up task whose run is the
+//   child's latest result is held while the child waits on its work, `task_status` reports it
+//   running (`waiting_for_children`, with `next`), and a run the child starts meanwhile (woken by
+//   its job or a grandchild, or the parent's next message) joins that task instead of starting a new
+//   one, so the task's result is the child's report once its work settled. Spans the orchestrator
+//   (Pi adapter chunk) and the MCP service.
 //
 // Usage: node scripts/patch-t3.ts [path/to/T3 Code.app]   (default: T3 Code (Nightly))
 // Idempotent per patch: one already applied (its marker present) is skipped. The original archive
@@ -246,6 +260,21 @@ export interface Patch {
 	/** [anchor, replacement]: each anchor must occur exactly once when the patch is applied. */
 	edits: [anchor: string, replacement: string][];
 }
+
+/**
+ * followup-held-for-child-work: whether a follow-up task (not the child's original one) still waits
+ * on the child's work, given the child's runs and `delegatedTaskProgress`. Held while the task's run
+ * is the child's latest result and the child waits on its own delegated tasks or awaited background
+ * work, or runs again only for this task (a run that joined it). A run of another task (a follow-up
+ * queued while this one ran) ends the hold: this task's own result is then final.
+ */
+export const FOLLOWUP_HELD = String.raw`/** pi-harness (scripts/patch-t3.ts followup-held-for-child-work): a follow-up task waits on the child's own work, as the original task does. */
+function followupHeldForChildWork(runs, progress, taskId) {
+	if (progress.state === "result_available" || progress.resultRun?.delegatedTaskId !== taskId) return false;
+	if (progress.state === "waiting_for_children") return true;
+	const over = ["completed", "failed", "cancelled", "interrupted", "rolled_back"];
+	return runs.every((run) => run.delegatedTaskId === taskId || over.includes(run.status) || run.status === "queued" && run.queueHeld === true);
+}`;
 
 const TEXT_GENERATION_GATE = 'const isAntigravityTextGenerationAvailable = fn("isAntigravityTextGenerationAvailable")(function* (profileDirectory) {';
 
@@ -1610,6 +1639,54 @@ export const PATCHES: Patch[] = [
 			[
 				'...antigravityWritesRunWorkflowSkill(initializeResult.agentInfo?.version) ? { disabledTools: ["run_workflow"] } : {},',
 				'disabledTools: ["invoke_subagent", "run_workflow"],',
+			],
+		],
+	},
+	{
+		name: "followup-held-for-child-work",
+		// Uses promoted-task-delivered's anchor: its replacement ends with delegatedTaskProgress.
+		marker: "followupJoinsHeldTask",
+		edits: [
+			["function delegatedTaskProgress(projection) {", `${FOLLOWUP_HELD}\nfunction delegatedTaskProgress(projection) {`],
+			[
+				'task.id === childControls.thread.forkedFrom.nodeId && progress.state !== "result_available" ||',
+				'(task.id === childControls.thread.forkedFrom.nodeId ? progress.state !== "result_available" : followupHeldForChildWork(childControls.runs, progress, task.id)) ||',
+			],
+			[
+				"if (run === void 0 || run.delegatedTaskId !== void 0) return;",
+				[
+					"if (run === void 0 || run.delegatedTaskId !== void 0) return;",
+					"\t\t// A run the child starts while its follow-up task waits on the child's work joins that task (followupJoinsHeldTask).",
+					'\t\tconst childWork = yield* projectionStore.getThreadRecords(child.id, ["runs", "messages", "subagents", "providerThreads"], { messageRoles: ["user"] }).pipe(mapDispatchError(command));',
+					"\t\tconst childProgress = delegatedTaskProgress(childWork);",
+					"\t\tconst heldTaskId = childProgress.resultRun?.delegatedTaskId;",
+					'\t\tif (heldTaskId !== void 0 && heldTaskId !== (child.forkedFrom?.type === "node" ? child.forkedFrom.nodeId : void 0) && followupHeldForChildWork(childWork.runs, childProgress, heldTaskId)) {',
+					'\t\t\tconst held = (yield* projectionStore.getThreadRecords(parentThreadId, ["subagents"], { subagentIds: [heldTaskId] }).pipe(mapDispatchError(command))).subagents.find((task) => task.id === heldTaskId && task.origin === "app_owned" && task.childThreadId === child.id);',
+					'\t\t\tif (held !== void 0 && held.result === null && held.completionDelivery?.state !== "disposed") {',
+					"\t\t\t\tyield* emit(events, command)({",
+					'\t\t\t\t\ttype: "run.updated",',
+					"\t\t\t\t\tthreadId: child.id,",
+					"\t\t\t\t\trunId: run.id,",
+					"\t\t\t\t\toccurredAt: message.createdAt,",
+					"\t\t\t\t\tpayload: { ...run, delegatedTaskId: held.id }",
+					"\t\t\t\t});",
+					"\t\t\t\treturn;",
+					"\t\t\t}",
+					"\t\t}",
+				].join("\n"),
+			],
+		],
+	},
+	{
+		name: "followup-held-for-child-work-status",
+		file: 'fn("OrchestratorMcpService.delegateTask")',
+		// Uses task-id-resolution's anchor: its replacement ends with delegatedTaskRun.
+		marker: "followupHeldForChildWork(childControls.runs, progress, task.id) ? progress.state",
+		edits: [
+			["function delegatedTaskRun(childProjection, task) {", `${FOLLOWUP_HELD}\nfunction delegatedTaskRun(childProjection, task) {`],
+			[
+				'const taskWorkState = childRun?.delegatedTaskId === task.id ? isTerminalTaskStatus(taskStatusForRun(taskResultRun)) ? "result_available" : "working"',
+				'const taskWorkState = childRun?.delegatedTaskId === task.id ? followupHeldForChildWork(childControls.runs, progress, task.id) ? progress.state : isTerminalTaskStatus(taskStatusForRun(taskResultRun)) ? "result_available" : "working"',
 			],
 		],
 	},

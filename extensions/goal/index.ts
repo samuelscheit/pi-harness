@@ -52,32 +52,30 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext, SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { runShell } from "../lib/process.ts";
-import { contentText, parseObject, str, T3_TOOL } from "../lib/t3-result.ts";
+import { T3_TOOL } from "../lib/t3-result.ts";
 import { isUserInput } from "../lib/user-input.ts";
 import {
 	budgetLimitText,
 	continueText,
 	delegatedTasks,
 	describeGoal,
-	findJob,
 	GOAL_ENTRY,
 	GOAL_SECTION,
 	type Goal,
 	type GoalEntryData,
 	goalState,
-	jobLines,
 	MAX_OBJECTIVE,
 	overBudget,
 	type PendingJob,
 	parseFlags,
 	pendingText,
-	type ResolvedTask,
 	sectionText,
 	spendText,
 	statusLine,
 	waitNudgeText,
 	type WaitDetails,
 } from "./goal.ts";
+import { type AskStatus, planWait, statusAnswer, type WaitRecord } from "./wait.ts";
 
 export const MESSAGE_TYPE = "goal";
 /** Forced continues in a row without a tool call before the guard lets the turn end. */
@@ -86,10 +84,6 @@ export const CHECK_TIMEOUT_MS = 10 * 60_000;
 /** Idle waiting on jobs after which the agent is woken to use the time; each later wake-up comes after twice the time. */
 export const WAIT_NUDGE_MS = 15 * 60_000;
 
-const minutesText = (ms: number) => {
-	const s = Math.max(0, Math.round(ms / 1000));
-	return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min`;
-};
 /** Output of a failed check shown to the agent, from its end. */
 const CHECK_TAIL = 4000;
 
@@ -154,16 +148,6 @@ interface SessionMemory {
 	waits: Map<string, WaitRecord>;
 }
 
-interface WaitRecord {
-	/** When the idle waiting on it started. */
-	since: number;
-	/** `work` at the last accepted wait on it. */
-	work: number;
-	/** Wake-ups sent so far for this stretch of waiting. */
-	nudges: number;
-	nudgeAt: number;
-}
-
 const freshMemory = (): SessionMemory => ({ idle: 0, notified: false, waiting: undefined, told: [], work: 0, waits: new Map() });
 
 export interface GoalOptions {
@@ -173,68 +157,17 @@ export interface GoalOptions {
 
 const tail = (text: string, max: number) => (text.length > max ? `[…]\n${text.slice(-max)}` : text);
 
-/** What t3 says of a delegated child a `wait` step names: a task that runs again and wakes the session, or why it does not. */
-interface ChildLookup {
-	task?: ResolvedTask;
-	job?: PendingJob;
-	line?: string;
-}
-
-type ToolOutcome = Awaited<ReturnType<ExtensionToolContext["executeTool"]>>;
-
-/** The name a step gives a job, without backticks and a `task`/`thread` prefix. */
-const bareName = (name: string) =>
-	name
-		.trim()
-		.replace(/^`|`$/g, "")
-		.trim()
-		.replace(/^(task|thread|child)\s+/i, "");
-
-/**
- * Asks t3 about a delegated child a step names (a task id or a child thread id) that the branch
- * shows no running task for. t3 starts a new task when a child runs again after its result (woken by
- * its own job, a usage-limit continuation, a follow-up a script sent), and its end wakes the session,
- * but no result in the branch names it: the session saw the first task end and nothing since
- * (2026-11-21: `wait` refused such children with "ended already", and agents waited with
- * `t3_thread_wait` instead, which t3 ends after 60 min). `task_status` resolves a child's thread id
- * to its newest task; `next` says it runs and its completion wakes the caller. A name t3 does not
- * know as a task of this thread is no child: undefined. Reading a finished task delivers its result,
- * so the line carries it.
- */
-async function lookUpChild(ctx: ExtensionToolContext, name: string, known: readonly PendingJob[], signal: AbortSignal | undefined, asked: Map<string, Promise<ToolOutcome | undefined>>): Promise<ChildLookup | undefined> {
-	const bare = bareName(name);
-	if (bare.length < 6 || /\s/.test(bare)) return undefined;
+/** The session's `task_status` (t3's), if it has one: what `wait` asks about a delegated child a step names. */
+function askStatus(ctx: ExtensionToolContext, signal: AbortSignal | undefined): AskStatus {
 	const tool = ctx.tools
 		.map((t) => t.name)
 		.filter((n) => T3_TOOL.test(n) && n.endsWith("__task_status"))
 		.sort()[0];
-	if (!tool) return undefined;
-	const lower = bare.toLowerCase();
-	const task = known.filter((job) => job.ids.some((id) => id.toLowerCase() === lower)).at(-1);
-	const taskId = task?.key.slice("task ".length);
-	// The child's thread, so t3 answers with its newest task, not the one the step names.
-	const query = task?.ids.find((id) => id !== taskId && !known.some((other) => other.key === `task ${id}`)) ?? bare;
-	// Two names of one child (its task id and its thread) are one question to t3.
-	if (!asked.has(query)) asked.set(query, ctx.executeTool(tool, { taskId: query }, signal ? { signal } : {}).catch(() => undefined));
-	const outcome = await asked.get(query)!;
-	if (!outcome) return undefined;
-	const result = outcome.result as { content?: { type: string; text?: string }[]; structuredContent?: unknown };
-	const text = contentText(result.content ?? []).trim();
-	if (outcome.isError) return task ? { line: `Delegated task ${taskId}: t3 found no task of its child now (${text.slice(0, 300)}).` } : undefined;
-	const data = (result.structuredContent && typeof result.structuredContent === "object" ? (result.structuredContent as Record<string, unknown>) : undefined) ?? parseObject(text);
-	const newest = str(data?.taskId);
-	if (!data || !newest) return undefined;
-	const title = /^\[(.+)\]\(/.exec(str(data.link) ?? "")?.[1] ?? task?.command.replace(/^delegated task: /, "");
-	if (str(data.next) !== undefined) {
-		const ids = [...new Set([str(data.childThreadId), ...(task?.ids ?? []), bare].filter((id): id is string => id !== undefined && id !== newest))];
-		return {
-			task: { taskId: newest, ids, ...(title ? { title } : {}) },
-			job: { key: `task ${newest}`, command: title && title !== "delegated task" ? `delegated task: ${title}` : "delegated task", ids: [newest, ...ids], startedAt: Date.now() },
-		};
-	}
-	const why = data.hasPendingQuestion === true ? "it waits on your answer to its question (t3_pending_request)" : data.pendingApproval ? "it waits on an approval" : `its status is ${str(data.status) ?? "unknown"}${str(data.workState) ? ` (${data.workState})` : ""}`;
-	const summary = str(data.summary);
-	return { line: `Delegated task ${newest}${newest === taskId || !taskId ? "" : ` (the newest of the child of ${taskId})`} does not run, so it will not wake you: ${why}.${summary ? ` Its result: ${summary.length > 1500 ? `${summary.slice(0, 1499)}…` : summary}` : ""}` };
+	return async (taskId) => {
+		if (!tool) return undefined;
+		const outcome = await ctx.executeTool(tool, { taskId }, signal ? { signal } : {});
+		return statusAnswer({ ...(outcome.result as Parameters<typeof statusAnswer>[0]), isError: outcome.isError });
+	};
 }
 
 /** What the goal may wait on: the session's background work and the tasks it delegated whose completion wakes it. */
@@ -436,85 +369,35 @@ export default function goal(pi: ExtensionAPI, options: GoalOptions = {}) {
 
 			// wait
 			if (current.status !== "active") throw new Error(`The goal is ${current.status}; nothing keeps your turn going, so there is nothing to wait for.`);
-			const steps = params.steps ?? [];
 			const { ended, known } = delegatedTasks(ctx.sessionManager.getBranch());
-			const pending = waitable(ctx);
-			// Steps that name no running job may name a delegated child that runs again: t3 knows.
-			const lookups = new Map<string, ChildLookup | undefined>();
-			const asked = new Map<string, Promise<ToolOutcome | undefined>>();
-			for (const s of steps) {
-				const bare = bareName(s.job).toLowerCase();
-				if (!findJob(pending, s.job) && !lookups.has(bare)) lookups.set(bare, await lookUpChild(ctx, s.job, known, signal, asked));
-			}
-			const found = [...lookups.values()].flatMap((lookup) => (lookup?.job && lookup.task ? [{ job: lookup.job, task: lookup.task }] : []));
-			const jobs = [...pending];
-			const resolvedTasks: ResolvedTask[] = [];
-			for (const { job, task } of found) {
-				const same = jobs.find((other) => other.key === job.key);
-				if (same) same.ids.push(...job.ids.filter((id) => !same.ids.includes(id)));
-				else jobs.push(job);
-				if (!resolvedTasks.some((other) => other.taskId === task.taskId)) resolvedTasks.push(task);
-			}
-			/** What is known of the steps' jobs that do not run: what t3 said of a child, or that a delegated task ended. */
-			const endedLine = (named: readonly { job: string }[]) => {
-				const lines = new Set<string>();
-				for (const s of named) {
-					const line = lookups.get(bareName(s.job).toLowerCase())?.line;
-					if (line) lines.add(line);
-				}
-				const tasks = [...ended].filter((taskId) => named.some((s) => s.job.includes(taskId) && !lookups.get(bareName(s.job).toLowerCase())?.line));
-				if (tasks.length) lines.add(`Delegated task ${tasks.join(", ")} ended already or no longer wakes you (it waits on a question or approval): its result or request is in the conversation or in task_status.`);
-				return [...lines];
-			};
-			if (jobs.length === 0) throw new Error(["No background job or delegated task is running, so nothing will wake you.", ...endedLine(steps), "Continue with the next step, or mark the goal achieved or blocked."].join(" "));
-			if (steps.length === 0) throw new Error("wait needs every remaining step, each with the running job it depends on.");
-			const resolved = steps.map((s) => ({ ...s, found: findJob(jobs, s.job) }));
-			const unknown = resolved.filter((s) => !s.found);
-			const now = Date.now();
-			if (unknown.length > 0)
-				throw new Error(
-					[
-						`These steps name no running job: ${unknown.map((s) => `"${s.step}" (${s.job})`).join(", ")}.`,
-						...endedLine(unknown),
-						"Running jobs:",
-						...jobLines(jobs, now),
-						"A step that depends on none of them can be done now: do it. Name each job as `call <id>`, `pid <n>`, `task <taskId>` or a part of its command found in no other job.",
-					].join("\n"),
-				);
-			const keys = [...new Set(resolved.map((s) => s.found!.key))];
-			// Jobs that ended no longer count as waited on.
-			for (const key of memory.waits.keys()) if (!jobs.some((job) => job.key === key)) memory.waits.delete(key);
-			const idle = keys.filter((key) => memory.waits.get(key)?.work === memory.work);
 			const reason = params.reason?.trim();
-			if (idle.length > 0 && !reason) {
-				const since = Math.min(...idle.map((key) => memory.waits.get(key)!.since));
-				throw new Error(
-					[
-						`You have been waiting on ${idle.join(", ")} for ${minutesText(now - since)} and made no tool call since your last wait: waiting again is not progress.`,
-						"Use the time: do the steps that do not depend on it (assume it succeeds where safe), cut its run time (fewer tests or targets, split, parallel), or start independent work in parallel.",
-						"Only if every remaining step still depends on it, call `wait` again with a `reason` saying why nothing else can be done meanwhile.",
-					].join("\n"),
-				);
-			}
-			for (const key of keys) {
-				const record = memory.waits.get(key);
-				// Waiting on it again without work continues the stretch of idle waiting; after work, a new one starts.
-				if (record && idle.includes(key)) record.work = memory.work;
-				else memory.waits.set(key, { since: now, work: memory.work, nudges: 0, nudgeAt: now + nudgeMs });
-			}
+			const plan = await planWait({
+				steps: params.steps ?? [],
+				...(reason ? { reason } : {}),
+				pending: waitable(ctx),
+				ended,
+				known,
+				ask: askStatus(ctx, signal),
+				waits: memory.waits,
+				work: memory.work,
+				now: Date.now(),
+				nudgeMs,
+				naming: "Name each job as `call <id>`, `pid <n>`, `task <taskId>` or a part of its command found in no other job.",
+			});
+			if ("error" in plan) throw new Error(plan.error);
+			// The tasks found through t3 are stored with the result, so the branch lists them as running
+			// (this run's settle, the nudges, later waits) until their completion message.
+			const { keys, jobs, resolved, tasks, again } = plan;
 			memory.waiting = keys;
 			memory.told = jobs.map((job) => job.key);
 			arm(ctx);
-			// The tasks found through t3 are stored with the result, so the branch lists them as running
-			// (this run's settle, the nudges, later waits) until their completion message.
-			const tasks = resolvedTasks.filter((task) => keys.includes(`task ${task.taskId}`));
 			// An accepted wait ends the run here: without `terminate` the model was called once more only to
 			// write a closing line (3,879 such turns, 2.3% of Pi spend; docs/research/context-engineering/10 §5).
 			return {
 				content: [
 					{
 						type: "text" as const,
-						text: `Waiting is fine: every remaining step depends on a running job (${resolved.map((s) => `"${s.step}" → ${s.found!.key}`).join("; ")}).${tasks.length ? ` t3 says ${tasks.map((task) => `task ${task.taskId}`).join(", ")} runs now; its completion wakes you.` : ""}${reason && idle.length ? ` Your reason to wait again: ${reason}` : ""} Your turn ends here; the job's end wakes you with its result. If you are still waiting idle after a while, you will be woken to use the time.`,
+						text: `Waiting is fine: every remaining step depends on a running job (${resolved.map((s) => `"${s.step}" → ${s.found.key}`).join("; ")}).${tasks.length ? ` t3 says ${tasks.map((task) => `task ${task.taskId}`).join(", ")} runs now; its completion wakes you.` : ""}${reason && again ? ` Your reason to wait again: ${reason}` : ""} Your turn ends here; the job's end wakes you with its result. If you are still waiting idle after a while, you will be woken to use the time.`,
 					},
 				],
 				details: tasks.length ? ({ tasks } satisfies WaitDetails) : undefined,
