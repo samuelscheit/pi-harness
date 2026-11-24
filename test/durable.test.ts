@@ -523,7 +523,7 @@ beforeEach(() => {
 	}));
 });
 
-const env = (extra: Partial<RunEnv> = {}): RunEnv => ({ cwd: repo, runtime, agentDir: join(dir, "agent"), llmCache: new Map(), library: () => new Map(), ...extra });
+const env = (extra: Partial<RunEnv> = {}): RunEnv => ({ cwd: repo, runtime, agentDir: join(dir, "agent"), llmCache: new Map(), ...extra });
 const count = (name: string) => (existsSync(join(repo, name)) ? readFileSync(join(repo, name), "utf8").split("\n").filter(Boolean).length : 0);
 const resultOf = (text: string) => text.split("\n\n").at(-1)!;
 
@@ -712,7 +712,7 @@ describe("resume", () => {
 	test("nested workflows: a replayed one makes none of its calls; equal calls outside keep their occurrence", async () => {
 		const saved = join(dir, "inner.ts");
 		writeFileSync(saved, "export const meta = { description: 'd', parameters: { type: 'object' }, budget: 1 };\nexport default async function () { await shell('echo inner >> n'); return 'inner done'; }");
-		const library = new Map([["inner", { name: "inner", file: saved, source: readFileSync(saved, "utf8"), meta: { description: "d", parameters: { type: "object" as const }, budget: 1 }, version: "1" }]]);
+		const library = { workflows: new Map([["inner", { name: "inner", file: saved, source: readFileSync(saved, "utf8"), meta: { description: "d", parameters: { type: "object" as const }, budget: 1 }, version: "1" }]]), problems: [] };
 		const code = "const a = await workflows.inner({});\nawait shell('echo inner >> n');\nawait shell('echo outer >> o');\nreturn a;";
 		const first = await runWorkflow({ source: code, filename: INLINE_FILE, inline: true }, 1, env({ library: () => library }));
 		assert.equal(first.details.status, "completed", first.details.error);

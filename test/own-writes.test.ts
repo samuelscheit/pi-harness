@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
-import { namesPath, ownWrites } from "../extensions/workflow/own-writes.ts";
+import { lex, namesPath, ownWrites } from "../extensions/workflow/own-writes.ts";
 
 let repo: string;
 beforeEach(() => {
@@ -59,6 +59,63 @@ describe("namesPath", () => {
 		assert.ok(!names("npx tsc -p .", "src/a.ts"));
 	});
 
+	test("relative words start where the command went: after a cd elsewhere they name nothing here (2026-11-23: fix_loop's child cd'd into a worktree)", () => {
+		const elsewhere = join(repo, "..", "elsewhere");
+		assert.ok(!names(`cd ${elsewhere} && grep -rn x src && sed -i '' s/x/y/ src/a.ts`, "src/a.ts"));
+		assert.ok(!names(`cd ${elsewhere} && find . -name a.ts`, "src/a.ts"), "a file's name only below where the command is");
+		assert.ok(!names(`cd ${elsewhere} && rm src/*.ts`, "src/a.ts"));
+		assert.ok(names(`cd ${elsewhere} && rm ${repo}/src/a.ts`, "src/a.ts"), "an absolute path still names it");
+		assert.ok(names(`cd ${elsewhere} && cd ${repo} && rm src/a.ts`, "src/a.ts"), "back again");
+		assert.ok(names(`cd ${elsewhere}; cd ../${repo.split("/").at(-1)}/src && rm a.ts`, "src/a.ts"), "a relative cd from where it went");
+		assert.ok(names("cd src;rm a.ts", "src/a.ts"), "a cd ends at ;");
+		assert.ok(names(`find . -name a.ts -delete`, "src/a.ts"), "a file's name below the cwd");
+		assert.ok(!names("cd ~ && rm src/a.ts", "src/a.ts"), "an unknown directory: relative words name nothing");
+		assert.ok(!names("cd $DIR && rm src/a.ts", "src/a.ts"));
+		assert.ok(!names("cd - && rm src/a.ts", "src/a.ts"));
+		assert.ok(names(`cd ~ && rm ${repo}/src/a.ts`, "src/a.ts"));
+		assert.ok(!names("cd src && rm ../src", "other/c.ts"));
+		assert.ok(!names(`cd src && ls .. && cat ${repo}`, "other/c.ts"), "where it is and above it name nothing, also after a cd");
+	});
+
+	test("a word of wildcards alone names nothing (2026-11-24: `case … *)` in front of every command blamed the child for every file)", () => {
+		for (const command of ["ls *", "for f in *; do :; done", 'case "$x" in a) ;; *) ;; esac', "rm -rf ./*", "cp **/* /tmp/x", "ls *.*", "ls .*", "echo ?"]) {
+			assert.ok(!names(command, "src/a.ts"), command);
+			assert.ok(!names(command, "other/c.ts"), command);
+		}
+		assert.ok(names("rm src/*", "src/a.ts"), "a wildcard with a path in front still names");
+		assert.ok(names("rm *.ts", "src/a.ts"), "and one with a name part");
+	});
+
+	test("quoted words are literal paths, also with spaces and brackets; an unquoted path with brackets names itself before it is a glob", () => {
+		const file = (name: string) => {
+			mkdirSync(join(repo, name, ".."), { recursive: true });
+			writeFileSync(join(repo, name), "x\n");
+			return name;
+		};
+		const spaced = file("mine [1].txt");
+		const routed = file("src/app/[id]/x.tsx");
+		assert.ok(names("printf y > 'mine [1].txt'", spaced));
+		assert.ok(names('printf y > "mine [1].txt"', spaced));
+		assert.ok(names("printf y > mine\\ \\[1\\].txt", spaced), "backslash escapes");
+		assert.ok(!names("printf y > 'mine'", spaced), "a part of the name is no name");
+		assert.ok(!names("printf y > '[1].txt'", spaced), "a quoted bracket is no glob");
+		assert.ok(names("sed -i '' s/x/y/ 'src/app/[id]/x.tsx'", routed));
+		assert.ok(names("sed -i '' s/x/y/ src/app/[id]/x.tsx", routed), "unquoted: as written first");
+		assert.ok(names(`rm "${repo}/src/app/[id]"`, routed), "the directory above it");
+		assert.ok(!names("cat 'src/app/i/x.tsx'", routed));
+		assert.ok(!names("cat 'src/*.ts'", "src/a.ts"), "a quoted star is a literal star");
+		assert.ok(names(`cd 'src/app/[id]' && printf y > x.tsx`, routed), "a quoted cd target");
+	});
+
+	test("lex: quotes, escapes and command ends as the shell reads them", () => {
+		const words = (command: string) => lex(command).map((l) => ("end" in l ? ";" : `${l.text}${l.glob ? "*" : ""}`));
+		assert.deepEqual(words(`a 'b c' "d \\"e\\"" f\\ g`), ["a", "b c", 'd "e"', "f g"]);
+		assert.deepEqual(words("x=1 y>>z&&w|v; (u)"), ["x", "1", "y", "z", ";", ";", "w", ";", "v", ";", ";", "u", ";"]);
+		assert.deepEqual(words("ls *.ts '*.md' \\*.js"), ["ls", "*.ts*", "*.md", "*.js"]);
+		assert.deepEqual(words("a\\\nb ''"), ["ab", ""]);
+		assert.deepEqual(words("echo 'unclosed"), ["echo", "unclosed"]);
+	});
+
 	test("unrelated words and look-alike names do not match", () => {
 		assert.ok(!names("npm test -- parse.test.ts", "src/a.ts"));
 		assert.ok(!names("cat src/a.tsx", "src/a.ts"));
@@ -93,6 +150,46 @@ describe("ownWrites", () => {
 		writeFileSync(join(repo, "other", "c.ts"), "parent\n");
 		await command;
 		assert.deepEqual(await writes.ended("b", false), [join(repo, "src", "a.ts")]);
+	});
+
+	test("bash: a command that goes to another worktree takes its changes there, never the files others change meanwhile where it started", async () => {
+		const worktree = `${repo}-wt`;
+		execFileSync("git", ["worktree", "add", "-q", "--detach", worktree], { cwd: repo });
+		try {
+			const writes = ownWrites();
+			const command = `cd ${worktree} && sleep 0.4 && printf y > src/a.ts && grep -rn y src other`;
+			await writes.started("b", "bash", { command }, repo);
+			const running = new Promise<void>((done) => spawn("bash", ["-c", command], { cwd: repo }).on("exit", () => done()));
+			await new Promise((r) => setTimeout(r, 100));
+			// Another agent edits the same paths in the checkout the command started in.
+			writeFileSync(join(repo, "src", "a.ts"), "parent\n");
+			writeFileSync(join(repo, "other", "c.ts"), "parent\n");
+			await running;
+			assert.deepEqual(await writes.ended("b", false), [join(worktree, "src", "a.ts")]);
+		} finally {
+			rmSync(worktree, { recursive: true, force: true });
+		}
+	});
+
+	test("bash: a `case … *)` prelude takes nothing; a quoted name with spaces and brackets is the command's own", async () => {
+		const writes = ownWrites();
+		const command = `case "$PI_X" in on) ;; *) true ;; esac; sleep 0.4; printf y > 'mine [1].txt'; printf y > src/app/[id]/x.tsx`;
+		mkdirSync(join(repo, "src", "app", "[id]"), { recursive: true });
+		await writes.started("b", "bash", { command }, repo);
+		const running = new Promise<void>((done) => spawn("bash", ["-c", command], { cwd: repo }).on("exit", () => done()));
+		await new Promise((r) => setTimeout(r, 100));
+		writeFileSync(join(repo, "other", "c.ts"), "parent\n");
+		writeFileSync(join(repo, "src", "parent.ts"), "parent\n");
+		await running;
+		assert.deepEqual(await writes.ended("b", false), [join(repo, "mine [1].txt"), join(repo, "src", "app", "[id]", "x.tsx")]);
+	});
+
+	test("bash: a directory the command makes and enters counts in its checkout", async () => {
+		const writes = ownWrites();
+		const command = "mkdir -p src/new && cd src/new && printf y > made.ts";
+		await writes.started("b", "bash", { command }, repo);
+		execFileSync("bash", ["-c", command], { cwd: repo });
+		assert.deepEqual(await writes.ended("b", false), [join(repo, "src", "new", "made.ts")]);
 	});
 
 	test("bash: a failing command's writes count; deleting a file and undoing an earlier change count", async () => {

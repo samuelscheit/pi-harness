@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -15,7 +15,7 @@ import type { AssistantMessage, Context, JsonObject } from "@earendil-works/pi-a
 import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@earendil-works/pi-ai/compat";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { compile, evaluate, inlineModule, scriptStack } from "../extensions/workflow/compile.ts";
-import { HARNESS_WORKFLOWS, loadWorkflows, metaProblem, type SavedWorkflow } from "../extensions/workflow/library.ts";
+import { HARNESS_WORKFLOWS, loadWorkflows, metaProblem, savedRun, type SavedWorkflow, workspaceOf } from "../extensions/workflow/library.ts";
 
 import { readJournal } from "../extensions/workflow/journal.ts";
 import { phaseStatus, renderWorkflow } from "../extensions/workflow/render.ts";
@@ -67,7 +67,6 @@ const env = (extra: Partial<RunEnv> = {}): RunEnv => ({
 	runtime,
 	agentDir: join(dir, "agent"),
 	llmCache: new Map(),
-	library: () => new Map(),
 	sessionDir: join(dir, "sessions"),
 	parentSessionFile: join(dir, "sessions", "2026-11-13T10-00-00-000Z_parent-1.jsonl"),
 	...extra,
@@ -797,7 +796,11 @@ describe("saved workflows", () => {
 		save(harness, "double", double);
 		save(harness, "shared_one", double.replace("Double a number.", "harness version"));
 		save(project, "shared_one", double.replace("Double a number.", "project version"));
-		save(project, "Bad-Name", double);
+		save(harness, "fixed_here", "export const meta = {;\n");
+		save(project, "fixed_here", double);
+		save(project, "design-rollout", double);
+		save(project, "bad.name", double);
+		save(project, "1st", double);
 		save(project, "workflow", double);
 		save(project, "no_meta", "export default async function () {}\n");
 		save(project, "no_budget", double.replace("budget: 0.5", "budget: 0"));
@@ -805,16 +808,40 @@ describe("saved workflows", () => {
 		save(project, "top_level_call", `llm("x");\n${double}`);
 		writeFileSync(join(project, "types.d.ts"), "declare const x: number;\n");
 		const { workflows, problems } = loadWorkflows(repo, [harness, project]);
-		assert.deepEqual([...workflows.keys()].sort(), ["double", "shared_one"]);
+		assert.deepEqual([...workflows.keys()].sort(), ["design-rollout", "double", "fixed_here", "shared_one"], "a name with - is a tool name (2026-11-23: design-rollout.ts was skipped)");
 		assert.equal(workflows.get("shared_one")!.meta.description, "project version");
-		const byFile = (name: string) => problems.find((p) => p.includes(`${name}.ts`)) ?? "";
-		assert.match(byFile("Bad-Name"), /file name must be a tool name/);
-		assert.match(byFile("workflow"), /file name must be a tool name/);
-		assert.match(byFile("no_meta"), /no `export const meta/);
-		assert.match(byFile("no_budget"), /meta\.budget must be a positive number/);
-		assert.match(byFile("broken"), /Unexpected token/);
-		assert.match(byFile("top_level_call"), /llm is not defined/);
-		assert.equal(problems.length, 6);
+		const byName = (name: string) => problems.find((p) => p.name === name)?.problem ?? "";
+		assert.match(byName("bad.name"), /file name must be a tool name: a letter, then 1 to 63 letters, digits, _ or -/);
+		assert.match(byName("1st"), /file name must be a tool name/);
+		assert.match(byName("workflow"), /file name must be a tool name/);
+		assert.match(byName("no_meta"), /no `export const meta/);
+		assert.match(byName("no_budget"), /meta\.budget must be a positive number/);
+		assert.match(byName("broken"), /Unexpected token/);
+		assert.match(byName("top_level_call"), /llm is not defined/);
+		assert.equal(byName("fixed_here"), "", "the project's valid file replaces the harness's broken one, with its problem");
+		assert.equal(problems.length, 7);
+		assert.equal(problems.find((p) => p.name === "broken")!.file, join(project, "broken.ts"));
+	});
+
+	test("files added, broken, fixed and removed between loads", () => {
+		const folder = join(dir, "w");
+		save(folder, "double", double);
+		assert.deepEqual([...loadWorkflows(repo, [folder]).workflows.keys()], ["double"]);
+		save(folder, "triple", double.replace("n * 2", "n * 3"));
+		save(folder, "broken", "export const meta = {;\n");
+		const added = loadWorkflows(repo, [folder]);
+		assert.deepEqual([...added.workflows.keys()].sort(), ["double", "triple"], "a broken file does not keep the others from loading");
+		assert.deepEqual(added.problems.map((p) => p.name), ["broken"]);
+		save(folder, "broken", double);
+		save(folder, "triple", "export default async function () {}\n");
+		const changed = loadWorkflows(repo, [folder]);
+		assert.deepEqual([...changed.workflows.keys()].sort(), ["broken", "double"]);
+		assert.deepEqual(changed.problems.map((p) => p.name), ["triple"]);
+		rmSync(join(folder, "triple.ts"));
+		rmSync(join(folder, "double.ts"));
+		const removed = loadWorkflows(repo, [folder]);
+		assert.deepEqual([...removed.workflows.keys()], ["broken"]);
+		assert.deepEqual(removed.problems, []);
 	});
 
 	test("a changed file is read again", () => {
@@ -832,12 +859,17 @@ describe("saved workflows", () => {
 		assert.match(metaProblem({ description: " ", parameters: { type: "object" }, budget: 1 })!, /description/);
 		assert.match(metaProblem({ description: "d", parameters: { type: "array" }, budget: 1 })!, /type "object"/);
 		assert.match(metaProblem({ description: "d", parameters: { type: "object" }, budget: 1, guidelines: [1] })!, /guidelines/);
+		const withDir = { description: "d", parameters: { type: "object", properties: { dir: { type: "string" } } }, budget: 1 };
+		assert.equal(metaProblem({ ...withDir, workspace: ["dir"] }), undefined);
+		assert.match(metaProblem({ ...withDir, workspace: ["nope"] })!, /meta\.workspace must be a non-empty array of input property names/);
+		assert.match(metaProblem({ ...withDir, workspace: [] })!, /meta\.workspace/);
+		assert.match(metaProblem({ ...withDir, workspace: "dir" })!, /meta\.workspace/);
 	});
 
 	test("workflows.* runs a saved workflow with validated, coerced input inside the same run", async () => {
 		const folder = join(dir, "w");
 		save(folder, "double", double);
-		const library = () => loadWorkflows(repo, [folder]).workflows as ReadonlyMap<string, SavedWorkflow>;
+		const library = () => loadWorkflows(repo, [folder]);
 		const { text, details } = await run("const a = await workflows.double({ n: '21' });\nreturn String(a);", 1, { library });
 		assert.equal(details.status, "completed", details.error);
 		assert.equal(text.split("\n\n").at(-1), "42");
@@ -845,6 +877,73 @@ describe("saved workflows", () => {
 		assert.match(invalid.details.error!, /n/);
 		const missing = await run("await workflows.triple({ n: 1 });", 1, { library });
 		assert.match(missing.details.error!, /no saved workflow triple; saved: double/);
+		const none = await run("await workflows.double({ n: 1 });");
+		assert.match(none.details.error!, /no saved workflow double; saved: none/);
+	});
+
+	test("workflows.* reads the folder at each call: a file saved during the run is there, a broken one names its problem", async () => {
+		const folder = join(dir, "w");
+		mkdirSync(folder, { recursive: true });
+		const library = () => loadWorkflows(repo, [folder]);
+		const code = [
+			`await shell(${JSON.stringify(`cat > ${join(folder, "design-rollout.ts")} <<'EOF'\n${double}EOF`)});`,
+			"const a = await workflows['design-rollout']({ n: 5 });",
+			`await shell(${JSON.stringify(`printf 'export const meta = {;' > ${join(folder, "broken-one.ts")}`)});`,
+			"let error = '';",
+			"try { await workflows['broken-one']({}); } catch (e) { error = (e as Error).message; }",
+			"return `${a} | ${error}`;",
+		].join("\n");
+		const { text, details } = await run(code, 1, { library });
+		assert.equal(details.status, "completed", details.error);
+		const [value, error] = text.split("\n\n").at(-1)!.split(" | ");
+		assert.equal(value, "10");
+		assert.match(error!, /^saved workflow broken-one cannot be used: .*broken-one\.ts: .*Unexpected token/);
+	});
+});
+
+describe("where a saved workflow works (meta.workspace)", () => {
+	const meta = { description: "d", parameters: { type: "object" as const, properties: { dir: { type: "string" }, files: { type: "array" } } }, budget: 1, workspace: ["dir", "files"] };
+	let worktree: string;
+	beforeEach(() => {
+		worktree = join(dir, "wt");
+		git("worktree", "add", "-q", "--detach", worktree);
+	});
+
+	test("files in another worktree run it there; files of the session's checkout, relative or absolute, run it in the session's cwd", async () => {
+		assert.equal(await workspaceOf(meta, { files: [join(worktree, "src", "calc.mjs"), join(worktree, "new", "file.ts")] }, repo), realpathSync(worktree), "also a file that does not exist yet");
+		assert.equal(await workspaceOf(meta, { files: ["src/calc.mjs"] }, join(repo, "src")), join(repo, "src"), "the session's cwd, also in a subdirectory");
+		assert.equal(await workspaceOf(meta, { files: [join(real(), "src")] }, repo), repo);
+		assert.equal(await workspaceOf(meta, {}, repo), repo, "nothing set: the session's cwd");
+		assert.equal(await workspaceOf({ ...meta, workspace: undefined }, { files: [worktree] }, repo), repo, "no workspace: the session's cwd");
+		assert.equal(await workspaceOf(meta, { files: ["/"] }, repo), repo, "outside git: the session's cwd");
+	});
+
+	test("a symlinked path (macOS /var → /private/var) finds the worktree's canonical root", async () => {
+		const link = join(dir, "link");
+		symlinkSync(worktree, link);
+		assert.equal(await workspaceOf(meta, { files: [join(link, "src", "calc.mjs")] }, repo), realpathSync(worktree));
+	});
+
+	test("a directory given wins over files; it must exist; files in several checkouts are refused", async () => {
+		assert.equal(await workspaceOf(meta, { dir: "src", files: [worktree] }, repo), join(repo, "src"));
+		await assert.rejects(workspaceOf(meta, { dir: "nope" }, repo), /dir: .*nope is not a directory/);
+		await assert.rejects(workspaceOf(meta, { files: ["src/calc.mjs", join(worktree, "src", "calc.mjs")] }, repo), /the paths in files lie in 2 checkouts .*: give paths of one, or set dir/);
+	});
+
+	test("savedRun starts the run in the workspace; workflows.* refuses one that works elsewhere", async () => {
+		const file = join(dir, "where.ts");
+		writeFileSync(file, `export const meta = ${JSON.stringify(meta)};\nexport default async function () { return cwd; }\n`);
+		const saved = loadWorkflows(repo, [dir]).workflows.get("where")!;
+		const start = await savedRun(saved, { files: [join(worktree, "src")] }, repo);
+		assert.equal(start.cwd, realpathSync(worktree));
+		const { text, details } = await runWorkflow(start.entry, start.budget, env({ cwd: start.cwd }));
+		assert.equal(details.status, "completed", details.error);
+		assert.equal(text.split("\n\n").at(-1), realpathSync(worktree));
+		const library = () => loadWorkflows(repo, [dir]);
+		const here = await run("return await workflows.where({ files: ['src'] });", 1, { library });
+		assert.equal(here.details.status, "completed", here.details.error);
+		const elsewhere = await run(`return await workflows.where({ files: [${JSON.stringify(worktree)}] });`, 1, { library });
+		assert.match(elsewhere.details.error!, /workflows\.where works in .*wt, this run in .*repo: call the tool where instead/);
 	});
 });
 
@@ -925,7 +1024,7 @@ describe("fix_loop workflow", () => {
 		assert.equal(details.ok, false, "a passing check with a change outside the files is not green");
 		assert.match(text, /\nok: false\nrounds: 2\noutside:\n\s+- check\.mjs/);
 		assert.doesNotMatch(text, /lastCheckOutput/, "the check itself passed");
-		assert.match(later[0]!, /The check passes \(round 1 of 2\), but not with only the allowed files changed\.\\nYou changed files outside src\/calc\.mjs: check\.mjs\. Undo those changes/);
+		assert.match(later[0]!, /The check passes \(round 1 of 2\), but not with only the allowed files changed\.\\nYou changed files outside \S*\/repo\/src\/calc\.mjs: \S*\/repo\/check\.mjs\. Undo those changes/);
 	});
 
 	test("a change outside the files that the child undoes leaves the round green", async () => {

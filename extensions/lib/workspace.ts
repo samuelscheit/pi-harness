@@ -10,7 +10,7 @@
 
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { createTwoFilesPatch } from "diff";
@@ -108,6 +108,14 @@ export async function changedPaths(before: Snapshot, after: Snapshot): Promise<s
 	return changed.sort();
 }
 
+
+/** The closest existing directory at or above `path`. */
+export function existingDir(path: string): string {
+	for (let current = resolve(path); ; current = dirname(current)) {
+		if (existsSync(current) && statSync(current).isDirectory()) return current;
+		if (dirname(current) === current) return current;
+	}
+}
 
 /** A path with symlinks resolved in its longest existing part, so it compares with git's paths. */
 export function canonical(path: string): string {

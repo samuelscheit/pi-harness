@@ -28,7 +28,7 @@ import { MAX_OBJECTIVE } from "../../extensions/goal/goal.ts";
 import { appendNote, backlogPath, formatNote } from "../../extensions/improvements/index.ts";
 import { HARNESS_ROOT, SOURCE_ROOT } from "../../extensions/lib/repository.ts";
 import { runState, sweepRuns } from "../../extensions/workflow/journal.ts";
-import { HARNESS_WORKFLOWS, loadWorkflows, projectWorkflowsDir } from "../../extensions/workflow/library.ts";
+import { HARNESS_WORKFLOWS, loadWorkflows, projectWorkflowsDir, savedRun } from "../../extensions/workflow/library.ts";
 import { phaseStatus } from "../../extensions/workflow/render.ts";
 import { INLINE_FILE, type ResumeRequest, type RunEnv, resumeWorkflow, runWorkflow } from "../../extensions/workflow/run.ts";
 import { steerRun } from "../../extensions/workflow/steer.ts";
@@ -94,7 +94,7 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 		projectWorkflowsDir(cwd),
 	];
 
-	const getSavedWorkflows = (cwd: string) => loadWorkflows(cwd, workflowDirs(cwd)).workflows;
+	const getSavedWorkflows = (cwd: string) => loadWorkflows(cwd, workflowDirs(cwd));
 
 	const makeRunEnv = async (cwd: string): Promise<RunEnv> => {
 		const runtime = await getRuntime();
@@ -302,7 +302,7 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 	const listTools = (): McpToolDefinition[] => {
 		const withheld = withheldTools(arms());
 		const saved = getSavedWorkflows(defaultCwd);
-		const savedDefs: McpToolDefinition[] = [...saved.values()].map((wf) => ({
+		const savedDefs: McpToolDefinition[] = [...saved.workflows.values()].map((wf) => ({
 			name: wf.name,
 			description: `${wf.meta.description} (saved pi-harness workflow; default budget $${wf.meta.budget})`,
 			inputSchema: withCwd(
@@ -404,14 +404,15 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 		}
 
 		// Saved workflow tool (e.g. fix_loop or project .pi/workflows/<name>.ts).
-		const saved = getSavedWorkflows(cwd).get(name);
+		const saved = getSavedWorkflows(cwd).workflows.get(name);
 		if (saved) {
 			const input = { ...args };
 			delete input.cwd;
-			const budget = typeof args.budget === "number" && args.budget > 0 ? args.budget : saved.meta.budget;
 			delete input.budget;
-			const env = await makeRunEnv(cwd);
-			const result = await runWorkflow({ source: saved.source, filename: saved.file, inline: false, name: saved.name, input }, budget, env);
+			// `cwd` (withCwd) is where paths start; a workflow with a workspace may run elsewhere (fix_loop in its files' worktree).
+			const start = await savedRun(saved, input, cwd);
+			const budget = typeof args.budget === "number" && args.budget > 0 ? args.budget : start.budget;
+			const result = await runWorkflow(start.entry, budget, await makeRunEnv(start.cwd));
 			return result.details.ok ? ok(result.text) : err(result.text);
 		}
 

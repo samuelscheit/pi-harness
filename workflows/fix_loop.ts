@@ -16,6 +16,15 @@
 // the child changed are not undone for it; it is told to undo them, and they are returned as
 // `outside` while they remain. Files others changed meanwhile never reach the child and do not block
 // green; they are returned as `changedByOthers`, and the diff covers only `files` and `outside`.
+// Which files are inside `files` is told by changes(files), whose paths are canonical: a file given
+// as /var/… or /tmp/… (macOS symlinks to /private/…) is the same file git reports.
+//
+// It works where `files` are (meta.workspace, extensions/workflow/library.ts workspaceOf): in `cwd`
+// when given, else in the git worktree holding all `files` when that is not the session's. The
+// child, the check and changes() then all see that worktree; the child is given absolute paths and
+// told to run its commands there, since a t3 child works in its thread's checkout. 2026-11-23: with
+// `files` in another worktree, fix_loop's child looked at the main checkout and changed nothing,
+// and a second run (absolute paths) kept flagging the main checkout's changes by other agents.
 //
 // The check runs with `pipefail` (checkCommand): a check ending in a filter (`pytest … | tail -1`)
 // otherwise exits with the filter's code, 0, so a failing check read as "already passes" before any
@@ -38,7 +47,12 @@ export const meta: WorkflowMeta = {
 		type: "object",
 		properties: {
 			goal: { type: "string", description: "What to achieve, in one or two sentences (e.g. 'make test_parse_dates pass without changing its expectations')." },
-			files: { type: "array", items: { type: "string" }, minItems: 1, description: "Files or directories the child may change, relative to the working directory or absolute." },
+			files: { type: "array", items: { type: "string" }, minItems: 1, description: "Files or directories the child may change, relative to `cwd` or absolute." },
+			cwd: {
+				type: "string",
+				description:
+					"The directory to work in, e.g. another git worktree: the child, the check and the change tracking run there. Default: the worktree holding all `files` when they are absolute paths in another one, else the session's working directory.",
+			},
 			check: { type: "string", description: "Shell command that passes with exit code 0 when the goal is reached, e.g. 'npm test -- parse.test.ts'. Keep it focused and fast. It runs with pipefail, so `… | tail -20` fails when the command before the pipe fails." },
 			context: { type: "string", description: "Short hints the child needs: the suspected cause, conventions, what not to touch." },
 			maxRounds: { type: "integer", minimum: 1, maximum: 20, description: "Most rounds (child turns between two checks), default 6." },
@@ -48,11 +62,14 @@ export const meta: WorkflowMeta = {
 		required: ["goal", "files", "check"],
 	},
 	budget: 5,
+	workspace: ["cwd", "files"],
 };
 
 interface Input {
 	goal: string;
 	files: string[];
+	/** Taken by the runner (meta.workspace): the run's `cwd`. */
+	cwd?: string;
 	check: string;
 	context?: string;
 	maxRounds?: number;
@@ -69,11 +86,10 @@ const tail = (output: string, lines: number) => {
 
 const exitText = (result: { exitCode: number | null; timedOut: boolean }) => (result.timedOut ? "timed out" : `exit ${result.exitCode}`);
 
-/** A path as changes() reports it: relative to cwd, without `./` or a trailing slash. */
-const relativePath = (path: string) => {
-	const trimmed = path.trim();
-	const relative = trimmed.startsWith(`${cwd}/`) ? trimmed.slice(cwd.length + 1) : trimmed;
-	return relative.replace(/^(\.\/)+/, "").replace(/\/+$/, "") || ".";
+/** A path of `files` as an absolute path in the run's directory. */
+const absolute = (path: string) => {
+	const trimmed = path.trim().replace(/^(\.\/)+/, "").replace(/\/+$/, "");
+	return trimmed.startsWith("/") ? trimmed : !trimmed || trimmed === "." ? cwd : `${cwd}/${trimmed}`;
 };
 
 export default async function ({ goal, files, check, context, maxRounds = 6, model = "anthropic/claude-sonnet-5-5", checkTimeoutSeconds = 600 }: Input) {
@@ -81,8 +97,7 @@ export default async function ({ goal, files, check, context, maxRounds = 6, mod
 	let result = await runCheck();
 	if (result.exitCode === 0) return { ok: true, rounds: 0, summary: "The check already passes; nothing to fix." };
 
-	const allowed = files.map(relativePath);
-	const isAllowed = (path: string) => allowed.some((entry) => entry === "." || path === entry || path.startsWith(`${entry}/`));
+	const allowed = files.map(absolute).join(", ");
 	const child = delegate({
 		target: { model },
 		title: `fix_loop: ${goal.slice(0, 60)}`,
@@ -92,17 +107,18 @@ export default async function ({ goal, files, check, context, maxRounds = 6, mod
 			"You make a failing check pass in a code repository. You start without the conversation that led here; everything you need is below or in the files.",
 			"",
 			`Goal: ${goal}`,
-			`Check: \`${check}\` (run it with bash; exit code 0 means it passes)`,
+			`Working directory: ${cwd}. Run every command there (\`cd ${cwd} && …\`) and use the absolute paths below.`,
+			`Check: \`${check}\` (run it with bash in the working directory; exit code 0 means it passes)`,
 			...(context?.trim() ? ["", `Context from the caller:\n${context.trim()}`] : []),
 			"",
-			`Read the failure, find its cause, change only ${files.join(", ")}, run the check, repeat until it passes. Fix the cause: do not weaken, skip or delete tests or the check, and do not commit. Changes to other files make the result fail until they are undone.`,
+			`Read the failure, find its cause, change only ${allowed}, run the check, repeat until it passes. Fix the cause: do not weaken, skip or delete tests or the check, and do not commit. Changes to other files make the result fail until they are undone.`,
 			"When the check passes, or you cannot make progress, stop and answer in one or two sentences: what you changed and why.",
 		].join("\n"),
 	});
 	let message = `The check fails (${exitText(result)}):\n${tail(result.output, 200)}`;
 	let rounds = 0;
 	let summary = "";
-	// Out-of-scope files the child changed in any round: while one differs from the start, it is the child's to undo.
+	// Files the child changed in any round: one outside `files` that differs from the start is the child's to undo.
 	const touched = new Set<string>();
 	let outside: string[] = [];
 	let others: string[] = [];
@@ -111,13 +127,14 @@ export default async function ({ goal, files, check, context, maxRounds = 6, mod
 		log(`round ${rounds}/${maxRounds}`);
 		const reply = await child.run(message);
 		summary = reply.text;
-		for (const path of reply.wrote) if (!isAllowed(path)) touched.add(path);
+		for (const path of reply.wrote) touched.add(path);
 		result = await runCheck();
-		const changedOutside = (await changes()).files.filter((path) => !isAllowed(path));
+		const inside = new Set((await changes(files)).files);
+		const changedOutside = (await changes()).files.filter((path) => !inside.has(path));
 		outside = changedOutside.filter((path) => touched.has(path));
 		others = changedOutside.filter((path) => !touched.has(path));
 		if (result.exitCode === 0 && !outside.length) break;
-		const note = outside.length ? `\nYou changed files outside ${files.join(", ")}: ${outside.join(", ")}. Undo those changes (put them back as they were); change only ${files.join(", ")}.` : "";
+		const note = outside.length ? `\nYou changed files outside ${allowed}: ${outside.map(absolute).join(", ")}. Undo those changes (put them back as they were); change only ${allowed}.` : "";
 		message =
 			result.exitCode === 0
 				? `The check passes (round ${rounds} of ${maxRounds}), but not with only the allowed files changed.${note}`

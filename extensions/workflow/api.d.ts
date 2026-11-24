@@ -129,15 +129,18 @@ declare function changes(paths?: string[]): Promise<{ files: string[]; diff: str
 /** This run's spending limit in USD and what llm() and delegates spent so far. Exceeding it aborts the run. */
 declare const budget: { readonly limit: number; readonly spent: number };
 
-/** Saved workflows, called with their input. They share this run's budget. */
+/** Saved workflows as their files are now (`workflows["my-name"]`), called with their input. They share this run's budget and working directory. */
 declare const workflows: Record<string, (input: Record<string, unknown>) => Promise<unknown>>;
 
-/** The session's working directory. */
+/** The run's working directory: the session's, or where a saved workflow's `workspace` input points. */
 declare const cwd: string;
 
 /**
- * A saved workflow is a file `<repo>/.pi/workflows/<name>.ts` that becomes the tool `<name>` from the
- * next turn, also in later sessions. Its top level only declares; imports are not available. E.g. a
+ * A saved workflow is a file `<repo>/.pi/workflows/<name>.ts` (`<repo>`: the session's repository or
+ * worktree) that becomes the tool `<name>` from the next turn, also in later sessions, and is
+ * `workflows[name]` in runs at once. `<name>`: a letter, then letters, digits, `_` or `-`. A file that
+ * cannot be used (name, syntax, meta) is reported in a message with its problem; the others still
+ * load. Its top level only declares; imports are not available. E.g. a
  * command you keep running with different arguments:
  *   export const meta: WorkflowMeta = { description: "Run one test file; failures only.", budget: 0.01,
  *     parameters: { type: "object", properties: { file: { type: "string" } }, required: ["file"] } };
@@ -155,4 +158,10 @@ interface WorkflowMeta {
 	budget: number;
 	/** When to use it, added to the system prompt while the tool is active. */
 	guidelines?: string[];
+	/**
+	 * Input properties that say where a run works; the first one the input sets decides. A string is
+	 * the directory itself; an array of paths runs it in the git checkout (e.g. another worktree) that
+	 * holds them all. Default: the session's working directory, where relative paths start.
+	 */
+	workspace?: string[];
 }

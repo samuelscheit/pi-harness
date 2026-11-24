@@ -732,7 +732,7 @@ describe("delegate() in t3", () => {
 		assert.equal(viewOf(journal).cost, spent, "the page counts it");
 		// Resumed: the failed run runs again (outside t3 here, in-process) and fails the same way; both attempts' cost counts
 		// (attempt 2 of the run on 2026-11-14 showed $1.82 of $12.81 when the failure's cost was not counted).
-		const resumed = await resumeWorkflow({ id: details.id }, { cwd: fx.repo, runtime: priced(runtime, 0.25), agentDir: fx.agentDir, llmCache: new Map(), library: () => new Map() });
+		const resumed = await resumeWorkflow({ id: details.id }, { cwd: fx.repo, runtime: priced(runtime, 0.25), agentDir: fx.agentDir, llmCache: new Map() });
 		assert.equal(resumed.details.status, "failed");
 		assert.equal(resumed.details.retriedCalls, 1);
 		assert.equal(resumed.details.replayedCalls, 0);
@@ -1038,7 +1038,7 @@ describe("the handle", () => {
 		assert.equal(inT3.details.status, "completed", inT3.details.error);
 		assert.match(inT3.text.split("\n\n").at(-1)!, /^delegate 1: the compaction failed: Compaction failed: Nothing to compact \(session too small\)$/);
 		faux.setResponses([say("short answer")]);
-		const inProcess = await runWorkflow({ source: code, filename: INLINE_FILE, inline: true }, 1, { cwd: fx.repo, runtime, agentDir: fx.agentDir, llmCache: new Map(), library: () => new Map() });
+		const inProcess = await runWorkflow({ source: code, filename: INLINE_FILE, inline: true }, 1, { cwd: fx.repo, runtime, agentDir: fx.agentDir, llmCache: new Map() });
 		assert.match(inProcess.text.split("\n\n").at(-1)!, /Nothing to compact \(session too small\)/);
 	});
 
@@ -1050,7 +1050,6 @@ describe("the handle", () => {
 			runtime,
 			agentDir: fx.agentDir,
 			llmCache: new Map(),
-			library: () => new Map(),
 			sessionDir: fx.sessionsDir,
 			parentSessionFile: join(fx.sessionsDir, "parent.jsonl"),
 		});
@@ -1150,7 +1149,7 @@ describe("questions go to the parent (onAsk)", () => {
 				return call("ask_user", { questions: [QUESTION] });
 			}),
 		);
-		const env = { cwd: fx.repo, runtime, agentDir: fx.agentDir, llmCache: new Map(), library: () => new Map(), sessionDir: fx.sessionsDir, parentSessionFile: join(fx.sessionsDir, "parent.jsonl") };
+		const env = { cwd: fx.repo, runtime, agentDir: fx.agentDir, llmCache: new Map(), sessionDir: fx.sessionsDir, parentSessionFile: join(fx.sessionsDir, "parent.jsonl") };
 		const code = "const a = delegate({ target: { model: 'faux/faux-1' }, tools: ['ask_user'], onAsk: async (questions) => { log('onAsk called'); return { [questions[0].id]: 'stop' }; } });\nreturn (await a.run('do the task')).text;";
 		let id = "";
 		const first = runWorkflow({ source: code, filename: INLINE_FILE, inline: true }, 1, { ...env, onStart: (run) => (id = run.id) });
@@ -1181,7 +1180,6 @@ describe("questions go to the parent (onAsk)", () => {
 			runtime,
 			agentDir: fx.agentDir,
 			llmCache: new Map(),
-			library: () => new Map(),
 			executeTool,
 			toolNames: ["ask_user"],
 		});
@@ -1302,7 +1300,7 @@ describe("delegate() without t3", () => {
 				inline: true,
 			},
 			1,
-			{ cwd: fx.repo, runtime, agentDir: fx.agentDir, llmCache: new Map(), library: () => new Map() },
+			{ cwd: fx.repo, runtime, agentDir: fx.agentDir, llmCache: new Map() },
 		);
 		assert.equal(details.status, "completed", details.error);
 		const { one, two } = value(text);
@@ -1318,7 +1316,7 @@ describe("delegate() without t3", () => {
 		);
 		assert.deepEqual(readdirSync(delegationsDir(fx.agentDir)), []);
 
-		const unknown = await runWorkflow({ source: "await delegate({ target: { model: 'faux/faux-1' }, tools: ['nope'] }).run('x');", filename: INLINE_FILE, inline: true }, 1, { cwd: fx.repo, runtime, agentDir: fx.agentDir, llmCache: new Map(), library: () => new Map() });
+		const unknown = await runWorkflow({ source: "await delegate({ target: { model: 'faux/faux-1' }, tools: ['nope'] }).run('x');", filename: INLINE_FILE, inline: true }, 1, { cwd: fx.repo, runtime, agentDir: fx.agentDir, llmCache: new Map() });
 		assert.match(unknown.details.error!, /unknown tool nope/);
 	});
 });
@@ -1776,11 +1774,11 @@ describe("templates", () => {
 				return say("in-process child done");
 			},
 		]);
-		const run = await runWorkflow({ source: "return (await delegate({ template: 'review' }).run('Review b.ts')).text;", filename: INLINE_FILE, inline: true }, 1, { cwd: fx.repo, runtime, agentDir: fx.agentDir, llmCache: new Map(), library: () => new Map() });
+		const run = await runWorkflow({ source: "return (await delegate({ template: 'review' }).run('Review b.ts')).text;", filename: INLINE_FILE, inline: true }, 1, { cwd: fx.repo, runtime, agentDir: fx.agentDir, llmCache: new Map() });
 		assert.equal(run.details.status, "completed", run.details.error);
 		assert.deepEqual(conversation(inProcess[0]!).slice(0, TEMPLATE_HISTORY.length), TEMPLATE_HISTORY);
 		assert.match(textOf(lastMessage(inProcess[0]!).content), /^harness-delegation: [\w-]+\nDelegated by the harness from template review \(built [^)]+\)\. When[\s\S]*Review b\.ts$/, "built already: no rebuild note");
-		const bad = await runWorkflow({ source: "await delegate({ template: 'review', target: { model: 'faux/other' } }).run('x');", filename: INLINE_FILE, inline: true }, 1, { cwd: fx.repo, runtime, agentDir: fx.agentDir, llmCache: new Map(), library: () => new Map() });
+		const bad = await runWorkflow({ source: "await delegate({ template: 'review', target: { model: 'faux/other' } }).run('x');", filename: INLINE_FILE, inline: true }, 1, { cwd: fx.repo, runtime, agentDir: fx.agentDir, llmCache: new Map() });
 		assert.match(bad.details.error!, /template review runs on faux\/faux-1/);
 	});
 });

@@ -7,8 +7,12 @@
 // runs the child side (child.ts), which applies a delegated child's spec.
 //
 // Saved workflows (library.ts) become tools of their own: `<harness>/workflows/*.ts` and
-// `<repository>/.pi/workflows/*.ts`. They are read on every run, so a workflow the agent saves is
-// callable from its next turn.
+// `<repository>/.pi/workflows/*.ts`. The folders are read before and after every turn, so a
+// workflow the agent saves is a tool from its next turn, and on every `workflows.*` call, so a run
+// finds it at once. A file that cannot be used (a bad name, a syntax error, invalid meta) is told to
+// the model once as a message, with its problem; the other workflows load. A deleted file's tool is
+// withdrawn. A saved workflow whose meta names a `workspace` runs in the directory its input names
+// (library.ts workspaceOf): fix_loop on files of another git worktree runs in that worktree.
 //
 // All are registered inactive. A rule (lib/rules.ts) switches them on for every session, an
 // experiment per arm (lib/experiments.ts): a saved workflow an experiment names follows that
@@ -32,7 +36,7 @@ import { delegatedChild } from "./child.ts";
 import { extendDelegateTool } from "./delegate-tool.ts";
 import { delegationsDir, sweepDelegations } from "./delegation.ts";
 
-import { HARNESS_WORKFLOWS, loadWorkflows, projectWorkflowsDir, type SavedWorkflow } from "./library.ts";
+import { HARNESS_WORKFLOWS, type Library, loadWorkflows, problemText, projectWorkflowsDir, type SavedWorkflow, savedRun, type WorkflowProblem } from "./library.ts";
 import { INLINE_FILE, type ResumeRequest, type RunEnv, resumeWorkflow, runWorkflow, type ToolOutcome, type WorkflowDetails, type WorkflowResult } from "./run.ts";
 import { sessionJobs } from "../background/jobs.ts";
 import { reportWork } from "../background/work.ts";
@@ -46,6 +50,8 @@ import { runState, sweepRuns } from "./journal.ts";
 import { stringify } from "yaml";
 
 export const WORKFLOW_TOOL = "workflow";
+/** The message that tells the model which saved workflows cannot be used. */
+export const PROBLEMS_MESSAGE = "workflow-problems";
 
 /** The script API as the model reads it: api.d.ts below its header. */
 const API = readFileSync(new URL("./api.d.ts", import.meta.url), "utf8").split("// ---\n")[1]!.trim();
@@ -107,7 +113,8 @@ export default function workflow(pi: ExtensionAPI, options: WorkflowExtensionOpt
 	/** The saved workflows registered now, and every name this extension registered in this process. */
 	let library = new Map<string, SavedWorkflow>();
 	const owned = new Set<string>();
-	let reported = "";
+	/** The problems the model was told, so each is told once (and again when it comes back after a fix). */
+	let told = new Set<string>();
 
 	/** The session's turn as t3 needs it for delegate starts; `active` for one created now. */
 	const turnOf = (sessionId: string, active = false) =>
@@ -133,7 +140,18 @@ export default function workflow(pi: ExtensionAPI, options: WorkflowExtensionOpt
 		return outcome(ctx.tools.find((t) => t.name === name), result.result as never, result.isError);
 	};
 
-	type Start = { kind: "new"; entry: Parameters<typeof runWorkflow>[0]; budget: number } | { kind: "resume"; request: ResumeRequest };
+	/** The saved workflows as their files are now; a name another tool has is a problem of its file. */
+	const current = (cwd: string): Library => {
+		const found = loadWorkflows(cwd, workflowDirs(cwd));
+		const foreign = new Set(pi.getAllTools().map((t) => t.name).filter((name) => !owned.has(name)));
+		for (const name of [...found.workflows.keys()].filter((n) => foreign.has(n))) {
+			found.problems.push({ name, file: found.workflows.get(name)!.file, problem: `a tool named ${name} exists already` });
+			found.workflows.delete(name);
+		}
+		return found;
+	};
+
+	type Start = { kind: "new"; entry: Parameters<typeof runWorkflow>[0]; budget: number; cwd?: string } | { kind: "resume"; request: ResumeRequest };
 	const run = async (callId: string, start: Start, signal: AbortSignal | undefined, onUpdate: ((r: { content: { type: "text"; text: string }[]; details: WorkflowDetails }) => void) | undefined, ctx: ExtensionToolContext) => {
 		const session = ctx.sessionManager;
 		const sessionId = session.getSessionId();
@@ -146,7 +164,8 @@ export default function workflow(pi: ExtensionAPI, options: WorkflowExtensionOpt
 		const toolNames = ctx.tools.map((t) => t.name);
 		let headline = "";
 		const env: RunEnv = {
-			cwd: ctx.cwd,
+			// A resume runs where the run started (its journal's header).
+			cwd: (start.kind === "new" && start.cwd) || ctx.cwd,
 			runtime: await runtime(),
 			agentDir,
 			llmCache,
@@ -158,7 +177,7 @@ export default function workflow(pi: ExtensionAPI, options: WorkflowExtensionOpt
 			parent: turnOf(sessionId, !ctx.isIdle()),
 			...(ctx.model ? { model: `${ctx.model.provider}/${ctx.model.id}` } : {}),
 			sessionId,
-			library: () => library,
+			library: () => current(ctx.cwd),
 			sessionDir: parentSessionFile ? session.getSessionDir() : undefined,
 			parentSessionFile,
 			signal,
@@ -269,36 +288,42 @@ export default function workflow(pi: ExtensionAPI, options: WorkflowExtensionOpt
 			promptGuidelines: saved.meta.guidelines,
 			// SAFETY: Pi validates arguments against any JSON Schema (pi-schema), not only TypeBox values; metaProblem checked it is an object schema.
 			parameters: saved.meta.parameters as unknown as TSchema,
-			execute: (callId, params, signal, onUpdate, ctx) =>
-				run(callId, { kind: "new", entry: { source: saved.source, filename: saved.file, inline: false, name: saved.name, input: params }, budget: saved.meta.budget }, signal, onUpdate, ctx),
+			execute: async (callId, params, signal, onUpdate, ctx) => run(callId, { kind: "new", ...(await savedRun(saved, params as Record<string, unknown>, ctx.cwd)) }, signal, onUpdate, ctx),
 		});
 	};
 
-	/** Register what changed in the workflow files: new and changed ones, and withdraw deleted ones. */
-	const refresh = (ctx: ExtensionContext) => {
-		const { workflows, problems } = loadWorkflows(ctx.cwd, workflowDirs(ctx.cwd));
-		const foreign = new Set(pi.getAllTools().map((t) => t.name).filter((name) => !owned.has(name)));
-		for (const name of [...workflows.keys()].filter((n) => foreign.has(n))) {
-			problems.push(`${workflows.get(name)!.file}: a tool named ${name} exists already`);
-			workflows.delete(name);
-		}
+	/** Register what changed in the workflow files: new and changed ones, and withdraw deleted ones; returns the files' problems. */
+	const refresh = (ctx: ExtensionContext): WorkflowProblem[] => {
+		const { workflows, problems } = current(ctx.cwd);
 		for (const [name, saved] of workflows) if (library.get(name)?.version !== saved.version) register(saved);
 		for (const name of library.keys()) {
 			if (!workflows.has(name)) pi.registerTool({ name, label: name, description: "withdrawn", parameters: Type.Object({}), exposure: "hidden", execute: async () => ({ content: [], details: undefined }) });
 		}
 		library = workflows;
-		const text = problems.join("\n");
-		if (text !== reported && text && ctx.hasUI) ctx.ui.notify(`workflow: skipped invalid workflows:\n${text}`, "warning");
-		reported = text;
+		return problems;
 	};
 
-	/** The selection with the saved workflows switched: by the experiment naming them, else like `workflow`. */
+	/** The message for problems the model was not told yet, or undefined. */
+	const tell = (problems: WorkflowProblem[]) => {
+		const texts = problems.map(problemText);
+		const fresh = texts.filter((text) => !told.has(text));
+		told = new Set(texts);
+		if (!fresh.length) return undefined;
+		const content = [
+			"Saved workflows that cannot be used (no tool, no workflows.*):",
+			...fresh.map((text) => `- ${text}`),
+			"Fix the file: the workflow folders are read again before and after every turn.",
+		].join("\n");
+		return { customType: PROBLEMS_MESSAGE, content, display: true };
+	};
+
+	/** The selection with the saved workflows switched: by the experiment naming them, else like `workflow`; with the files' problems. */
 	const switched = (ctx: ExtensionContext, selected: string[]) => {
-		refresh(ctx);
+		const problems = refresh(ctx);
 		const session = ctx.sessionManager;
 		const switches = toolSwitches(listExperiments(experimentsDir), session.getSessionId(), recordedArms(session.getEntries()));
 		const on = switches.get(WORKFLOW_TOOL) ?? selected.includes(WORKFLOW_TOOL);
-		return applyToolSwitches(selected, new Map([...library.keys()].map((name) => [name, switches.get(name) ?? on])));
+		return { tools: applyToolSwitches(selected, new Map([...library.keys()].map((name) => [name, switches.get(name) ?? on]))), problems };
 	};
 
 	pi.on("session_start", (_event, ctx) => {
@@ -313,8 +338,12 @@ export default function workflow(pi: ExtensionAPI, options: WorkflowExtensionOpt
 	pi.on("message_end", (event, ctx) => {
 		if (event.message.role === "assistant") flushEndRenders(ctx.sessionManager.getSessionId());
 	});
+	// Problems go with the turn's first message: a delegated child's tools are fixed, so it is not told.
 	pi.on("before_agent_start", (event, ctx) => {
-		event.systemPromptOptions.selectedTools = switched(ctx, event.systemPromptOptions.selectedTools);
+		const { tools, problems } = switched(ctx, event.systemPromptOptions.selectedTools);
+		event.systemPromptOptions.selectedTools = tools;
+		const message = child.active(ctx) ? undefined : tell(problems);
+		return message ? { message } : undefined;
 	});
 	// Registered after the switches above: a delegated child's tools replace them.
 	const child = delegatedChild(pi, delegationsDir(agentDir));
@@ -324,7 +353,9 @@ export default function workflow(pi: ExtensionAPI, options: WorkflowExtensionOpt
 	pi.on("turn_end", (_event, ctx) => {
 		if (child.active(ctx)) return;
 		const active = pi.getActiveTools();
-		const next = switched(ctx, active);
+		const { tools: next, problems } = switched(ctx, active);
 		if (next.length !== active.length || next.some((name, i) => name !== active[i])) pi.setActiveTools(next);
+		const message = tell(problems);
+		if (message) void pi.sendMessage(message, { deliverAs: "steer" });
 	});
 }

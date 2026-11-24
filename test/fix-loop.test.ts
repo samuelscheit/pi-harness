@@ -1,10 +1,11 @@
 // fix_loop (workflows/fix_loop.ts): green is the exit code of the whole check, never the exit code
 // of a filter at the end of a pipeline; only the child's own changes outside `files` go back to it,
-// never files someone else changes in the same tree meanwhile.
+// never files someone else changes in the same tree meanwhile; with `files` in another worktree it
+// works there.
 
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, before, beforeEach, describe, test } from "node:test";
@@ -13,7 +14,7 @@ import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall, registerFaux
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { parse as parseYaml } from "yaml";
 import { compile, evaluate } from "../extensions/workflow/compile.ts";
-import { HARNESS_WORKFLOWS } from "../extensions/workflow/library.ts";
+import { HARNESS_WORKFLOWS, loadWorkflows, savedRun } from "../extensions/workflow/library.ts";
 import { runWorkflow } from "../extensions/workflow/run.ts";
 
 // Loaded as the runtime loads a saved workflow: its types need the workflow globals, which this project leaves out.
@@ -104,16 +105,73 @@ async function fixLoop(steps: FauxResponseStep[], input: Record<string, unknown>
 				},
 		),
 	);
-	const file = join(HARNESS_WORKFLOWS, "fix_loop.ts");
-	const { details, text } = await runWorkflow(
-		{ source: readFileSync(file, "utf8"), filename: file, inline: false, name: "fix_loop", input: { goal: "make value.txt good", files: ["src"], check: "grep -q good src/value.txt", model: "faux/faux-1", ...input } },
-		1,
-		{ cwd: repo, runtime, agentDir: join(dir, "agent"), llmCache: new Map(), library: () => new Map() },
-	);
+	// Started as the tool starts it: in the directory its input names (meta.workspace).
+	const saved = loadWorkflows(repo, [HARNESS_WORKFLOWS]).workflows.get("fix_loop")!;
+	const start = await savedRun(saved, { goal: "make value.txt good", files: ["src"], check: "grep -q good src/value.txt", model: "faux/faux-1", ...input }, repo);
+	const { details, text } = await runWorkflow(start.entry, start.budget, { cwd: start.cwd, runtime, agentDir: join(dir, "agent"), llmCache: new Map() });
 	assert.equal(faux.state.callCount - calls, steps.length, "the child used every scripted step");
 	const outcome = parseYaml(text.slice(text.indexOf("\n\n") + 2)) as Outcome;
-	return { outcome, told, status: details.status };
+	return { outcome, told, status: details.status, cwd: start.cwd };
 }
+
+describe("fix_loop in another worktree (2026-11-23: it worked in the session's checkout and flagged other agents' changes there)", () => {
+	let worktree: string;
+	beforeEach(() => {
+		worktree = join(dir, "wt");
+		execFileSync("git", ["worktree", "add", "-q", "--detach", worktree], { cwd: repo });
+	});
+
+	test("files in the worktree: the child, the check and the change tracking work there; the main checkout's changes meanwhile are nobody's business", async () => {
+		let request = "";
+		const { outcome, cwd } = await fixLoop([
+			(context) => {
+				request = JSON.stringify(context);
+				parentEdits("src/value.txt", "the parent's own bad\n");
+				return call("bash", { command: `cd ${worktree} && sleep 0.3 && printf 'good\\n' > src/value.txt` });
+			},
+			() => {
+				parentEdits("other/parent.txt");
+				return say("Wrote good into src/value.txt.");
+			},
+		], { files: [join(worktree, "src")] });
+		assert.equal(cwd, worktree);
+		assert.equal(outcome.ok, true, outcome.lastCheckOutput);
+		assert.equal(outcome.rounds, 1);
+		assert.equal(outcome.outside, undefined);
+		assert.equal(outcome.changedByOthers, undefined, "the main checkout is not where it works");
+		assert.match(outcome.diff, /src\/value\.txt[\s\S]*-bad[\s\S]*\+good/);
+		assert.doesNotMatch(outcome.diff, /parent/);
+		assert.match(request, new RegExp(`Working directory: ${worktree}\\. Run every command there`));
+		assert.match(request, new RegExp(`change only ${worktree}/src,`));
+		assert.equal(readFileSync(join(repo, "src", "value.txt"), "utf8"), "the parent's own bad\n", "the main checkout was left to its owner");
+	});
+
+	test("an explicit cwd, files relative to it; out-of-scope changes there go back to the child with absolute paths", async () => {
+		const { outcome, told } = await fixLoop(
+			[call("bash", { command: "printf 'good\\n' > src/value.txt && printf 'hack\\n' > other/child.txt" }), say("Done."), say("Keeping it.")],
+			{ cwd: worktree, maxRounds: 2 },
+		);
+		assert.equal(outcome.ok, false);
+		assert.deepEqual(outcome.outside, ["other/child.txt"]);
+		assert.match(told[1]!, new RegExp(`You changed files outside ${worktree}/src: ${worktree}/other/child\\.txt\\.`));
+		assert.equal(readFileSync(join(repo, "other", "child.txt"), "utf8"), "committed\n");
+	});
+
+	test("files given through a symlink (macOS /var → /private/var) are the same files git reports", async () => {
+		const link = join(dir, "link");
+		symlinkSync(worktree, link);
+		const { outcome, cwd } = await fixLoop([call("write", { path: join(link, "src", "value.txt"), content: "good\n" }), say("Fixed.")], { files: [join(link, "src", "value.txt")] });
+		assert.equal(cwd, worktree);
+		assert.equal(outcome.ok, true, outcome.lastCheckOutput);
+		assert.equal(outcome.outside, undefined, "the canonical path is inside `files`");
+		assert.match(outcome.diff, /\+good/);
+	});
+
+	test("files in two checkouts are refused before anything runs", async () => {
+		const saved = loadWorkflows(repo, [HARNESS_WORKFLOWS]).workflows.get("fix_loop")!;
+		await assert.rejects(savedRun(saved, { goal: "g", check: "true", files: ["src", join(worktree, "src")] }, repo), /the paths in files lie in 2 checkouts .*give paths of one, or set cwd/);
+	});
+});
 
 describe("fix_loop: whose changes outside `files`", () => {
 	test("the parent's edits during the child's run, also while the child's bash runs, are reported, not sent to the child, and do not block green (2026-11-16)", async () => {
@@ -154,7 +212,7 @@ describe("fix_loop: whose changes outside `files`", () => {
 		assert.equal(outcome.outside, undefined, "undone");
 		assert.deepEqual(outcome.changedByOthers, ["other/parent.txt"]);
 		assert.equal(told.length, 2);
-		assert.match(told[1]!, /\n\nThe check passes \(round 1 of 6\), but not with only the allowed files changed\.\nYou changed files outside src: other\/child\.txt\. Undo those changes/);
+		assert.match(told[1]!, new RegExp(`\\n\\nThe check passes \\(round 1 of 6\\), but not with only the allowed files changed\\.\\nYou changed files outside ${repo}/src: ${repo}/other/child\\.txt\\. Undo those changes`));
 		assert.doesNotMatch(told[1]!, /parent\.txt/);
 		assert.doesNotMatch(outcome.diff, /other\//);
 	});
@@ -178,7 +236,7 @@ describe("fix_loop: whose changes outside `files`", () => {
 		assert.match(outcome.diff, /other\/child\.txt[\s\S]*\+hack/);
 		assert.doesNotMatch(outcome.diff, /parent\.txt/);
 		assert.equal(outcome.lastCheckOutput, undefined, "the check itself passes");
-		assert.match(told[1]!, /You changed files outside src: other\/child\.txt\./);
+		assert.match(told[1]!, new RegExp(`You changed files outside ${repo}/src: ${repo}/other/child\\.txt\\.`));
 	});
 
 	test("a file the child changed in an earlier round and left changed stays its own in later rounds", async () => {
@@ -194,6 +252,6 @@ describe("fix_loop: whose changes outside `files`", () => {
 		assert.equal(outcome.ok, false);
 		assert.deepEqual(outcome.outside, ["other/child.txt"], "changed in round 1, not undone in round 2");
 		assert.equal(outcome.changedByOthers, undefined);
-		assert.match(told[1]!, /\n\nThe check still fails \(exit 1, round 1 of 2\)[\s\S]*You changed files outside src: other\/child\.txt\./);
+		assert.match(told[1]!, new RegExp(`\\n\\nThe check still fails \\(exit 1, round 1 of 2\\)[\\s\\S]*You changed files outside ${repo}/src: ${repo}/other/child\\.txt\\.`));
 	});
 });

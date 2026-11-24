@@ -265,6 +265,61 @@ describe("workflow in a session", () => {
 		assert.equal(s.getActiveToolNames().includes("double"), false);
 	});
 
+	test("a hyphenated name is a tool; a broken file is told to the model once with its problem, the others load; told again when it breaks again (2026-11-23)", async () => {
+		const s = await newSession(idIn("B", "workflow"));
+		const seen: string[] = [];
+		const look = (then: FauxResponseStep): FauxResponseStep => (context, ...rest) => {
+			seen.push(JSON.stringify(context.messages));
+			return typeof then === "function" ? then(context, ...rest) : then;
+		};
+		const told = (text: string) => text.split("Saved workflows that cannot be used").length - 1;
+		respond(
+			call("write", { path: ".pi/workflows/design-rollout.ts", content: double }),
+			call("write", { path: ".pi/workflows/broken.ts", content: "export const meta = {;\n" }),
+			look(call("design-rollout", { n: 21 })),
+			fauxAssistantMessage("done"),
+		);
+		await s.prompt("go");
+		const rollout = results(s).find((r) => r.tool === "design-rollout")!;
+		assert.equal(rollout.error, false, rollout.text);
+		assert.match(rollout.text, /\n\ndouble: 42$/);
+		assert.equal(told(seen[0]!), 1, "the problem reached the model in the same turn");
+		assert.match(seen[0]!, /broken\.ts: [^"]*Unexpected token/);
+		assert.doesNotMatch(seen[0]!, /design-rollout\.ts: /);
+
+		respond(look(fauxAssistantMessage("ok")));
+		await s.prompt("again");
+		assert.equal(told(seen.at(-1)!), 1, "not told again while unchanged");
+
+		writeFileSync(join(repo, ".pi", "workflows", "broken.ts"), double);
+		respond(look(fauxAssistantMessage("ok")));
+		await s.prompt("fixed");
+		assert.equal(s.getActiveToolNames().includes("broken"), true);
+		assert.equal(told(seen.at(-1)!), 1);
+
+		writeFileSync(join(repo, ".pi", "workflows", "broken.ts"), "export default async function () {}\n");
+		rmSync(join(repo, ".pi", "workflows", "design-rollout.ts"));
+		respond(look(fauxAssistantMessage("ok")));
+		await s.prompt("broken again");
+		assert.equal(told(seen.at(-1)!), 2, "broken again after a fix: told again");
+		assert.match(seen.at(-1)!, /broken\.ts: no `export const meta/);
+		assert.equal(s.getActiveToolNames().includes("broken"), false);
+		assert.equal(s.getActiveToolNames().includes("design-rollout"), false, "a removed file's tool is withdrawn");
+	});
+
+	test("a problem present when the session starts is told with its first prompt", async () => {
+		mkdirSync(join(repo, ".pi", "workflows"), { recursive: true });
+		writeFileSync(join(repo, ".pi", "workflows", "bad.name.ts"), double);
+		const s = await newSession(idIn("B", "workflow"));
+		let seen = "";
+		respond((context) => {
+			seen = JSON.stringify(context.messages);
+			return fauxAssistantMessage("ok");
+		});
+		await s.prompt("go");
+		assert.match(seen, /Saved workflows that cannot be used[^"]*bad\.name\.ts: the file name must be a tool name/);
+	});
+
 	test("a saved workflow built with sh takes hostile arguments as literal text, also in a later session", async () => {
 		const greet = 'export const meta = { description: "Print a greeting.", budget: 0.01, parameters: { type: "object", properties: { who: { type: "string" }, times: { type: "integer", default: 1 } }, required: ["who"] } };\nexport default async function ({ who, times = 1 }) {\n  const r = await shell(sh`for i in $(seq 1 ${times}); do printf \'hi <%s>\\n\' ${who}; done`);\n  return r.output.trimEnd();\n}\n';
 		const hostile = "x'; touch pwned; echo '$(touch pwned2)`touch pwned3`\nnext line";

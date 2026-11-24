@@ -34,7 +34,7 @@ import { Phases } from "./phases.ts";
 import { compile, evaluate, inlineModule, type ScriptHost, scriptStack } from "./compile.ts";
 import { blockingCalls, Durable, type InFlightPolicy, isInterruption, isStop, retryableFailures, WorkflowStopped } from "./durable.ts";
 import { codeHash, currentSource, Journal, type JournalEntry, journalPath, newRunId, readJournal, RESUMABLE, type RunHeader, runDir, runState, SNAPSHOT_FILE } from "./journal.ts";
-import type { SavedWorkflow } from "./library.ts";
+import { type Library, missingWorkflow, workspaceOf } from "./library.ts";
 import { DEFAULT_LLM_MODEL, llm } from "./llm.ts";
 import { sh } from "./sh.ts";
 import { watchSteer } from "./steer.ts";
@@ -82,8 +82,8 @@ export interface RunEnv {
 	model?: string;
 	/** The calling session's id and file. */
 	sessionId?: string;
-	/** The saved workflows, for workflows.*. */
-	library: () => ReadonlyMap<string, SavedWorkflow>;
+	/** The saved workflows as their files are now, for workflows.*; default none. */
+	library?: () => Library;
 	sessionDir?: string;
 	parentSessionFile?: string;
 	signal?: AbortSignal;
@@ -680,10 +680,14 @@ async function execute(header: RunHeader, recorded: readonly JournalEntry[], jou
 					if (typeof name !== "string") return undefined;
 					return async (input: unknown = {}) => {
 						live();
-						const saved = env.library().get(name);
-						if (!saved) throw new Error(`no saved workflow ${name}; saved: ${[...env.library().keys()].join(", ") || "none"}`);
+						const library = env.library?.() ?? { workflows: new Map(), problems: [] };
+						const saved = library.workflows.get(name);
+						if (!saved) throw new Error(missingWorkflow(library, name));
 						const call: ToolCall = { type: "toolCall", id: `workflow-${name}`, name, arguments: input as ToolCall["arguments"] };
 						const checked = validateToolArguments({ name, description: "", parameters: saved.meta.parameters }, call);
+						// A nested workflow shares this run's globals, so it can only work where this run works.
+						const where = await workspaceOf(saved.meta, checked, env.cwd);
+						if (canonical(where) !== canonical(env.cwd)) throw new Error(`workflows.${name} works in ${where}, this run in ${env.cwd}: call the tool ${name} instead, which runs there`);
 						return durable.call({ kind: "workflow", args: { name, input: checked }, label: `workflow ${name}` }, async () => {
 							progress(`workflow ${name}`);
 							return { value: await load({ source: saved.source, filename: saved.file, inline: false }).run(checked) };
