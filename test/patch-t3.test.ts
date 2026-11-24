@@ -186,6 +186,7 @@ const ALL = [
 	"rollback-registers-thread",
 	"bridge-no-background-wait",
 	"antigravity-plugins",
+	"antigravity-no-native-subagents",
 ];
 
 describe("patchBundle", () => {
@@ -348,6 +349,34 @@ describe("patchBundle", () => {
 		}
 		return { texts, fileOf, patched, applied };
 	};
+	test("antigravity-no-native-subagents: every agy session denies its native subagents and workflows", { skip: !existsSync(original) && "t3 not installed" }, () => {
+		const { texts, fileOf, patched } = patchInstalled();
+		const file = fileOf(PATCHES.find((patch) => patch.name === "antigravity-no-native-subagents")!);
+		/** The bundle's antigravitySessionMeta, run with the release gates the bundle defines around it. */
+		const sessionMeta = (text: string) => {
+			const start = text.indexOf("function antigravitySessionMeta(");
+			const source = text.slice(start, text.indexOf("\n}\n", start) + 2);
+			const gates = ["function parseAntigravityVersion(", "function compareVersions(", "function antigravityWritesRunWorkflowSkill(", "function isQualifiedAntigravityRelease("]
+				.map((name) => {
+					const at = text.indexOf(name);
+					return text.slice(at, text.indexOf("\n}\n", at) + 2);
+				})
+				.join("\n");
+			return new Function(`${gates}\nconst antigravityAppendsSystemPrompt = (r) => isQualifiedAntigravityRelease(r.agentInfo?.version);\n${source}\nreturn antigravitySessionMeta;`)() as (
+				initializeResult: { agentInfo?: { version?: string } },
+				append?: string,
+			) => { antigravity: { disabledTools?: string[]; systemPrompt?: { append: string } } } | undefined;
+		};
+		const before = sessionMeta(texts.get(file)!);
+		assert.equal(before({ agentInfo: { version: "1.5.1" } }), undefined, "unpatched, agy 1.5.1 keeps invoke_subagent (2026-11-23)");
+		assert.deepEqual(before({ agentInfo: { version: "1.4.5" } })?.antigravity.disabledTools, ["run_workflow"]);
+		const after = sessionMeta(patched.get(file)!);
+		for (const version of ["1.4.5", "1.5.1", "1.3.0", undefined]) {
+			assert.deepEqual(after({ agentInfo: { version } })?.antigravity.disabledTools, ["invoke_subagent", "run_workflow"], `agy ${version}`);
+		}
+		assert.deepEqual(after({ agentInfo: { version: "1.4.5" } }, "rules")?.antigravity, { disabledTools: ["invoke_subagent", "run_workflow"], systemPrompt: { append: "rules" } });
+		assert.deepEqual(after({ agentInfo: { version: "1.5.1" } }, "rules")?.antigravity, { disabledTools: ["invoke_subagent", "run_workflow"] }, "the prompt append stays gated to 1.4.5");
+	});
 	test("patches t3's installed server bundle into valid JavaScript", { skip: !existsSync(original) && "t3 not installed" }, () => {
 		const { fileOf, patched, applied } = patchInstalled();
 		assert.deepEqual(applied, ALL);
@@ -1384,7 +1413,7 @@ describe("keeping t3 patched", () => {
 			const original = readFileSync(archive);
 			assert.match(
 				await keepPatched(app, tell),
-				new RegExp(`^patched apps/server/dist/chunk0\\.mjs, apps/server/dist/chunk1\\.mjs, apps/server/dist/chunk2\\.mjs, apps/server/dist/chunk3\\.mjs, apps/server/dist/chunk4\\.mjs \\(${ALL.join(", ")};`),
+				new RegExp(`^patched ${Object.keys(chunks).join(", ").replaceAll(".", "\\.")} \\(${ALL.join(", ")};`),
 			);
 			assert.deepEqual(readFileSync(`${archive}.pre-pi-harness`), original);
 			for (const path of Object.keys(chunks)) assert.equal(readFile(archive, path).toString(), patchedChunk(path), path);
@@ -1409,7 +1438,7 @@ describe("keeping t3 patched", () => {
 			const earlier = patchBundle(chunks[adapterChunk]!, chunkPatches[adapterChunk]!.filter((patch) => !fork(patch))).text;
 			writeArchive(archive, { ...chunks, [adapterChunk]: earlier });
 			const original = readFileSync(archive);
-			assert.match(await keepPatched(app, tell), /\(delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, thread-identity-search, background-released, background-released-contract, keyed-lock-contended, background-tasks-from-pi, task-id-resolution, thread-wait-description, thread-wait-report-contract, thread-wait-report, antigravity-plugins;/);
+			assert.match(await keepPatched(app, tell), /\(delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, thread-identity-search, background-released, background-released-contract, keyed-lock-contended, background-tasks-from-pi, task-id-resolution, thread-wait-description, thread-wait-report-contract, thread-wait-report, antigravity-plugins, antigravity-no-native-subagents;/);
 			assert.ok(!existsSync(`${archive}.pre-pi-harness`), "an already patched archive is not t3's own");
 			for (const path of Object.keys(chunks)) assert.equal(readFile(archive, path).toString(), patchedChunk(path), path);
 

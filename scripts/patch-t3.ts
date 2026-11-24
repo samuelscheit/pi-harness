@@ -211,6 +211,12 @@
 //   appended to the system prompt, their hooks as the profile's `config/hooks.json`; text generation
 //   stays on when that file holds only those hooks. The installed build also gave the agent no thread
 //   environment (`T3CODE_THREAD_ID`), which main passes; the patch merges it, as main does.
+// - antigravity-no-native-subagents (branch pi-dialogs-outlive-turns, "feat(antigravity): agy never
+//   spawns native subagents; T3 delegate_task only"): the installed build disabled only
+//   `run_workflow`, and only on agy 1.4.2–1.4.5, so agy kept `invoke_subagent` and spawned opaque,
+//   read-only native children instead of T3 threads (2026-11-23, four batches in one thread). Every
+//   session/new, load and resume now sends `disabledTools: ["invoke_subagent", "run_workflow"]`,
+//   which agy applies as a denylist and skips unknown names in, so it is safe on any build.
 //
 // Usage: node scripts/patch-t3.ts [path/to/T3 Code.app]   (default: T3 Code (Nightly))
 // Idempotent per patch: one already applied (its marker present) is skipped. The original archive
@@ -1593,6 +1599,17 @@ export const PATCHES: Patch[] = [
 					"\t\t\t\tspawn: piHarnessSpawn",
 					"\t\t\t}).pipe(provideService(SecureRandom, random));",
 				].join("\n"),
+			],
+		],
+	},
+	{
+		name: "antigravity-no-native-subagents",
+		file: "function antigravitySessionMeta(",
+		marker: 'disabledTools: ["invoke_subagent", "run_workflow"]',
+		edits: [
+			[
+				'...antigravityWritesRunWorkflowSkill(initializeResult.agentInfo?.version) ? { disabledTools: ["run_workflow"] } : {},',
+				'disabledTools: ["invoke_subagent", "run_workflow"],',
 			],
 		],
 	},
