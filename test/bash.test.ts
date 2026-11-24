@@ -16,6 +16,8 @@ import { Type } from "typebox";
 import background from "../extensions/background/index.ts";
 import { JOB_MESSAGE_TYPE, type Job, sessionJobs } from "../extensions/background/jobs.ts";
 import bashExtension, { jobsFile, readGroup, readJobs, recordLine } from "../extensions/bash/index.ts";
+import { delegatedChild } from "../extensions/workflow/child.ts";
+import { delegationMessage, readState, writeSpec } from "../extensions/workflow/delegation.ts";
 
 describe("record line", () => {
 	test("the record line writes the shell's pid, also into a path with quotes", () => {
@@ -149,7 +151,8 @@ function nestedBash(pi: ExtensionAPI) {
 const DETACH_MS = 600;
 const extensionErrors: string[] = [];
 
-async function newSession(detachAfterMs = DETACH_MS): Promise<AgentSession> {
+/** A session with the harness's background and bash extensions, then `extra` (loaded after them, as `workflow` is). */
+async function newSession(detachAfterMs = DETACH_MS, extra: ((pi: ExtensionAPI) => void)[] = []): Promise<AgentSession> {
 	const cwd = join(dir, "repo");
 	const settingsManager = SettingsManager.inMemory({});
 	const resourceLoader = new DefaultResourceLoader({
@@ -163,6 +166,7 @@ async function newSession(detachAfterMs = DETACH_MS): Promise<AgentSession> {
 			(pi: ExtensionAPI) => background(pi, { detachAfterMs, logRoot: join(dir, "logs") }),
 			(pi: ExtensionAPI) => bashExtension(pi, { dir: join(dir, "groups"), detachAfterMs, pollMs: 100 }),
 			nestedBash,
+			...extra,
 		],
 	});
 	await resourceLoader.reload();
@@ -426,6 +430,34 @@ describe("shared checkouts", () => {
 	const write = (path: string, content: string) => fauxAssistantMessage([fauxToolCall("write", { path, content })], { stopReason: "toolUse" });
 	const commitEnv = "GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t";
 
+	test("a delegated child's bash call takes only the files it names, not the new files another agent writes meanwhile (2026-11-24: fix_loop's child was told to undo the parent's new RouteSelector.tsx and moved it out)", async () => {
+		initRepo();
+		const delegations = join(dir, "delegations");
+		const spec = { id: "d-1" };
+		writeSpec(delegations, spec);
+		// Every tool_call handler loaded after bash sees the command the model wrote.
+		const seen: string[] = [];
+		const s = await newSession(DETACH_MS, [
+			(pi) => void delegatedChild(pi, delegations),
+			(pi) => pi.on("tool_call", (event) => void (event.toolName === "bash" && seen.push(String(event.input.command)))),
+		]);
+		const [started, release] = [marker(), marker()];
+		const command = `touch '${started}'; until [ -e '${release}' ]; do sleep 0.05; done; printf x > mine.txt`;
+		respond(bash(command), fauxAssistantMessage("Done."));
+		const prompting = s.prompt(delegationMessage(spec, 1, "write mine"));
+		await until("the child's command runs", () => existsSync(started));
+		// Another agent in the same checkout: a new file in a directory with brackets, and an edit of a tracked file.
+		mkdirSync(repoFile("src/app/[id]/_components"), { recursive: true });
+		writeFileSync(repoFile("src/app/[id]/_components/RouteSelector.tsx"), "the parent's new file\n");
+		writeFileSync(repoFile("a.ts"), "the parent's edit\n");
+		writeFileSync(release, "");
+		await prompting;
+		assert.equal(toolTexts(s)[0], "(no output)");
+		assert.deepEqual(seen, [command], "tool_call handlers see the command as written, without the harness's record line");
+		assert.deepEqual(readState(delegations, spec.id)?.wrote, [realpathSync(repoFile("mine.txt"))]);
+		assert.equal(readFileSync(repoFile("src/app/[id]/_components/RouteSelector.tsx"), "utf8"), "the parent's new file\n");
+	});
+
 	test("git stash, reset --hard, clean -f and whole-tree discards are refused before they run; other agents' work stays", async () => {
 		initRepo();
 		writeFileSync(repoFile("a.ts"), "another agent's work\n");
@@ -444,7 +476,7 @@ describe("shared checkouts", () => {
 		assert.match(texts[0]!, /^Not run: this command runs `git stash`:\n- `git stash`\n- `git stash pop`\n/);
 		assert.doesNotMatch(texts[0]!, /measured/, "nothing of the command ran");
 		assert.match(texts[1]!, /^Not run: this command runs `git reset --hard`/);
-		assert.match(texts[2]!, /^Not run: this command runs `git clean` with `-f`:\n- `nohup git clean -fd`/);
+		assert.match(texts[2]!, /^Not run: this command runs `git clean`:\n- `nohup git clean -fd`/);
 		assert.match(texts[3]!, /^Not run: this command discards the changes of the whole tree/);
 		assert.equal(texts[4], "listed\n");
 		assert.equal(readFileSync(repoFile("a.ts"), "utf8"), "another agent's work\n");

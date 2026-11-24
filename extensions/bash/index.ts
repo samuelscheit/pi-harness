@@ -15,7 +15,7 @@
 //   10 seconds or more, where a background job would wake the session at the same end (wait.ts).
 //
 // Agents share checkouts, so commands that throw away other agents' uncommitted work are refused
-// too (git.ts: `git stash`, `git reset --hard`, `git clean -f`, whole-tree discards), and so is a
+// too (git.ts: `git stash`, `git reset --hard`, `git clean`, whole-tree discards), and so is a
 // commit that takes changes the session's edit and write tools did not make (commit.ts), and a
 // commit or push gated on a pipeline whose status is a filter's (`tests | grep … && git commit`,
 // gate.ts) or run even when a test, lint or build before it failed (`tests; git commit`,
@@ -24,12 +24,16 @@
 // backtick in the body) is refused too, as is a double-quoted `tool` argument with a backtick substitution (heredoc.ts).
 //
 // Both rely on the process group: Pi runs every bash command as the leader of its own group
-// (detached spawn), and what the command starts stays in it. Before each bash call this extension
-// prefixes the command with lines that write the shell's `$$` (its pid, the group id) to a file
-// named after the call, and the shell's jobs (`jobs -l`: every `&` job, each process of a
-// pipeline) to `<file>.jobs` when the shell exits and before a `disown`. A command's own EXIT trap
-// runs as well (`trap` is wrapped to chain it, with the exit status in `$?`). The transcript keeps
-// the original command (Pi hands tool_call handlers a copy).
+// (detached spawn), and what the command starts stays in it. The tool runs each command after lines
+// that write the shell's `$$` (its pid, the group id) to a file named after the call, and the
+// shell's jobs (`jobs -l`: every `&` job, each process of a pipeline) to `<file>.jobs` when the
+// shell exits and before a `disown`. A command's own EXIT trap runs as well (`trap` is wrapped to
+// chain it, with the exit status in `$?`). Only the tool's `execute` adds these lines: the
+// transcript and every tool_call handler see the command as written. (2026-11-24: they were added
+// to the call's input in a tool_call handler, so the handlers of extensions loaded after this one
+// saw them; the `*)` of the `trap` wrapper made a delegated child's own-writes tracker take every
+// file another agent changed during any of its bash calls, and fix_loop told the child to undo the
+// parent's new files, which it moved out of the checkout.)
 //
 // Git in the tool's shells runs without fsmonitor (git-env.ts), and the `index.lock` a killed
 // call's git left is removed (locks.ts).
@@ -116,10 +120,10 @@ export function readGroup(file: string): number | undefined {
 const POLL_MS = 1000;
 
 /** What the tool refuses to run, for its description. */
-const REFUSED = "Refused before they run: `setsid`, a foreground wait (`gh run watch`, `gh pr checks --watch`, `sleep` of 10 s or more outside a background job; per iteration in a loop; a loop calling `gh` with a sleep under 60 s per iteration, also in a background job: it exhausts the shared GitHub API rate limit, use one `gh run watch <id> --exit-status > log 2>&1 &`), `git stash` (except `list`/`show`), `git reset --hard`, `git clean -f`, whole-tree discards (`git checkout -- .`, `git restore .`), a `git push <remote> <branch>` while HEAD is detached or on another branch (it pushes the old branch, not your commit; push `HEAD:<branch>`), a `git commit` on a detached HEAD (unless `PI_DETACHED_COMMIT=1`), kill by name (`pkill`, `killall`: they hit other agents' processes; use `kill <pid>`), a `git commit` of changes your edit and write tools did not make, a commit or tag message read from a file (`-F <file>`; use `-F -` with a heredoc), a commit or push gated (`&&`, `||`, `if`, `set -e`) on a pipeline ending in a filter (`tests | grep … && git commit`) without `set -o pipefail`, a commit, push, PR or publish that runs even when a test, lint or build before it fails (`tests; git commit`), and a `tool` command fed a heredoc with an unquoted delimiter whose body the shell expands (use `<<'EOF'`), or a `tool` command with a double-quoted argument holding a backtick (the shell runs it and drops text: use single quotes, or `--<arg> -` with a quoted heredoc).";
+const REFUSED = "Refused before they run: `setsid`, a foreground wait (`gh run watch`, `gh pr checks --watch`, `sleep` of 10 s or more outside a background job; per iteration in a loop; a loop calling `gh` with a sleep under 60 s per iteration, also in a background job: it exhausts the shared GitHub API rate limit, use one `gh run watch <id> --exit-status > log 2>&1 &`), `git stash` (except `list`/`show`), `git reset --hard`, `git clean` (except `-n`), whole-tree discards (`git checkout -- .`, `git restore .`), a `git push <remote> <branch>` while HEAD is detached or on another branch (it pushes the old branch, not your commit; push `HEAD:<branch>`), a `git commit` on a detached HEAD (unless `PI_DETACHED_COMMIT=1`), kill by name (`pkill`, `killall`: they hit other agents' processes; use `kill <pid>`), a `git commit` of changes your edit and write tools did not make, a commit or tag message read from a file (`-F <file>`; use `-F -` with a heredoc), a commit or push gated (`&&`, `||`, `if`, `set -e`) on a pipeline ending in a filter (`tests | grep … && git commit`) without `set -o pipefail`, a commit, push, PR or publish that runs even when a test, lint or build before it fails (`tests; git commit`), and a `tool` command fed a heredoc with an unquoted delimiter whose body the shell expands (use `<<'EOF'`), or a `tool` command with a double-quoted argument holding a backtick (the shell runs it and drops text: use single quotes, or `--<arg> -` with a quoted heredoc).";
 /** How to work beside other agents, for the tool's guidelines. */
 const SHARED_CHECKOUT_GUIDELINE =
-	"Other agents may work in the same checkout or worktrees of the same repository, so `git stash` (except `list`/`show`), `git reset --hard`, `git clean -f` and whole-tree discards (`git checkout -- .`, `git restore .`) are refused: for a clean state use `git worktree add /tmp/<name> HEAD`, and restore or commit only your own paths. A `git commit` that would take changes your edit and write tools did not make is refused with the paths; after `git diff` shows they are yours, run it as `PI_COMMIT_CHECKED=1 git commit …`. Pass a commit message on stdin from a quoted heredoc in the same command (`git commit --only <paths> -F - <<'EOF'`), never through a message file: parallel agents overwrite each other's files in /tmp. For the same reason scratch work goes in a directory of your own, `D=$(mktemp -d) && cd \"$D\" && …`, never a fixed name in /tmp: such a name is often taken (2026-11-16: `mkdir -p /tmp/mm` met another agent's binary, the commands after `;` ran in /tmp itself, and `wc -c *` hung on its FIFOs until the timeout). Join a `cd` to the commands that depend on it with `&&`.";
+	"Other agents may work in the same checkout or worktrees of the same repository, so `git stash` (except `list`/`show`), `git reset --hard`, `git clean` (except `-n`) and whole-tree discards (`git checkout -- .`, `git restore .`) are refused: for a clean state use `git worktree add /tmp/<name> HEAD`, and restore or commit only your own paths. A `git commit` that would take changes your edit and write tools did not make is refused with the paths; after `git diff` shows they are yours, run it as `PI_COMMIT_CHECKED=1 git commit …`. Pass a commit message on stdin from a quoted heredoc in the same command (`git commit --only <paths> -F - <<'EOF'`), never through a message file: parallel agents overwrite each other's files in /tmp. For the same reason scratch work goes in a directory of your own, `D=$(mktemp -d) && cd \"$D\" && …`, never a fixed name in /tmp: such a name is often taken (2026-11-16: `mkdir -p /tmp/mm` met another agent's binary, the commands after `;` ran in /tmp itself, and `wc -c *` hung on its FIFOs until the timeout). Join a `cd` to the commands that depend on it with `&&`.";
 
 export interface BashOptions {
 	/** Directory for the group files; default a per-process directory in the system temp dir. */
@@ -165,8 +169,6 @@ export default function bash(pi: ExtensionAPI, options: BashOptions = {}) {
 		const id = ctx.sessionManager.getSessionId();
 		const reasons = [setsid.length > 0 ? refusal(setsid) : undefined, waitRefusal(command), gitRefusal(command), headRefusal(command, ctx.cwd), killRefusal(command), messageFileRefusal(command), gateRefusal(command) ?? ungatedRefusal(command), toolHeredocRefusal(command), toolQuotedArgumentRefusal(command), commitRefusal(sessionFiles(id), command, ctx.cwd)].filter((r) => r !== undefined);
 		if (reasons.length > 0) return { block: true, reason: reasons.join("\n\n") };
-		mkdirSync(sessionDir(id), { recursive: true });
-		event.input.command = recordLine(groupFile(id, event.toolCallId)) + event.input.command;
 	});
 
 	// A reload keeps the session and its processes. Otherwise the session ends here (its jobs and
@@ -204,13 +206,11 @@ export default function bash(pi: ExtensionAPI, options: BashOptions = {}) {
 			"Jobs a command starts with `&` (a server for a test, parallel jobs) may keep running after it: the tool tracks each one and its end reaches you as a new message. Redirect their output to a file (`./server > server.log 2>&1 &`): output to the tool's pipe is lost once the command returns. Processes that programs start on their own (a daemon such as git's fsmonitor, the `&` jobs of a script or `bash -c`) are named in the result but not tracked: to be told when a script's job ends, run the script itself with `&`. `setsid` is refused.",
 			SHARED_CHECKOUT_GUIDELINE,
 		],
-		// Run the built-in call with `tool` on its PATH and adopt what it left; the result (or error) names the leftovers.
+		// Run the built-in call after the record line, with `tool` on its PATH, and adopt what it left; the result (or error) names the leftovers.
 		async execute(callId, params, signal, onUpdate, ctx) {
 			const sessionId = ctx.sessionManager.getSessionId();
-			// The command as written, after the record line the tool_call handler put before it.
-			const line = recordLine(groupFile(sessionId, callId));
-			if (!params.command.startsWith(line)) return builtin.execute(callId, params, signal, onUpdate, ctx);
-			const command = params.command.slice(line.length);
+			const { command } = params;
+			mkdirSync(sessionDir(sessionId), { recursive: true });
 			const startedAt = Date.now();
 			const bridge = await openBridge(ctx as ExtensionToolContext, signal, binDir, sessionJobs(sessionId), pollMs);
 			// Whether git ran in the call's group when it was killed (locks.ts): this timer and abort
@@ -224,7 +224,7 @@ export default function bash(pi: ExtensionAPI, options: BashOptions = {}) {
 			const deadline = typeof params.timeout === "number" && params.timeout > 0 && Number.isFinite(params.timeout) ? setTimeout(beforeKill, params.timeout * 1000) : undefined;
 			let outcome: { result: Awaited<ReturnType<typeof builtin.execute>> } | { error: unknown };
 			try {
-				outcome = { result: await builtin.execute(callId, { ...params, command: bridge.line + params.command }, signal, onUpdate, ctx) };
+				outcome = { result: await builtin.execute(callId, { ...params, command: bridge.line + recordLine(groupFile(sessionId, callId)) + command }, signal, onUpdate, ctx) };
 			} catch (error) {
 				outcome = { error };
 			} finally {

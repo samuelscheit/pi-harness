@@ -9,7 +9,8 @@
 //   worktree; the stash list is shared by all worktrees of a repository, so `stash@{0}` was
 //   another package's work. A written rule did not stop the second one.
 // So the tool refuses them: `git stash` except `list` and `show`, `git reset --hard`, `git clean`
-// with `-f`, and discards of the whole tree (`git checkout -- .`, `git checkout -f`,
+// except a dry run (`-n`; with `-c clean.requireForce=false` it deletes without `-f`), and discards
+// of the whole tree (`git checkout -- .`, `git checkout -f`,
 // `git restore .`, `git switch --discard-changes`). Each refusal names the safe way: a separate
 // worktree for a clean state, the own paths for a commit or a restore.
 
@@ -35,7 +36,7 @@ function kindOf({ subcommand, args }: GitCommand): Kind | undefined {
 		case "reset":
 			return args.includes("--hard") ? "reset" : undefined;
 		case "clean":
-			return has(args, "--force", "f") && !has(args, "--dry-run", "n") ? "clean" : undefined;
+			return has(args, "--dry-run", "n") ? undefined : "clean";
 		case "checkout":
 			return has(args, "--force", "f") || pathspecs(args).some((p) => WHOLE_TREE.test(p)) ? "discard" : undefined;
 		case "restore": {
@@ -70,9 +71,9 @@ const MESSAGES: Record<Kind, { does: string; lines: string[] }> = {
 		],
 	},
 	clean: {
-		does: "runs `git clean` with `-f`",
+		does: "runs `git clean`",
 		lines: [
-			`\`git clean -f\` deletes every untracked file, other agents' new files too. ${SHARED}`,
+			`\`git clean\` deletes every untracked file, other agents' new files too (with \`-f\`, or without it under \`-c clean.requireForce=false\`). ${SHARED}`,
 			"Delete the files you made by name (`rm <path>`); `git status --short` lists the untracked ones and `git clean -n` shows what it would delete.",
 			CLEAN_STATE,
 		],
