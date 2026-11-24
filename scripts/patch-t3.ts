@@ -49,10 +49,11 @@
 //   sends the items of `background_work` (`pi.setBackgroundWork(key, items)`), and the adapter lists
 //   one awaited task per item instead of the fixed one: a `command` (with its shell command) or a
 //   `background_task`, described by its label, start, pid or process group, log and live view, with
-//   its tool call's turn item. The contract takes `command` and `itemId` (the installed build
-//   predates them) and `providerInstanceId` on every kind; derived pending work sets the instance on
-//   every task a provider thread reports, and a thread stays a live MCP caller while any such task
-//   runs, not only a subagent (a Pi command or workflow that calls t3 tools after its run). The patch
+//   its tool call's turn item. The contract takes `providerInstanceId` on every kind (t3 has
+//   `command` and `itemId` natively since 0.1.12); derived pending work sets the instance on every
+//   task a provider thread reports, and `hasPendingBackgroundSubagent` (a live MCP caller, and a
+//   delegate_task dispatch from a run that ended) accepts any such task, not only a subagent (a Pi
+//   command or workflow that calls t3 tools after its run). The patch
 //   edits background-caller's result, so the markers of background-work and background-caller name
 //   what survives it.
 // - delegate-fork-schema, delegate-fork-tool, delegate-fork-runtime (same branch, "feat(orchestrator):
@@ -63,10 +64,11 @@
 //   cache. The child takes the source run's exact model selection; `target`, a worktree, a non-Pi
 //   source or one without a session file are refused. The child's first turn start runs the
 //   adapter's existing native fork (`pi --fork <source session file>` in the child's checkout, no
-//   turn boundary: the whole branch up to now, mid-turn included), and a failed fork fails the run
-//   instead of starting without the history. The task message starts "Forked from <source link>".
-//   The patch spans three chunks of t3's server bundle: the contracts, the MCP service, and the
-//   orchestrator with the Pi adapter.
+//   turn boundary: the whole branch up to now, mid-turn included, so it skips t3's check that the
+//   source run is settled). A native fork that fails falls back, as t3's own forks do, to a fresh
+//   session given a summary of the source's history. The task message starts "Forked from <source
+//   link>". The patch spans three chunks of t3's server bundle: the contracts, the MCP service, and
+//   the orchestrator (dispatch and turn start).
 // - delegate-template-schema, delegate-template-tool, delegate-template-runtime (same branch,
 //   "feat(orchestrator): delegate_task can start a Pi child from a session template"):
 //   `delegate_task({ forkSessionFile, task })` starts the child from a copy of a Pi session file,
@@ -98,12 +100,14 @@
 //   second agent in the same worktree (2026-11-12). A turn ending on a transport failure (timeouts,
 //   connection and socket errors, gateway 502/504/52x; not a client, auth, quota or context error) is
 //   now interrupted with the cause as its reason, its error shown as a retryable `transport_error`.
-// - background-released, background-released-contract (mirror t3code's branch pi-dialogs-outlive-turns,
+// - background-released, background-released-contract, background-released-holds (mirror t3code's
+//   branch pi-dialogs-outlive-turns,
 //   "feat(orchestrator): background work marked `awaited: false` holds no result"): every Pi job held a
 //   delegated child's result until it ended, so a child that submitted its result and left a 3-hour
 //   Miri run going never reached its parent (2026-11-15). The harness marks a child's jobs
 //   `awaited: false` once it submitted its run's result; the adapter takes the flag (default still
-//   awaited), the contract's `awaited` is a boolean, and `backgroundWorkHoldsCompletion` lets an
+//   awaited), the contract's `awaited` is a boolean (also in thread_list's task, which would reject
+//   `false`), and `backgroundWorkHoldsCompletion` (background-released-holds: another chunk) lets an
 //   explicit `false` hold nothing, whatever the kind. The jobs still wake the child; a delivered
 //   result is not delivered again.
 // - between-turns-ordinal (mirrors t3code's branch pi-dialogs-outlive-turns, "fix(client-runtime,
@@ -115,14 +119,14 @@
 //   (2026-11-16). The adapter now remembers its newest turn and orders such a dialog after its
 //   items. t3code also keeps an open question's row in the renderer whatever its ordinal; that half
 //   is in the minified client, which this script does not patch.
-// - effect-slot-wait (backports t3code main's EFFECT_WORKER_SLOT_WAIT), effect-slot-handback and
-//   keyed-lock-contended (mirror t3code's branch pi-dialogs-outlive-turns, 7e099329 "an effect waiting
-//   on another thread's checkpoint lock hands its worker slot back"): every thread's effects share 4
-//   worker slots, and a slot waited for its effect without limit. Delegated children in a huge repo
-//   (law-formalization, 1M tracked files, a checkpoint capture ~40 s) held all 4 while waiting on that
-//   repo's checkpoint lock, so a turn start in another repo waited 6 minutes for a slot: the user's
-//   messages reached Pi minutes late (2026-11-16, thread c07fa621). A slot now moves on after 30 s, and
-//   at once when its effect is about to wait on a contended workspace lock (the effect finishes later).
+// - effect-slot-handback and keyed-lock-contended (mirror t3code's branch pi-dialogs-outlive-turns,
+//   7e099329 "an effect waiting on another thread's checkpoint lock hands its worker slot back"):
+//   every thread's effects share 4 worker slots. Delegated children in a huge repo (law-formalization,
+//   1M tracked files, a checkpoint capture ~40 s) held all 4 while waiting on that repo's checkpoint
+//   lock, so a turn start in another repo waited 6 minutes for a slot: the user's messages reached Pi
+//   minutes late (2026-11-16, thread c07fa621). t3 itself now lets a slot move on after 30 s
+//   (EFFECT_WORKER_SLOT_WAIT); with these patches it moves on at once when its effect is about to wait
+//   on a contended workspace lock (the effect finishes later).
 // - background-tasks-from-pi (mirrors t3code's branch pi-dialogs-outlive-turns, 8a12369c "a thread's
 //   pending tasks are always Pi's last report"): idle Pi threads listed jobs that had ended an hour
 //   before (2026-11-16). A turn start installs the orchestrator's copy of the thread, whose task list
@@ -142,7 +146,8 @@
 //   parent then called task_status with the task id's last UUID and got `task_not_found … does not
 //   belong to thread <its own thread>`, which read as if its thread had changed. Both tools now take
 //   a task id, any part of it unique among the thread's tasks, or its child's thread id, part or link
-//   (that child's newest task); an unknown or ambiguous one fails naming the thread's newest tasks.
+//   (t3-thread or hosted; that child's newest task); an unknown or ambiguous one fails naming the
+//   thread's newest tasks.
 // - question-descriptions (a Pi question's option carries a description): the questions patch filled
 //   each option's description with its label, so the card could not say what an option means, and an
 //   agent explained only in its thinking and asked again, twice (thread fa34a168, 2026-11-18). Pi's
@@ -156,6 +161,9 @@
 //   status cancelled." and the parent read its decisions as dropped and sent them again
 //   (2026-11-19, thread 7761f101; 15 such tasks since 2026-11-14, every one delivered). Such a task
 //   now completes with where its message went: the run it steered, whose end carries the reply.
+//   t3 still does not (checked 0.1.12-nightly.20261124: the promoted run's task runs are only that
+//   cancelled run). The task's moved message is read by id: the child controls t3 reads for a
+//   task's end hold only monitor and completion-wake messages.
 // - promoted-run-wait (`t3_thread_wait` on such a run follows its message): waiting with the queued
 //   run's id returned `cancelled` at once; it now waits for the run the message was moved into and
 //   returns that run.
@@ -163,15 +171,16 @@
 //   takes the latest run, also one that had already ended, which read as "no way to wait for the
 //   next run" (2026-11-19); the description names `t3_thread_send`'s `runId`.
 // - thread-wait-report (a `t3_thread_wait` that times out says why, and what changed): the server
-//   silently clamps `timeoutMs` to 60 minutes (a coordinator asked for 6 h, every wait ended after 60
-//   min and was restarted), and a timed-out result carried only the selected run's status, so a wait on
+//   silently clamps `timeoutMs` (to 60 minutes then, to 45 s since 0.1.12-nightly.20261124: a
+//   coordinator asked for 6 h, every wait ended after the cap and was restarted), and a timed-out result carried only the selected run's status, so a wait on
 //   a child whose run had long completed read "completed, timedOut" with no reason: with
 //   `untilDelegatedWorkSettled` the wait also holds on the thread's tasks, their undelivered
 //   completions and its awaited background jobs (a git fsmonitor daemon, a dead wait loop). The coordinator
 //   restarted such waits for hours without checking (2026-11-19/20; the user's rule "do not fake being
 //   productive by iteratively waiting" recurred in 4 sessions). A timed-out result now carries
 //   `timeout` (requested, effective, maximum, capped), `thread` (its status, latest run, the work state
-//   and what `holding` the wait) and a `note` saying what to do; the description names the cap.
+//   and what `holding` the wait) and a `note` saying what to do; the description names the cap,
+//   computed from t3's own `MAX_WAIT_TIMEOUT_MS`.
 //   A wait whose run (or, with `untilDelegatedWorkSettled`, whose work) is over returns at once, as
 //   t3's `waitForThread` always did (checked: it evaluates before it subscribes).
 // - bridge-long-calls (a t3 tool call may take longer than Pi's HTTP idle timeout): t3's Pi
@@ -190,33 +199,21 @@
 //   `origin: "notification"` for such a message, and Pi (vendor/pi) gives its extensions input
 //   source "notification". A user's own server-relayed answer (`createdBy: "user"`, e.g. an async
 //   answer to a question) stays a user message.
-// - rollback-registers-thread (backports t3code main: a rollback on a fresh Pi runtime loads the
-//   thread's session first): rolling back a message started a new Pi runtime for a thread whose
-//   session had been released (idle unload, t3 restart), and the adapter refused at once with "Pi
-//   session has no registered thread", so every rollback of such a thread failed (2026-11-21, thread
-//   mcp:f67b3905). It now switches the runtime to the thread's persisted session file (unpublished:
-//   the rollback service persists the snapshot it returns) and forks from there.
-// - bridge-no-background-wait (Pi gets no `t3_background_wait`): the tool marks a provider's own
-//   background tasks as awaited, which only Claude's adapter implements (`awaitBackgroundTasks`), so
-//   for Pi every call failed with "This provider cannot mark background work as awaited" while the
-//   tool list offered it, and agents told to park on their children with it tried and fell back to
-//   `t3_thread_wait` (2026-11-21). Pi needs no such mark: the harness reports its jobs to t3 as awaited
-//   tasks (background-items) and waits with `goal` `wait`, which also names delegated children. The
-//   bridge no longer registers the tool. Inside the template literal t3 writes out as Pi's extension.
 // - antigravity-plugins (branch feat/antigravity-plugins, "feat(server): Antigravity sessions load the
 //   plugins registered in their profile" and "feat(server): run Antigravity plugins' SessionStart
 //   hooks for ACP sessions"): `agy acp` never reads plugins.json, so T3's Antigravity threads got none
 //   of the pi-harness plugin (rules, MCP tools, hooks). A thread's session now gets its profile's
 //   plugins: their MCP servers, their rules and what their SessionStart hooks inject (experiment arms)
 //   appended to the system prompt, their hooks as the profile's `config/hooks.json`; text generation
-//   stays on when that file holds only those hooks. The installed build also gave the agent no thread
-//   environment (`T3CODE_THREAD_ID`), which main passes; the patch merges it, as main does.
+//   stays on when that file holds only those hooks. Applied to thread sessions only (t3 merges the
+//   thread environment, `T3CODE_THREAD_ID`, into the spawn; SessionStart hooks run with it).
 // - antigravity-no-native-subagents (branch pi-dialogs-outlive-turns, "feat(antigravity): agy never
-//   spawns native subagents; T3 delegate_task only"): the installed build disabled only
-//   `run_workflow`, and only on agy 1.4.2–1.4.5, so agy kept `invoke_subagent` and spawned opaque,
+//   spawns native subagents; T3 delegate_task only"): t3 disables no agy tool (it once disabled
+//   `run_workflow` on agy 1.4.2–1.4.5 only), so agy keeps `invoke_subagent` and spawns opaque,
 //   read-only native children instead of T3 threads (2026-11-23, four batches in one thread). Every
-//   session/new, load and resume now sends `disabledTools: ["invoke_subagent", "run_workflow"]`,
-//   which agy applies as a denylist and skips unknown names in, so it is safe on any build.
+//   session/new, load and resume now sends `disabledTools: ["invoke_subagent", "run_workflow"]` in
+//   `antigravitySessionMeta`, beside the system-prompt append t3 sends when agy advertises it; agy
+//   applies the list as a denylist and skips unknown names in it, so it is safe on any build.
 // - antigravity-restart-after-interrupt (branch pi-dialogs-outlive-turns, f5417c549 "fix(antigravity):
 //   replace agy after every interrupt"): a cancelled turn can leave agy's localharness dead (websocket
 //   closed 1000); agy's one in-process rebuild on the next prompt then fails and drops the session. The
@@ -227,15 +224,19 @@
 //   fails with -32603 `Session not found: <id>`; the installed flavor had no
 //   `restartRuntimeAfterPromptError`, so T3 kept prompting the dead session forever. Such an error now
 //   marks the runtime for replacement.
-// - acp-session-lost-retry (same branch, 8bc27606d's `sessionLostUpdate` plus 8278ec26b "fix(acp):
-//   re-send a prompt whose agent lost the session, inside the same turn"): agy answers a prompt after
-//   a failed rebuild with only "Agent connection was lost and could not be re-established: …" and
-//   `end_turn`, and the user's message was lost (2026-11-23 thread 9030e27a runs 35/36, 2026-11-24
-//   `…p197-p130d-neon-agy` runs 2/3). The ACP adapter now hides that message; when it was the prompt's
-//   only output it replaces the process, loads the same session and re-sends the prompt once inside
-//   the same turn (under the runtime transition permit, with a fresh callback generation and fresh
-//   per-prompt deferreds). A second loss, a failed reload, or output before the loss fails the turn
-//   with the runtime marked for replacement; a Stop before the retry starts ends the turn interrupted.
+// - antigravity-session-lost-update, acp-session-lost-retry (same branch, 8bc27606d's
+//   `sessionLostUpdate` plus 8278ec26b "fix(acp): re-send a prompt whose agent lost the session,
+//   inside the same turn"): agy answers a prompt after a failed rebuild with only "Agent connection
+//   was lost and could not be re-established: …" and `end_turn`, and the user's message was lost
+//   (2026-11-23 thread 9030e27a runs 35/36, 2026-11-24 `…p197-p130d-neon-agy` runs 2/3). The
+//   Antigravity flavor (server chunk) recognizes that message as `sessionLostUpdate`; the ACP adapter
+//   (its own chunk) hides it, and when it was the prompt's only output, `followPrompt` hands the turn
+//   to a retry instead of settling it: under the runtime transition permit it quarantines the old
+//   transport, replaces the process (`restartRuntimeAfterTeardownIfRequired`, which also resets the
+//   per-session prompt state), loads the same session and re-sends the prompt once inside the same
+//   turn with fresh per-prompt deferreds. A second loss, a failed reload, or output before the loss
+//   fails the turn with the runtime marked for replacement; a Stop before the retry starts ends the
+//   turn interrupted. A steer's prompt is not retried (it follows output already shown).
 // - followup-held-for-child-work, followup-held-for-child-work-status (a follow-up task waits on the
 //   child's own work, as the original task does): t3 holds a child's original task while the child,
 //   its turn over, still waits on its own delegated tasks or awaited background jobs (workState
@@ -248,8 +249,11 @@
 //   child's latest result is held while the child waits on its work, `task_status` reports it
 //   running (`waiting_for_children`, with `next`), and a run the child starts meanwhile (woken by
 //   its job or a grandchild, or the parent's next message) joins that task instead of starting a new
-//   one, so the task's result is the child's report once its work settled. Spans the orchestrator
-//   (Pi adapter chunk) and the MCP service.
+//   one, so the task's result is the child's report once its work settled. t3 itself (checked
+//   0.1.12-nightly.20261124) holds a follow-up only on the work its own runs started
+//   (`delegatedTaskAwaitsWork`) and joins only a notification's run to the open follow-up, so work an
+//   earlier run started (the incident's review) and the parent's next message still need this.
+//   Spans the orchestrator (runtime layer chunk) and the MCP service.
 //
 // Usage: node scripts/patch-t3.ts [path/to/T3 Code.app]   (default: T3 Code (Nightly))
 // Idempotent per patch: one already applied (its marker present) is skipped. The original archive
@@ -294,6 +298,9 @@ function followupHeldForChildWork(runs, progress, taskId) {
 	const over = ["completed", "failed", "cancelled", "interrupted", "rolled_back"];
 	return runs.every((run) => run.delegatedTaskId === taskId || over.includes(run.status) || run.status === "queued" && run.queueHeld === true);
 }`;
+
+/** Identifies the bundled orchestrator (with ThreadManagementService), which t3 moved out of the Pi adapter's chunk. */
+const ORCHESTRATOR_FILE = 'fn("Orchestrator.finalizeAppOwnedSubagentTask")';
 
 const TEXT_GENERATION_GATE = 'const isAntigravityTextGenerationAvailable = fn("isAntigravityTextGenerationAvailable")(function* (profileDirectory) {';
 
@@ -416,9 +423,11 @@ function piHarnessApplyAntigravityPlugins(home, input, env) {
 }
 `;
 
-/** The installed Antigravity flavor; its file also holds the ACP adapter. */
+/** The installed Antigravity flavor (in the server chunk; the ACP adapter it configures is in another). */
 const ANTIGRAVITY_FLAVOR = "function makeAntigravityAcpAdapterFlavor(options) {";
 const ANTIGRAVITY_FLAVOR_FILE = "function makeAntigravityAcpAdapterFlavor(";
+/** Identifies the bundled file that holds t3's ACP adapter (`makeAcpAdapterV2`), patched or not. */
+const ACP_ADAPTER_FILE = 'fn("AcpAdapterV2.startTurn")';
 
 /** In order: a later patch's anchors may contain an earlier one's result. */
 export const PATCHES: Patch[] = [
@@ -431,10 +440,13 @@ export const PATCHES: Patch[] = [
 				'if (event["type"] === "extension_ui_request" && event["method"] === "setStatus") {',
 				'if (event["type"] === "cache_warming") {\n\t\t\t\t\tconst warmingState = piRecordString(event, "state");\n\t\t\t\t\tcacheWarmingPending = warmingState === "scheduled" || warmingState === "refreshing";\n\t\t\t\t\treturn;\n\t\t\t\t}\n\t\t\t\tif (event["type"] === "extension_ui_request" && event["method"] === "setStatus") {',
 			],
-			["hasPendingBackgroundWork: sync(() => pendingWake !== null),", "hasPendingBackgroundWork: sync(() => pendingWake !== null || cacheWarmingPending),"],
 			[
-				"hasPendingBackgroundWorkForThread: (providerThread) => sync(() => pendingWake !== null && pendingWake.state.providerThread.id === providerThread.id),",
-				"hasPendingBackgroundWorkForThread: (providerThread) => sync(() => pendingWake !== null && pendingWake.state.providerThread.id === providerThread.id || cacheWarmingPending && threadState?.providerThread.id === providerThread.id),",
+				"hasPendingBackgroundWork: sync(() => pendingWake !== null || piAsyncRuns.size > 0),",
+				"hasPendingBackgroundWork: sync(() => pendingWake !== null || cacheWarmingPending || piAsyncRuns.size > 0),",
+			],
+			[
+				"hasPendingBackgroundWorkForThread: (providerThread, probe) => sync(() => pendingWake !== null && pendingWake.state.providerThread.id === providerThread.id ||",
+				"hasPendingBackgroundWorkForThread: (providerThread, probe) => sync(() => pendingWake !== null && pendingWake.state.providerThread.id === providerThread.id || cacheWarmingPending && threadState?.providerThread.id === providerThread.id ||",
 			],
 		],
 	},
@@ -457,8 +469,8 @@ export const PATCHES: Patch[] = [
 			["\t\t\t\tyield* cancelPendingPrompts(completedAt);\n", ""],
 			['"editor"\n\t\t\t\t].includes(String(event["method"]));', '"editor",\n\t\t\t\t\t"dismiss"\n\t\t\t\t].includes(String(event["method"]));'],
 			[
-				"hasPendingBackgroundWork: sync(() => pendingWake !== null || cacheWarmingPending),",
-				"hasPendingBackgroundWork: sync(() => pendingWake !== null || cacheWarmingPending || pendingPrompts.size > 0),",
+				"hasPendingBackgroundWork: sync(() => pendingWake !== null || cacheWarmingPending || piAsyncRuns.size > 0),",
+				"hasPendingBackgroundWork: sync(() => pendingWake !== null || cacheWarmingPending || pendingPrompts.size > 0 || piAsyncRuns.size > 0),",
 			],
 		],
 	},
@@ -488,8 +500,8 @@ export const PATCHES: Patch[] = [
 				'if (method !== "select" && method !== "confirm" && method !== "input" && method !== "editor" && method !== "questions") {',
 			],
 			[
-				"questions: [piQuestion(nativeRequestId, method, title, event)]",
-				'questions: method === "questions" ? piQuestions(nativeRequestId, event) : [piQuestion(nativeRequestId, method, title, event)]',
+				"questions: [askUser?.question ?? piQuestion(nativeRequestId, method, title, event)]",
+				'questions: method === "questions" ? piQuestions(nativeRequestId, event) : [askUser?.question ?? piQuestion(nativeRequestId, method, title, event)]',
 			],
 			['"dismiss"\n\t\t\t\t].includes(String(event["method"]));', '"dismiss",\n\t\t\t\t\t"questions"\n\t\t\t\t].includes(String(event["method"]));'],
 			[
@@ -518,6 +530,8 @@ export const PATCHES: Patch[] = [
 	},
 	{
 		name: "questions-capability",
+		// Pi's launch moved out of the adapter's chunk.
+		file: "function buildPiRpcLaunch(input)",
 		marker: "PI_RPC_DIALOGS",
 		edits: [["\treturn {\n\t\targs,\n\t\tenv: {\n\t\t\t...environment,\n", '\treturn {\n\t\targs,\n\t\tenv: {\n\t\t\t...environment,\n\t\t\tPI_RPC_DIALOGS: "questions",\n']],
 	},
@@ -548,13 +562,14 @@ export const PATCHES: Patch[] = [
 				'backgroundWorkPending = typeof pending === "number" && pending > 0;\n\t\t\t\t\tyield* publishBackgroundWork();\n\t\t\t\t\treturn;',
 			],
 			[
-				"forkedFrom: null,\n\t\t\t\t\tpendingBackgroundTasks: [],\n\t\t\t\t\tcreatedAt,\n\t\t\t\t\tupdatedAt: createdAt\n\t\t\t\t};\n\t\t\t\tthreadState = {",
-				"forkedFrom: null,\n\t\t\t\t\tpendingBackgroundTasks: backgroundWorkPending ? [PI_BACKGROUND_WORK_TASK] : [],\n\t\t\t\t\tcreatedAt,\n\t\t\t\t\tupdatedAt: createdAt\n\t\t\t\t};\n\t\t\t\tthreadState = {",
+				"forkedFrom: null,\n\t\t\t\t\tpendingBackgroundTasks: [],\n\t\t\t\t\tcreatedAt,\n\t\t\t\t\tupdatedAt: createdAt\n\t\t\t\t};",
+				"forkedFrom: null,\n\t\t\t\t\tpendingBackgroundTasks: backgroundWorkPending ? [PI_BACKGROUND_WORK_TASK] : [],\n\t\t\t\t\tcreatedAt,\n\t\t\t\t\tupdatedAt: createdAt\n\t\t\t\t};",
 			],
 		],
 	},
 	{
 		name: "delegate-fork-runtime",
+		file: 'fn("orchestrationV2.dispatch.delegatedTaskRequest")',
 		marker: "forkProjection",
 		edits: [
 			[
@@ -589,15 +604,16 @@ export const PATCHES: Patch[] = [
 				"\t\t\tsourcePoint: forkRun !== void 0 && forkProjection !== parentProjection ? contextSourcePointForRun(forkProjection, forkRun) : {\n\t\t\t\t...contextSourcePointForRun(parentProjection, parentRun),\n\t\t\t\tturnItemId: taskTurnItemId\n\t\t\t},",
 			],
 			['\t\t\ttargetRunId: childRun.id,\n\t\t\tstatus: "consumed",', '\t\t\ttargetRunId: childRun.id,\n\t\t\tstatus: forkSource === void 0 ? "consumed" : "pending",'],
-			["\t\t\tconsumedAt: now$56\n\t\t};", "\t\t\tconsumedAt: forkSource === void 0 ? now$56 : null\n\t\t};"],
+			["\t\t\tconsumedAt: now$42\n\t\t};", "\t\t\tconsumedAt: forkSource === void 0 ? now$42 : null\n\t\t};"],
 			[
 				'const nativeForkTransfer = projection.contextTransfers.find((transfer) => transfer.type === "fork" && transfer.targetThreadId',
 				'const nativeForkTransfer = projection.contextTransfers.find((transfer) => (transfer.type === "fork" || transfer.type === "subagent_spawn") && transfer.targetThreadId',
 			],
-			["projectionStore.getThreadRecords(nativeForkTransfer.sourceThreadId, [", "projectionStore.getThreadRecords(nativeForkTransfer.sourcePoint.threadId, ["],
+			["projectionStore.getThreadRecords(nativeForkTransfer.sourceThreadId, [\n", "projectionStore.getThreadRecords(nativeForkTransfer.sourcePoint.threadId, [\n"],
+			['projectionStore.getThreadRecords(nativeForkTransfer.sourceThreadId, ["runs", "attempts"])', 'projectionStore.getThreadRecords(nativeForkTransfer.sourcePoint.threadId, ["runs", "attempts"])'],
 			[
-				"if (!sourceProjection.runs.some((candidate) => candidate.ordinal > sourceRun.ordinal && isActiveRun$1(candidate))) {",
-				'if (nativeForkTransfer.type === "subagent_spawn" || !sourceProjection.runs.some((candidate) => candidate.ordinal > sourceRun.ordinal && isActiveRun$1(candidate))) {',
+				'if ((sourceRun.status === "completed" || sourceRun.status === "waiting") && (!sourceBusy || ',
+				'if (nativeForkTransfer.type === "subagent_spawn" || (sourceRun.status === "completed" || sourceRun.status === "waiting") && (!sourceBusy || ',
 			],
 			[
 				"...sourceProviderTurn === void 0 ? {} : { providerTurnId: sourceProviderTurn.id }",
@@ -640,7 +656,7 @@ export const PATCHES: Patch[] = [
 				'function taskPrompt(input, forkedFrom) {\n\tconst task = input.role === void 0 || input.role === "general" ? input.task : `Act as the ${input.role} sub-agent for this task.\\n\\n${input.task}`;\n\treturn forkedFrom === void 0 ? task : `Forked from ${forkedFrom}.\\n\\n${task}`;\n}',
 			],
 			[
-				"\tconst resolveProjectTarget = (parent, projectId) =>",
+				"\tconst resolveProjectTarget = (parent, projectId, missingMessage",
 				[
 					'\tconst resolveForkSource = fn("OrchestratorMcpService.resolveForkSource")(function* (callerThreadId, callerRun, forkThreadId) {',
 					"\t\tconst sourceThreadId = forkThreadId ?? callerThreadId;",
@@ -662,7 +678,7 @@ export const PATCHES: Patch[] = [
 					"\t\t\trun",
 					"\t\t};",
 					"\t});",
-					"\tconst resolveProjectTarget = (parent, projectId) =>",
+					"\tconst resolveProjectTarget = (parent, projectId, missingMessage",
 				].join("\n"),
 			],
 			[
@@ -681,7 +697,7 @@ export const PATCHES: Patch[] = [
 				'"Delegated tasks require an active run owned by this MCP provider session.");\n\t\t\tconst forkSource = fork ? yield* resolveForkSource(parent.thread.id, parentRun, input.forkThreadId) : void 0;\n\t\t\tconst providers = yield* loadProviders;',
 			],
 			[
-				"\t\t\tconst target = yield* resolveTargetRechecking({\n\t\t\t\tparent,\n\t\t\t\ttarget: input.target,\n\t\t\t\tproviders,\n\t\t\t\tskipProjectEnablementFilter: isRetryOfAcceptedDelegation\n\t\t\t});",
+				"\t\t\tconst target = yield* resolveTargetRechecking({\n\t\t\t\tparent,\n\t\t\t\ttarget: input.target,\n\t\t\t\tproviders,\n\t\t\t\tcwd: yield* parentWorkspaceCwd(parent),\n\t\t\t\tskipProjectEnablementFilter: isRetryOfAcceptedDelegation\n\t\t\t});",
 				[
 					"\t\t\tconst resolved = yield* resolveTargetRechecking({",
 					"\t\t\t\tparent: forkSource === void 0 ? parent : {",
@@ -693,6 +709,7 @@ export const PATCHES: Patch[] = [
 					"\t\t\t\t},",
 					"\t\t\t\ttarget: input.target,",
 					"\t\t\t\tproviders,",
+					"\t\t\t\tcwd: yield* parentWorkspaceCwd(parent),",
 					"\t\t\t\tskipProjectEnablementFilter: isRetryOfAcceptedDelegation",
 					"\t\t\t});",
 					"\t\t\tconst target = forkSource === void 0 ? resolved : {",
@@ -702,12 +719,12 @@ export const PATCHES: Patch[] = [
 				].join("\n"),
 			],
 			[
-				"\t\t\t\ttask: taskPrompt(input),\n",
-				"\t\t\t\ttask: taskPrompt(input, forkSource === void 0 ? void 0 : formatThreadLink({\n\t\t\t\t\tenvironmentId: scope.environmentId,\n\t\t\t\t\tthreadId: forkSource.thread.id\n\t\t\t\t}, forkSource.thread.title)),\n",
+				"\t\t\t\t\ttask: taskPrompt(input),\n",
+				"\t\t\t\t\ttask: taskPrompt(input, forkSource === void 0 ? void 0 : formatThreadLink({\n\t\t\t\t\t\tenvironmentId: scope.environmentId,\n\t\t\t\t\t\tthreadId: forkSource.thread.id\n\t\t\t\t\t}, forkSource.thread.title)),\n",
 			],
 			[
-				'\t\t\t\t...workspaceStrategy === void 0 ? {} : { workspaceStrategy },\n\t\t\t\tcompletionWake: input.mode === "wait" ? "settled_only" : "always"\n',
-				'\t\t\t\t...workspaceStrategy === void 0 ? {} : { workspaceStrategy },\n\t\t\t\t...forkSource === void 0 ? {} : { forkSource: {\n\t\t\t\t\tthreadId: forkSource.thread.id,\n\t\t\t\t\trunId: forkSource.run.id\n\t\t\t\t} },\n\t\t\t\tcompletionWake: input.mode === "wait" ? "settled_only" : "always"\n',
+				'\t\t\t\t\t...workspaceStrategy === void 0 ? {} : { workspaceStrategy },\n\t\t\t\t\tcompletionWake: input.mode === "wait" ? "settled_only" : "always"\n',
+				'\t\t\t\t\t...workspaceStrategy === void 0 ? {} : { workspaceStrategy },\n\t\t\t\t\t...forkSource === void 0 ? {} : { forkSource: {\n\t\t\t\t\t\tthreadId: forkSource.thread.id,\n\t\t\t\t\t\trunId: forkSource.run.id\n\t\t\t\t\t} },\n\t\t\t\t\tcompletionWake: input.mode === "wait" ? "settled_only" : "always"\n',
 			],
 		],
 	},
@@ -740,7 +757,8 @@ export const PATCHES: Patch[] = [
 		marker: "resolveTemplateSessionFile",
 		edits: [
 			// The check below uses the chunk's own node imports.
-			['import * as NodeFS from "node:fs";\nimport * as NodePath from "node:path";\nimport * as NodeOS from "node:os";\n', 'import * as NodeFS from "node:fs";\nimport * as NodePath from "node:path";\nimport * as NodeOS from "node:os";\n'],
+			['import * as NodeFS from "node:fs";\nimport * as NodePath from "node:path";\n', 'import * as NodeFS from "node:fs";\nimport * as NodePath from "node:path";\n'],
+			['import * as NodeOS from "node:os";\n', 'import * as NodeOS from "node:os";\n'],
 			[
 				"unless `fork:true` starts it from a copy of this conversation (Pi only).",
 				"unless `fork:true` starts it from a copy of this conversation, or `forkSessionFile` from a Pi session template (Pi only).",
@@ -793,17 +811,18 @@ export const PATCHES: Patch[] = [
 				].join("\n"),
 			],
 			[
-				"\t\t\t\t\trunId: forkSource.run.id\n\t\t\t\t} },\n\t\t\t\tcompletionWake:",
-				"\t\t\t\t\trunId: forkSource.run.id\n\t\t\t\t} },\n\t\t\t\t...templateFile === void 0 ? {} : { forkSessionFile: templateFile.file },\n\t\t\t\tcompletionWake:",
+				"\t\t\t\t\t\trunId: forkSource.run.id\n\t\t\t\t\t} },\n\t\t\t\t\tcompletionWake:",
+				"\t\t\t\t\t\trunId: forkSource.run.id\n\t\t\t\t\t} },\n\t\t\t\t\t...templateFile === void 0 ? {} : { forkSessionFile: templateFile.file },\n\t\t\t\t\tcompletionWake:",
 			],
 		],
 	},
 	{
 		name: "delegate-template-runtime",
+		file: 'fn("orchestrationV2.dispatch.delegatedTaskRequest")',
 		marker: "nativeForkTransfer?.sourcePoint.sessionFile",
 		edits: [
 			[
-				"\t\t\tcause\n\t\t})));\n\t\tconst now$56 = command.createdAt ?? (yield* now);",
+				"\t\t\tcause\n\t\t})));\n\t\tconst now$42 = command.createdAt ?? (yield* now);",
 				[
 					"\t\t\tcause",
 					"\t\t})));",
@@ -816,7 +835,7 @@ export const PATCHES: Patch[] = [
 					"\t\t\t\tcause: refusal",
 					"\t\t\t});",
 					"\t\t}",
-					"\t\tconst now$56 = command.createdAt ?? (yield* now);",
+					"\t\tconst now$42 = command.createdAt ?? (yield* now);",
 				].join("\n"),
 			],
 			[
@@ -824,7 +843,7 @@ export const PATCHES: Patch[] = [
 				"\t\t\t\t...contextSourcePointForRun(parentProjection, parentRun),\n\t\t\t\tturnItemId: taskTurnItemId,\n\t\t\t\t...forkSessionFile === void 0 ? {} : { sessionFile: forkSessionFile }\n\t\t\t},",
 			],
 			['\t\t\tstatus: forkSource === void 0 ? "consumed" : "pending",', '\t\t\tstatus: forkSource === void 0 && forkSessionFile === void 0 ? "consumed" : "pending",'],
-			["\t\t\tconsumedAt: forkSource === void 0 ? now$56 : null", "\t\t\tconsumedAt: forkSource === void 0 && forkSessionFile === void 0 ? now$56 : null"],
+			["\t\t\tconsumedAt: forkSource === void 0 ? now$42 : null", "\t\t\tconsumedAt: forkSource === void 0 && forkSessionFile === void 0 ? now$42 : null"],
 			[
 				"\t\tconst loadedProviderThread = yield* gen$1(function* () {\n\t\t\tif (nativeForkTransfer !== void 0) {",
 				[
@@ -949,13 +968,13 @@ export const PATCHES: Patch[] = [
 		marker: "work a provider runs itself keeps its idle thread a live MCP caller",
 		edits: [
 			[
-				'\tawaited: optional(Literal(true))\n};\nconst OrchestrationV2PendingBackgroundTask = kindUnionWithFallback([\n\tStruct({\n\t\t...PendingBackgroundTaskFields,\n\t\tkind: Literal("subagent"),\n\t\t/** The owning provider thread\'s instance, populated in derived pending work. */\n\t\tproviderInstanceId: optional(ProviderInstanceId),\n',
+				'\t/**\n\t* The agent declared it resumes when this work ends, so the thread holds like it does for a\n\t* subagent. Only the agent knows whether a command is a wait or a dev server it left running.\n\t*/\n\tawaited: optional(Literal(true))\n};\nconst OrchestrationV2PendingBackgroundTask = kindUnionWithFallback([\n\tStruct({\n\t\t...PendingBackgroundTaskFields,\n\t\tkind: Literal("subagent"),\n\t\t/** The owning provider thread\'s instance, populated in derived pending work. */\n\t\tproviderInstanceId: optional(ProviderInstanceId),\n',
 				[
+					"\t/**",
+					"\t* The agent declared it resumes when this work ends, so the thread holds like it does for a",
+					"\t* subagent. Only the agent knows whether a command is a wait or a dev server it left running.",
+					"\t*/",
 					"\tawaited: optional(Literal(true)),",
-					"\t/** The shell command the work runs, when it is one. */",
-					"\tcommand: optional(String$2),",
-					"\t/** The turn item that started the work. */",
-					"\titemId: optional(TurnItemId),",
 					"\t/** The instance of the provider thread that reports this work, populated in derived pending work: work a provider runs itself keeps its idle thread a live MCP caller. */",
 					"\tproviderInstanceId: optional(ProviderInstanceId)",
 					"};",
@@ -966,17 +985,18 @@ export const PATCHES: Patch[] = [
 					"",
 				].join("\n"),
 			],
-			[
-				'...task.kind === "subagent" ? { providerInstanceId: providerThread.providerInstanceId } : {},',
-				"...providerThread.providerInstanceId === void 0 ? {} : { providerInstanceId: providerThread.providerInstanceId },",
-			],
 		],
 	},
 	{
 		name: "background-items-caller",
-		file: 'fn("OrchestratorMcpService.delegateTask")',
+		// Derived pending work shares a chunk with hasPendingBackgroundSubagent and backgroundWorkHoldsCompletion.
+		file: "function derivePendingBackgroundWork(",
 		marker: "providerOwnedWorkIsLive",
 		edits: [
+			[
+				'...task.kind === "subagent" ? { providerInstanceId: providerThread.providerInstanceId } : {},',
+				"...providerThread.providerInstanceId === void 0 ? {} : { providerInstanceId: providerThread.providerInstanceId },",
+			],
 			[
 				'(task) => task.kind === "subagent" && task.providerInstanceId === providerInstanceId',
 				"(task) => task.providerInstanceId === providerInstanceId /* providerOwnedWorkIsLive */",
@@ -985,6 +1005,8 @@ export const PATCHES: Patch[] = [
 	},
 	{
 		name: "handoff-waits-for-run",
+		// The orchestrator's chunk.
+		file: 'fn("Orchestrator.cancelDelegatedTask")',
 		marker: "workspaceMoveWaitsForRun",
 		edits: [
 			[
@@ -1024,6 +1046,8 @@ export const PATCHES: Patch[] = [
 					"}",
 				].join("\n"),
 			],
+			// The session's scope under a name of the patch's own: the bundler renames it per build.
+			["const scope$3 = yield* scope;", "const scope$3 = yield* scope;\n\t\t\tconst piHandoffScope = scope$3;"],
 			[
 				'case "tool_execution_end":\n\t\t\t\t\t\tif (turn !== null) yield* emitToolItem(turn, event, "end");\n\t\t\t\t\t\treturn;',
 				[
@@ -1031,7 +1055,7 @@ export const PATCHES: Patch[] = [
 					'\t\t\t\t\t\tif (turn !== null) yield* emitToolItem(turn, event, "end");',
 					"\t\t\t\t\t\tif (turn !== null && !turn.interrupted && piHandoffEndsTurn(event)) {",
 					"\t\t\t\t\t\t\tturn.endedByHandoff = true;",
-					'\t\t\t\t\t\t\tyield* request({ type: "abort" }).pipe(ignore, forkIn(scope$5));',
+					'\t\t\t\t\t\t\tyield* request({ type: "abort" }).pipe(ignore, forkIn(piHandoffScope));',
 					"\t\t\t\t\t\t}",
 					"\t\t\t\t\t\treturn;",
 				].join("\n"),
@@ -1119,8 +1143,8 @@ export const PATCHES: Patch[] = [
 				].join("\n"),
 			],
 			[
-				'source: Literals([\n\t\t\t"title",\n\t\t\t"user",\n\t\t\t"assistant"\n\t\t]),',
-				'source: Literals([\n\t\t\t"id",\n\t\t\t"title",\n\t\t\t"user",\n\t\t\t"assistant"\n\t\t]),',
+				'source: Literals([\n\t\t\t\t"title",\n\t\t\t\t"user",\n\t\t\t\t"assistant"\n\t\t\t]),',
+				'source: Literals([\n\t\t\t\t"id",\n\t\t\t\t"title",\n\t\t\t\t"user",\n\t\t\t\t"assistant"\n\t\t\t]),',
 			],
 			[
 				'description: "Search active threads by title, branch, PR, project, then message text. Skips subagent threads. ',
@@ -1182,21 +1206,32 @@ export const PATCHES: Patch[] = [
 	{
 		name: "background-released-contract",
 		file: "const ORCHESTRATOR_MCP_RUNNING_TASK_NEXT = ",
-		marker: "releasedWorkHoldsNothing",
+		marker: "`false` holds nothing whatever the kind",
 		edits: [
 			[
 				// Within background-items-contract's output.
-				"\t/**\n\t* The agent declared it resumes when this work ends, so the thread holds like it does for a\n\t* subagent. Only the agent knows whether a command is a wait or a dev server it left running.\n\t*/\n\tawaited: optional(Literal(true)),\n\t/** The shell command the work runs, when it is one. */",
+				"\t/**\n\t* The agent declared it resumes when this work ends, so the thread holds like it does for a\n\t* subagent. Only the agent knows whether a command is a wait or a dev server it left running.\n\t*/\n\tawaited: optional(Literal(true)),",
 				[
 					"\t/**",
 					"\t* Whether the agent's result waits for this work: `true` holds the thread like a subagent,",
 					"\t* `false` holds nothing whatever the kind (a child submitted its result while its jobs run),",
 					"\t* absent lets the kind decide. Only the agent knows whether a command is a wait.",
 					"\t*/",
-					"\tawaited: optional(Boolean$2),",
-					"\t/** The shell command the work runs, when it is one. */",
+					"\tawaited: optional(Boolean$1),",
 				].join("\n"),
 			],
+			[
+				// thread_list reports a released task as it is.
+				"/** The agent waits on this command or monitor. Other kinds always hold the thread. */\n\tawaited: optional(Literal(true)),",
+				"/** Whether the agent waits on this work: `false` holds nothing, absent lets the kind decide (commands and monitors hold nothing). */\n\tawaited: optional(Boolean$1),",
+			],
+		],
+	},
+	{
+		name: "background-released-holds",
+		file: "function derivePendingBackgroundWork(",
+		marker: "releasedWorkHoldsNothing",
+		edits: [
 			[
 				"return tasks.some((task) => task.awaited === true || backgroundWorkKindHoldsCompletion(task.kind));",
 				"return tasks.some((task) => task.awaited ?? backgroundWorkKindHoldsCompletion(task.kind)) /* releasedWorkHoldsNothing */;",
@@ -1215,33 +1250,24 @@ export const PATCHES: Patch[] = [
 		],
 	},
 	{
-		name: "effect-slot-wait",
-		// runDaemonWithOptions shares the Pi adapter's chunk.
-		marker: "slotScope",
-		edits: [
-			[
-				'const runWorker = gen$1(function* () {\n\t\twhile (true) {\n\t\t\tconst outcome = yield* worker.runOnce.pipe(map((worked) => worked ? "worked" : "idle"), catchCause((cause) => logWarning$1("Orchestration effect worker failed", cause).pipe(as("failed"))));',
-				'const slotScope = yield* scope;\n\tconst runWorker = gen$1(function* () {\n\t\twhile (true) {\n\t\t\tconst attempt = yield* worker.runOnce.pipe(map((worked) => worked ? "worked" : "idle"), catchCause((cause) => logWarning$1("Orchestration effect worker failed", cause).pipe(as("failed"))), forkIn(slotScope));\n\t\t\tconst outcome = yield* join(attempt).pipe(timeoutOption(seconds(30)), map(getOrElse(() => "worked")));',
-			],
-		],
-	},
-	{
 		name: "effect-slot-handback",
-		// The last two anchors are effect-slot-wait's output.
+		// The worker loop (runDaemonWithOptions) and CheckpointServiceV2 share a chunk without the Pi
+		// adapter. The handback is defined before t3's own slot wait; it is only read when a lock is taken.
+		file: "const EFFECT_WORKER_SLOT_WAIT = ",
 		marker: "EffectWorkerSlot",
 		edits: [
 			[
-				"const layer$49 = effect(CheckpointServiceV2, gen$1(function* () {",
-				'const EffectWorkerSlot = Reference("t3/orchestration-v2/EffectWorkerSlot", { defaultValue: () => ({ handBack: void_ }) });\nconst handBackEffectWorkerSlot = gen$1(function* () {\n\tconst slot = yield* EffectWorkerSlot;\n\tyield* slot.handBack;\n});\nconst layer$49 = effect(CheckpointServiceV2, gen$1(function* () {',
+				"const EFFECT_WORKER_SLOT_WAIT = seconds(30);",
+				'const EFFECT_WORKER_SLOT_WAIT = seconds(30);\nconst EffectWorkerSlot = Reference("t3/orchestration-v2/EffectWorkerSlot", { defaultValue: () => ({ handBack: void_ }) });\nconst handBackEffectWorkerSlot = gen$1(function* () {\n\tconst slot = yield* EffectWorkerSlot;\n\tyield* slot.handBack;\n});',
 			],
 			[
 				"const withWorkspaceLock = (cwd, effect) => workspaceLocks.withLock(cwd, effect);",
 				"const withWorkspaceLock = (cwd, effect) => workspaceLocks.withLock(cwd, effect, { onContended: handBackEffectWorkerSlot });",
 			],
-			["const attempt = yield* worker.runOnce.pipe(", "const handedBack = yield* make$74();\n\t\t\tconst attempt = yield* worker.runOnce.pipe("],
+			["const attempt = yield* worker.runOnce(claimLimits).pipe(", "const handedBack = yield* make$65();\n\t\t\tconst attempt = yield* worker.runOnce(claimLimits).pipe("],
 			[
-				"forkIn(slotScope));\n\t\t\tconst outcome = yield* join(attempt).pipe(",
-				'provideService(EffectWorkerSlot, { handBack: asVoid(succeed$1(handedBack, void 0)) }), forkIn(slotScope));\n\t\t\tconst outcome = yield* raceFirst(join(attempt), _await(handedBack).pipe(as("worked"))).pipe(',
+				"forkIn(scope$1));\n\t\t\tconst outcome = yield* join$1(attempt).pipe(",
+				'provideService(EffectWorkerSlot, { handBack: asVoid(succeed$1(handedBack, void 0)) }), forkIn(scope$1));\n\t\t\tconst outcome = yield* raceFirst(join$1(attempt), _await(handedBack).pipe(as("worked"))).pipe(',
 			],
 		],
 	},
@@ -1275,14 +1301,16 @@ export const PATCHES: Patch[] = [
 				'backgroundWork = piBackgroundTasks(event["items"], turnItemOfToolCall);\n\t\t\t\t\tyield* publishBackgroundWork();',
 			],
 			[
-				"pendingWake = null;\n\t\t\t\tif (extensionStatusReset !== null)",
-				"pendingWake = null;\n\t\t\t\tbackgroundWork = [];\n\t\t\t\tif (threadState !== null && (threadState.providerThread.pendingBackgroundTasks ?? []).length > 0) yield* updateProviderThread(threadState, {}).pipe(ignore);\n\t\t\t\tif (extensionStatusReset !== null)",
+				// The session's finalizer.
+				"extensionStatuses: []\n\t\t\t\t};\n\t\t\t\tpendingWake = null;",
+				"extensionStatuses: []\n\t\t\t\t};\n\t\t\t\tpendingWake = null;\n\t\t\t\tbackgroundWork = [];\n\t\t\t\tif (threadState !== null && (threadState.providerThread.pendingBackgroundTasks ?? []).length > 0) yield* updateProviderThread(threadState, {}).pipe(ignore);",
 			],
 		],
 	},
 	{
 		name: "followup-after-disposed-delivery",
-		// recordSubagentFollowup shares the Pi adapter's chunk.
+		// recordSubagentFollowup is in the orchestrator's chunk.
+		file: 'fn("Orchestrator.cancelDelegatedTask")',
 		marker: "followupAfterDisposedDelivery",
 		edits: [
 			[
@@ -1313,7 +1341,7 @@ export const PATCHES: Patch[] = [
 					"function delegatedTaskMatches(tasks, query) {",
 					'\tconst decode = (value) => value.toLowerCase().replaceAll("%25", "%").replaceAll("%25", "%").replaceAll("%3a", ":");',
 					"\tconst text = query.trim().toLowerCase();",
-					"\tconst needle = decode(/t3-thread:\\/\\/v(?:1|2\\/[^/\\s)>]+)\\/([^\\s)>]+)/.exec(text)?.[1] ?? text);",
+					"\tconst needle = decode(/(?:t3-thread:\\/\\/v(?:1|2\\/[^/\\s)>]+)|\\/threads\\/[^/\\s)>]+)\\/([^\\s)>]+)/.exec(text)?.[1] ?? text);",
 					"\tif (needle.length < 6 || !/\\d/.test(needle) || /\\s/.test(needle)) return [];",
 					"\tconst byId = tasks.filter((task) => decode(task.id).includes(needle));",
 					"\tif (byId.length > 0) return byId;",
@@ -1327,7 +1355,7 @@ export const PATCHES: Patch[] = [
 				].join("\n"),
 			],
 			[
-				"\tconst loadTaskParent = (threadId) => ",
+				'\tconst loadCaller = fn("OrchestratorMcpService.loadCaller")',
 				[
 					"\tconst resolveTaskId = fn(\"OrchestratorMcpService.resolveTaskId\")(function* (scope, taskId) {",
 					"\t\tconst tasks = (yield* loadTasks(scope.thread.threadId, void 0)).filter((task) => task.origin === \"app_owned\" && task.threadId === scope.thread.threadId);",
@@ -1337,7 +1365,7 @@ export const PATCHES: Patch[] = [
 					"\t\tconst listed = newestDelegatedTasks(matches.length > 0 ? matches : tasks).slice(0, 10).map((task) => `${task.id} (${task.title}, ${task.status})`).join(\"; \");",
 					"\t\treturn yield* failure$2(\"task_not_found\", matches.length > 1 ? `${taskId} names ${matches.length} delegated tasks of thread ${scope.thread.threadId}: ${listed}. Pass one of their taskIds.` : `Thread ${scope.thread.threadId} has no delegated task ${taskId}. ${tasks.length === 0 ? \"It started none.\" : `Its newest: ${listed}.`}`);",
 					"\t});",
-					"\tconst loadTaskParent = (threadId) => ",
+					'\tconst loadCaller = fn("OrchestratorMcpService.loadCaller")',
 				].join("\n"),
 			],
 			[
@@ -1356,6 +1384,7 @@ export const PATCHES: Patch[] = [
 	},
 	{
 		name: "promoted-task-delivered",
+		file: ORCHESTRATOR_FILE,
 		marker: "promotedIntoRun",
 		edits: [
 			[
@@ -1375,8 +1404,13 @@ export const PATCHES: Patch[] = [
 				].join("\n"),
 			],
 			[
-				"const outcome = runOutcome(childRun);",
-				'const promotedInto = childRun.delegatedTaskId === options.task.id ? promotedIntoRun(childControls.runs, childControls.messages, childRun) : void 0;\n\t\tconst outcome = promotedInto === void 0 ? runOutcome(childRun) : "completed";',
+				"let outcome = runOutcome(childRun);",
+				[
+					"// The child controls hold no plain user message: read the queued run's own, which promotion moved.",
+					'\t\tconst movedMessages = childRun.delegatedTaskId === options.task.id && childRun.status === "cancelled" && childRun.startedAt === null ? (yield* projectionStore.getThreadRecords(childThreadId, ["messages"], { messageIds: [childRun.userMessageId] })).messages : [];',
+					"\t\tconst promotedInto = movedMessages.length === 0 ? void 0 : promotedIntoRun(childControls.runs, movedMessages, childRun);",
+					'\t\tlet outcome = promotedInto === void 0 ? runOutcome(childRun) : "completed";',
+				].join("\n"),
 			],
 			[
 				"const result = subagentResultForRun(childProjection, {\n\t\t\t...childRun,\n\t\t\tstatus: outcome\n\t\t});",
@@ -1387,6 +1421,7 @@ export const PATCHES: Patch[] = [
 	{
 		name: "promoted-run-wait",
 		// Uses promoted-task-delivered's promotedIntoRun.
+		file: ORCHESTRATOR_FILE,
 		marker: "followedRunId",
 		edits: [
 			[
@@ -1418,21 +1453,18 @@ export const PATCHES: Patch[] = [
 	{
 		name: "thread-wait-report-contract",
 		file: "const ORCHESTRATOR_MCP_RUNNING_TASK_NEXT = ",
-		marker: "holding: ArraySchema(String$2)",
+		marker: "holding: ArraySchema(String$1)",
 		edits: [
 			[
-				"\tresultRun: optional(Struct({\n\t\trunId: RunId,\n\t\tstatus: OrchestrationV2RunStatus\n\t}))\n});\nconst OrchestratorMcpThreadInterruptInput = ",
+				"\toutput: optional(Json)\n});\nconst OrchestratorMcpThreadInterruptInput = ",
 				[
-					"\tresultRun: optional(Struct({",
-					"\t\trunId: RunId,",
-					"\t\tstatus: OrchestrationV2RunStatus",
-					"\t})),",
+					"\toutput: optional(Json),",
 					"\t/** On timeout: the timeout asked for, the one applied and the server's maximum. */",
 					"\ttimeout: optional(Struct({",
 					"\t\trequestedMs: Finite,",
 					"\t\teffectiveMs: Finite,",
 					"\t\tmaxMs: Finite,",
-					"\t\tcapped: Boolean$2",
+					"\t\tcapped: Boolean$1",
 					"\t})),",
 					"\t/** On timeout: the thread's current state and what holds the wait. */",
 					"\tthread: optional(Struct({",
@@ -1442,9 +1474,9 @@ export const PATCHES: Patch[] = [
 					"\t\t\tstatus: OrchestratorMcpThreadStatus",
 					"\t\t})),",
 					'\t\twork: Literals(["working", "waiting_for_children", "result_available"]),',
-					"\t\tholding: ArraySchema(String$2)",
+					"\t\tholding: ArraySchema(String$1)",
 					"\t})),",
-					"\tnote: optional(String$2)",
+					"\tnote: optional(String$1)",
 					"});",
 					"const OrchestratorMcpThreadInterruptInput = ",
 				].join("\n"),
@@ -1457,8 +1489,10 @@ export const PATCHES: Patch[] = [
 		marker: "function threadWaitReport(",
 		edits: [
 			[
-				"const MAX_WAIT_TIMEOUT_MS = 36e5;",
+				// The MCP service's own; the peer forwarder's is MAX_WAIT_TIMEOUT_MS$1.
+				"\nconst MAX_WAIT_TIMEOUT_MS = ",
 				[
+					"",
 					"/** The timeout a wait asked for and the one the server applies: it never waits longer than `maxMs`. */",
 					"function waitTimeoutReport(requestedMs, defaultMs, maxMs) {",
 					"\tconst requested = requestedMs ?? defaultMs;",
@@ -1489,11 +1523,11 @@ export const PATCHES: Patch[] = [
 					'\telse notes.push(`The latest run ${latestRun.runId} is still ${latestRun.status} and nothing settled within ${timeout.effectiveMs} ms: do independent work or end your turn instead of waiting again.`);',
 					'\treturn { timeout, thread: { status: latestRun === null ? "idle" : latestRun.status, latestRun, work: helpers.delegatedTaskProgress(records).state, holding: shown }, note: notes.join(" ") };',
 					"}",
-					"const MAX_WAIT_TIMEOUT_MS = 36e5;",
+					"const MAX_WAIT_TIMEOUT_MS = ",
 				].join("\n"),
 			],
 			[
-				'const status = result.run === null ? "idle" : runOutcome(result.run);\n\t\t\tconst taskId = result.run?.delegatedTaskId;',
+				'const status = result.run === null ? "idle" : runOutcome(result.run);\n\t\t\tconst taskId = ',
 				[
 					'const status = result.run === null ? "idle" : runOutcome(result.run);',
 					"\t\t\tconst timeoutReport = result.timedOut ? threadWaitReport(waitTimeoutReport(input.timeoutMs, DEFAULT_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS), yield* threadManagement.getThreadRecords(input.threadId, [",
@@ -1509,19 +1543,21 @@ export const PATCHES: Patch[] = [
 					"\t\t\t\trunOutcome,",
 					"\t\t\t\tdelegatedTaskProgress",
 					"\t\t\t}) : void 0;",
-					"\t\t\tconst taskId = result.run?.delegatedTaskId;",
+					"\t\t\tconst taskId = ",
 				].join("\n"),
 			],
 			["\t\t\t\ttimedOut: result.timedOut,\n\t\t\t\t...wakesCaller ?", "\t\t\t\ttimedOut: result.timedOut,\n\t\t\t\t...timeoutReport,\n\t\t\t\t...wakesCaller ?"],
 			[
 				"On timeout, with `next` end your turn; without, call again.",
-				"The server waits at most 60 minutes per call, whatever `timeoutMs` asks (the result then says `capped`). On timeout the result carries `thread` (its status, latest run, what `holding` the wait) and `note`: with `next`, end your turn (completion wakes you); otherwise do other work or read the thread. An immediate re-wait with nothing changed gains nothing.",
+				// In t3's double-quoted description: the cap is spliced in from its constant.
+				'The server waits at most " + MAX_WAIT_TIMEOUT_MS / 1e3 + " seconds per call, whatever `timeoutMs` asks (the result then says `capped`). On timeout the result carries `thread` (its status, latest run, what `holding` the wait) and `note`: with `next`, end your turn (completion wakes you); otherwise do other work or read the thread. An immediate re-wait with nothing changed gains nothing.',
 			],
 		],
 	},
 	{
 		name: "bridge-long-calls",
 		// Inside the template literal t3 writes out as Pi's extension: no backslash, backtick or `${` here.
+		file: "const PI_T3_MCP_EXTENSION_SOURCE = ",
 		marker: "function bridgeDispatch()",
 		edits: [
 			[
@@ -1564,45 +1600,12 @@ export const PATCHES: Patch[] = [
 				].join("\n"),
 			],
 			[
-				'kind: "turn_start",\n\t\t\t\t\t\t\trecord: {\n\t\t\t\t\t\t\t\ttype: "prompt",\n\t\t\t\t\t\t\t\tmessage: payload.message,\n',
-				'kind: "turn_start",\n\t\t\t\t\t\t\trecord: {\n\t\t\t\t\t\t\t\ttype: "prompt",\n\t\t\t\t\t\t\t\tmessage: payload.message,\n\t\t\t\t\t\t\t\t...piPromptOrigin(turnInput.message),\n',
+				'kind: "turn_start",\n\t\t\t\t\t\t\t\trecord: {\n\t\t\t\t\t\t\t\t\ttype: "prompt",\n\t\t\t\t\t\t\t\t\tmessage: payload.message,\n',
+				'kind: "turn_start",\n\t\t\t\t\t\t\t\trecord: {\n\t\t\t\t\t\t\t\t\ttype: "prompt",\n\t\t\t\t\t\t\t\t\tmessage: payload.message,\n\t\t\t\t\t\t\t\t\t...piPromptOrigin(turnInput.message),\n',
 			],
 			[
-				'kind: "steer",\n\t\t\t\t\t\t\trecord: {\n\t\t\t\t\t\t\t\ttype: "prompt",\n\t\t\t\t\t\t\t\tmessage: payload.message,\n',
-				'kind: "steer",\n\t\t\t\t\t\t\trecord: {\n\t\t\t\t\t\t\t\ttype: "prompt",\n\t\t\t\t\t\t\t\tmessage: payload.message,\n\t\t\t\t\t\t\t\t...piPromptOrigin(steerInput.message),\n',
-			],
-		],
-	},
-	{
-		name: "rollback-registers-thread",
-		marker: "A fresh runtime (restart or idle release) loads the thread's session before forking.",
-		edits: [
-			[
-				'rollbackThread: fn("PiAdapter.rollbackThread")(function* (rollbackInput) {\n\t\t\t\t\tconst state = threadState;\n',
-				[
-					'rollbackThread: fn("PiAdapter.rollbackThread")(function* (rollbackInput) {',
-					"\t\t\t\t\t// A fresh runtime (restart or idle release) loads the thread's session before forking.",
-					"\t\t\t\t\t// Unpublished: the rollback service persists the returned snapshot.",
-					"\t\t\t\t\tif (threadState === null && rollbackInput.providerThread.nativeThreadRef?.nativeId != null) yield* registerThread({",
-					"\t\t\t\t\t\tthreadId: rollbackInput.providerThread.appThreadId ?? input.threadId,",
-					"\t\t\t\t\t\tmodelSelection: input.modelSelection,",
-					"\t\t\t\t\t\truntimePolicy: input.runtimePolicy,",
-					"\t\t\t\t\t\texistingProviderThread: rollbackInput.providerThread",
-					"\t\t\t\t\t}, false);",
-					"\t\t\t\t\tconst state = threadState;",
-					"",
-				].join("\n"),
-			],
-		],
-	},
-	{
-		name: "bridge-no-background-wait",
-		// Inside the template literal t3 writes out as Pi's extension: no backslash, backtick or `${` here.
-		marker: "// Pi has no provider background tasks to mark awaited",
-		edits: [
-			[
-				"    for (const tool of catalog) {\n      const name = tool.name;\n",
-				"    for (const tool of catalog) {\n      const name = tool.name;\n      // Pi has no provider background tasks to mark awaited (t3 implements it for Claude only).\n      if (name === \"t3_background_wait\") continue;\n",
+				'kind: "steer",\n\t\t\t\t\t\t\tmessageId: steerInput.message.messageId,\n\t\t\t\t\t\t\trecord: {\n\t\t\t\t\t\t\t\ttype: "prompt",\n\t\t\t\t\t\t\t\tmessage: payload.message,\n',
+				'kind: "steer",\n\t\t\t\t\t\t\tmessageId: steerInput.message.messageId,\n\t\t\t\t\t\t\trecord: {\n\t\t\t\t\t\t\t\ttype: "prompt",\n\t\t\t\t\t\t\t\tmessage: payload.message,\n\t\t\t\t\t\t\t\t...piPromptOrigin(steerInput.message),\n',
 			],
 		],
 	},
@@ -1617,40 +1620,8 @@ export const PATCHES: Patch[] = [
 				'\t\tif (name === "hooks.json" && piHarnessHooksArePluginHooks(profileDirectory)) continue;\n\t\tconst info = yield* fs.stat(configurationPath);\n',
 			],
 			[
-				[
-					"\t\t\tconst runtime = yield* makeAntigravityAcpRuntime({",
-					"\t\t\t\t...input,",
-					"\t\t\t\truntimeVersion: executable.version,",
-					"\t\t\t\tauthMethod: auth.authMethod,",
-					"\t\t\t\tchildProcessSpawner: spawner,",
-					"\t\t\t\tspawn: buildAntigravityAcpSpawnInput({",
-					"\t\t\t\t\tinstallation: executable,",
-					"\t\t\t\t\tprofile,",
-					"\t\t\t\t\tcwd: input.cwd,",
-					"\t\t\t\t\tbaseEnv: processEnvironment,",
-					"\t\t\t\t\tauth,",
-					"\t\t\t\t\truntimeTempDirectory",
-					"\t\t\t\t})",
-					"\t\t\t}).pipe(provideService(SecureRandom, random));",
-				].join("\n"),
-				[
-					"\t\t\tconst { processEnvironment: threadEnvironment, ...runtimeInput } = input;",
-					"\t\t\tconst piHarnessSpawn = buildAntigravityAcpSpawnInput({",
-					"\t\t\t\tinstallation: executable,",
-					"\t\t\t\tprofile,",
-					"\t\t\t\tcwd: input.cwd,",
-					"\t\t\t\tbaseEnv: threadEnvironment === void 0 ? processEnvironment : { ...processEnvironment, ...threadEnvironment },",
-					"\t\t\t\tauth,",
-					"\t\t\t\truntimeTempDirectory",
-					"\t\t\t});",
-					"\t\t\tconst runtime = yield* makeAntigravityAcpRuntime({",
-					"\t\t\t\t...threadEnvironment?.T3CODE_THREAD_ID === void 0 ? runtimeInput : piHarnessApplyAntigravityPlugins(profileDirectory, runtimeInput, piHarnessSpawn.env ?? {}),",
-					"\t\t\t\truntimeVersion: executable.version,",
-					"\t\t\t\tauthMethod: auth.authMethod,",
-					"\t\t\t\tchildProcessSpawner: spawner,",
-					"\t\t\t\tspawn: piHarnessSpawn",
-					"\t\t\t}).pipe(provideService(SecureRandom, random));",
-				].join("\n"),
+				"\t\t\tconst runtime = yield* makeAntigravityAcpRuntime({\n\t\t\t\t...runtimeInput,\n\t\t\t\truntimeVersion: executable.version,",
+				"\t\t\tconst runtime = yield* makeAntigravityAcpRuntime({\n\t\t\t\t...threadEnvironment?.T3CODE_THREAD_ID === void 0 ? runtimeInput : piHarnessApplyAntigravityPlugins(profileDirectory, runtimeInput, spawn.env ?? {}),\n\t\t\t\truntimeVersion: executable.version,",
 			],
 		],
 	},
@@ -1660,20 +1631,21 @@ export const PATCHES: Patch[] = [
 		marker: 'disabledTools: ["invoke_subagent", "run_workflow"]',
 		edits: [
 			[
-				'...antigravityWritesRunWorkflowSkill(initializeResult.agentInfo?.version) ? { disabledTools: ["run_workflow"] } : {},',
-				'disabledTools: ["invoke_subagent", "run_workflow"],',
+				"\treturn systemPromptAppend !== void 0 && antigravityAppendsSystemPrompt(initializeResult) ? { antigravity: { systemPrompt: { append: systemPromptAppend } } } : void 0;",
+				'\treturn { antigravity: {\n\t\tdisabledTools: ["invoke_subagent", "run_workflow"],\n\t\t...systemPromptAppend !== void 0 && antigravityAppendsSystemPrompt(initializeResult) ? { systemPrompt: { append: systemPromptAppend } } : {}\n\t} };',
 			],
 		],
 	},
 	{
 		name: "followup-held-for-child-work",
 		// Uses promoted-task-delivered's anchor: its replacement ends with delegatedTaskProgress.
+		file: ORCHESTRATOR_FILE,
 		marker: "followupJoinsHeldTask",
 		edits: [
 			["function delegatedTaskProgress(projection) {", `${FOLLOWUP_HELD}\nfunction delegatedTaskProgress(projection) {`],
 			[
-				'task.id === childControls.thread.forkedFrom.nodeId && progress.state !== "result_available" ||',
-				'(task.id === childControls.thread.forkedFrom.nodeId ? progress.state !== "result_available" : followupHeldForChildWork(childControls.runs, progress, task.id)) ||',
+				'if (task.id === forkedFrom.nodeId && (cancelled ? cancelAwaitsWork : progress.state !== "result_available")) continue;',
+				'if (task.id === forkedFrom.nodeId ? cancelled ? cancelAwaitsWork : progress.state !== "result_available" : !cancelled && followupHeldForChildWork(childControls.runs, progress, task.id)) continue;',
 			],
 			[
 				"if (run === void 0 || run.delegatedTaskId !== void 0) return;",
@@ -1704,12 +1676,12 @@ export const PATCHES: Patch[] = [
 		name: "followup-held-for-child-work-status",
 		file: 'fn("OrchestratorMcpService.delegateTask")',
 		// Uses task-id-resolution's anchor: its replacement ends with delegatedTaskRun.
-		marker: "followupHeldForChildWork(childControls.runs, progress, task.id) ? progress.state",
+		marker: "followupHeldForChildWork(childControls.runs, progress, task.id) ? progress.state :",
 		edits: [
 			["function delegatedTaskRun(childProjection, task) {", `${FOLLOWUP_HELD}\nfunction delegatedTaskRun(childProjection, task) {`],
 			[
-				'const taskWorkState = childRun?.delegatedTaskId === task.id ? isTerminalTaskStatus(taskStatusForRun(taskResultRun)) ? "result_available" : "working"',
-				'const taskWorkState = childRun?.delegatedTaskId === task.id ? followupHeldForChildWork(childControls.runs, progress, task.id) ? progress.state : isTerminalTaskStatus(taskStatusForRun(taskResultRun)) ? "result_available" : "working"',
+				'const taskWorkState = followupRuns === void 0 ? progress.state : !isTerminalTaskStatus(',
+				'const taskWorkState = followupRuns === void 0 || followupHeldForChildWork(childControls.runs, progress, task.id) ? progress.state : !isTerminalTaskStatus(',
 			],
 		],
 	},
@@ -1745,11 +1717,11 @@ export const PATCHES: Patch[] = [
 		],
 	},
 	{
-		name: "acp-session-lost-retry",
+		name: "antigravity-session-lost-update",
 		file: ANTIGRAVITY_FLAVOR_FILE,
-		marker: "retryPromptAfterSessionLoss",
+		marker: "function antigravitySessionLostUpdate(",
 		edits: [
-			// The flavor: agy's lost-connection message reports the dropped session.
+			// agy's lost-connection message reports the dropped session.
 			[
 				ANTIGRAVITY_FLAVOR,
 				[
@@ -1764,7 +1736,14 @@ export const PATCHES: Patch[] = [
 				].join("\n"),
 			],
 			["reportsPerTurnPromptUsage: true,\n\t\tgeminiPromptUsage: true,", "sessionLostUpdate: antigravitySessionLostUpdate,\n\t\treportsPerTurnPromptUsage: true,\n\t\tgeminiPromptUsage: true,"],
-			// The adapter: output that makes a re-send unsafe.
+		],
+	},
+	{
+		name: "acp-session-lost-retry",
+		file: ACP_ADAPTER_FILE,
+		marker: "retryPromptAfterSessionLoss",
+		edits: [
+			// Output that makes a re-send unsafe.
 			[
 				"const ACP_PROMPT_ACTIVITY_UPDATES = /* @__PURE__ */ new Set([",
 				[
@@ -1784,13 +1763,14 @@ export const PATCHES: Patch[] = [
 			],
 			// The lost update is never projected; other output marks the prompt as answered.
 			[
-				"\t\t\t\tif (flavor.ignoreSessionUpdate?.(rawNotification) === true) return;\n\t\t\t\tyield* notePromptProgress(rawNotification);",
+				"\t\t\t\t\treturn;\n\t\t\t\t}\n\t\t\t\tyield* notePromptProgress(rawNotification);",
 				[
-					"\t\t\t\tif (flavor.ignoreSessionUpdate?.(rawNotification) === true) return;",
-					"\t\t\t\tconst turnContext = yield* get$7(activeTurn);",
+					"\t\t\t\t\treturn;",
+					"\t\t\t\t}",
+					"\t\t\t\tconst turnContext = yield* get$3(activeTurn);",
 					"\t\t\t\tconst sessionLost = flavor.sessionLostUpdate?.(rawNotification);",
 					"\t\t\t\tif (sessionLost !== void 0) {",
-					"\t\t\t\t\tyield* set$4(runtimeRestartRequired, true);",
+					"\t\t\t\t\tyield* set$3(runtimeRestartRequired, true);",
 					"\t\t\t\t\tif (turnContext !== null && turnContext.nativeThreadId === rawNotification.sessionId) turnContext.sessionLostFailure ??= sessionLost;",
 					"\t\t\t\t\treturn;",
 					"\t\t\t\t}",
@@ -1801,50 +1781,35 @@ export const PATCHES: Patch[] = [
 			["\t\t\t\t\tpromptSettledStatus: null,\n\t\t\t\t\tworkAccepted: false,", '\t\t\t\t\tpromptSettledStatus: null,\n\t\t\t\t\tsessionLossRetry: "unused",\n\t\t\t\t\tpromptOutputSeen: false,\n\t\t\t\t\tworkAccepted: false,'],
 			// The prompt's dispatch becomes `dispatchPrompt`, which the retry calls again.
 			[
-				[
-					"\t\t\t\tconst checkPromptOutcome = flavor.watchPromptOutcome === void 0 ? void 0 : yield* flavor.watchPromptOutcome(requestedSessionId);",
-					"\t\t\t\tconst promptGeneration = yield* get$7(runtimeCallbackGeneration);",
-					"\t\t\t\tconst promptOptions = { dispatched: context.promptDispatched };",
-					"\t\t\t\tcontext.promptSentAt = yield* currentTimeMillis;",
-					"\t\t\t\tif (promptInactivityTimeoutMillis !== void 0) context.inactivityWatchdog = yield* watchPromptInactivity(context, promptGeneration, promptInactivityTimeoutMillis).pipe(forkIn(sessionScope));",
-					"\t\t\t\tconst compactSession = isCompactionMessage(turnInput.message) ? flavor.compactSession : void 0;",
-				].join("\n"),
-				[
-					"\t\t\t\tconst compactSession = isCompactionMessage(turnInput.message) ? flavor.compactSession : void 0;",
-					"\t\t\t\tconst dispatchPrompt = fnUntraced(function* () {",
-					"\t\t\t\tconst checkPromptOutcome = flavor.watchPromptOutcome === void 0 ? void 0 : yield* flavor.watchPromptOutcome(requestedSessionId);",
-					"\t\t\t\tconst promptGeneration = yield* get$7(runtimeCallbackGeneration);",
-					"\t\t\t\tconst promptOptions = { dispatched: context.promptDispatched };",
-					"\t\t\t\tcontext.promptSentAt = yield* currentTimeMillis;",
-					"\t\t\t\tif (promptInactivityTimeoutMillis !== void 0) context.inactivityWatchdog = yield* watchPromptInactivity(context, promptGeneration, promptInactivityTimeoutMillis).pipe(forkIn(sessionScope));",
-				].join("\n"),
+				"\t\t\t\tconst checkPromptOutcome = flavor.watchPromptOutcome === void 0 ? void 0 : yield* flavor.watchPromptOutcome(requestedSessionId);",
+				"\t\t\t\tconst dispatchPrompt = fnUntraced(function* () {\n\t\t\t\tconst checkPromptOutcome = flavor.watchPromptOutcome === void 0 ? void 0 : yield* flavor.watchPromptOutcome(requestedSessionId);",
 			],
 			// A lost session with no output before it asks for the retry instead of settling the turn.
 			[
 				[
-					"\t\t\t\t\tif (context.finalized || followsAgentWorkState) return;",
-					'\t\t\t\t\tconst idleError = result.stopReason === "error" && !context.interrupted;',
-					'\t\t\t\t\tconst hiddenFailure = checkPromptOutcome === void 0 || context.interrupted || result.stopReason === "error" || result.stopReason === "cancelled" ? void 0 : yield* checkPromptOutcome(result);',
+					"\t\t\t\t\tif (context.finalized || followsAgentWorkState || superseded()) return;",
+					'\t\t\t\t\tconst hiddenFailure = settle.checkPromptOutcome === void 0 || context.interrupted || result.stopReason === "error" || result.stopReason === "cancelled" ? void 0 : yield* settle.checkPromptOutcome(result);',
 				].join("\n"),
 				[
-					"\t\t\t\t\tif (context.finalized || followsAgentWorkState) return;",
-					'\t\t\t\t\tif (context.sessionLostFailure !== void 0 && context.sessionLossRetry === "unused" && !context.promptOutputSeen && !context.interrupted && compactSession === void 0 && result.stopReason !== "error" && result.stopReason !== "cancelled") {',
+					"\t\t\t\t\tif (context.finalized || followsAgentWorkState || superseded()) return;",
+					'\t\t\t\t\tif (context.sessionLostFailure !== void 0 && context.sessionLossRetry === "unused" && settle.retryAfterSessionLoss !== void 0 && !context.promptOutputSeen && !context.interrupted && settle.compactSession === void 0 && result.stopReason !== "error" && result.stopReason !== "cancelled") {',
 					'\t\t\t\t\t\tcontext.sessionLossRetry = "pending";',
 					'\t\t\t\t\t\treturn "retry";',
 					"\t\t\t\t\t}",
-					'\t\t\t\t\tconst idleError = result.stopReason === "error" && !context.interrupted;',
-					'\t\t\t\t\tconst hiddenFailure = context.interrupted || result.stopReason === "error" || result.stopReason === "cancelled" ? void 0 : context.sessionLostFailure ?? (checkPromptOutcome === void 0 ? void 0 : yield* checkPromptOutcome(result));',
+					'\t\t\t\t\tconst hiddenFailure = context.interrupted || result.stopReason === "error" || result.stopReason === "cancelled" ? void 0 : context.sessionLostFailure !== void 0 ? { failure: context.sessionLostFailure, threadDisposition: "reusable" } : settle.checkPromptOutcome === void 0 ? void 0 : yield* settle.checkPromptOutcome(result);',
 				].join("\n"),
 			],
 			[
-				"\t\t\t\t\tyield* finalizeTurn(context, status);\n\t\t\t\t})).pipe(asVoid)), catchCause(",
-				'\t\t\t\t\tyield* finalizeTurn(context, status);\n\t\t\t\t})).pipe(flatMap((decision) => decision._tag === "Some" && decision.value === "retry" ? retryPromptAfterSessionLoss() : void_))), catchCause(',
+				"\t\t\t\t})).pipe(andThen(() => options.testHooks?.afterPromptCallback?.() ?? void_), asVoid)), catchCause(",
+				'\t\t\t\t})).pipe(flatMap((decision) => decision._tag === "Some" && decision.value === "retry" ? settle.retryAfterSessionLoss() : void_), andThen(() => options.testHooks?.afterPromptCallback?.() ?? void_), asVoid)), catchCause(',
 			],
 			// The retry, under the transition permit like a turn start's own restart and load.
 			[
-				"\t\t\t\t})).pipe(asVoid)), forkIn(sessionScope));\n\t\t\t}, (effect, turnInput) =>",
+				"\t\t\t\t\tcompactSession\n\t\t\t\t}).pipe(forkIn(sessionScope));\n\t\t\t}, (effect, turnInput) =>",
 				[
-					"\t\t\t\t})).pipe(asVoid)), forkIn(sessionScope));",
+					"\t\t\t\t\tcompactSession,",
+					"\t\t\t\t\tretryAfterSessionLoss: () => retryPromptAfterSessionLoss()",
+					"\t\t\t\t}).pipe(forkIn(sessionScope));",
 					"\t\t\t\t});",
 					"\t\t\t\tconst retryPromptAfterSessionLoss = () => (options.testHooks?.beforeSessionLossRetry?.() ?? void_).pipe(andThen(runtimeTransitionPermit.withPermit(gen$1(function* () {",
 					"\t\t\t\t\tif (context.finalized) return;",
@@ -1852,31 +1817,34 @@ export const PATCHES: Patch[] = [
 					"\t\t\t\t\tconst lostFailure = context.sessionLostFailure;",
 					"\t\t\t\t\tconst watchdog = context.inactivityWatchdog;",
 					"\t\t\t\t\tcontext.inactivityWatchdog = void 0;",
-					"\t\t\t\t\tif (watchdog !== void 0) yield* interrupt$4(watchdog).pipe(forkDetach, asVoid);",
+					"\t\t\t\t\tif (watchdog !== void 0) yield* interrupt$3(watchdog).pipe(forkDetach, asVoid);",
 					'\t\t\t\t\tyield* logWarning$1("orchestration-v2.acp-session-lost-retry", { driver, providerSessionId: input.providerSessionId, providerTurnId, failure: lostFailure });',
 					"\t\t\t\t\tconst retried = yield* gen$1(function* () {",
 					"\t\t\t\t\t\tyield* runtimeCallbackPermit.withPermit(gen$1(function* () {",
-					"\t\t\t\t\t\t\tyield* quarantineNativeTransportAtGeneration(yield* get$7(runtimeCallbackGeneration));",
+					"\t\t\t\t\t\t\tyield* awaitAdmittedNativeResponses;",
+					"\t\t\t\t\t\t\tyield* quarantineNativeTransportAtGeneration(yield* get$3(runtimeCallbackGeneration));",
 					"\t\t\t\t\t\t\tyield* advanceRuntimeCallbackGeneration;",
 					"\t\t\t\t\t\t}));",
-					"\t\t\t\t\t\tyield* restartAcpRuntime(turnInput.threadId);",
-					"\t\t\t\t\t\tyield* set$4(runtimeRestartRequired, false);",
+					"\t\t\t\t\t\tyield* set$3(runtimeRestartRequired, true);",
+					"\t\t\t\t\t\tyield* restartRuntimeAfterTeardownIfRequired(turnInput.threadId);",
 					"\t\t\t\t\t\tconst activated = yield* activateSession(requestedSessionId, turnInput.threadId);",
-					"\t\t\t\t\t\tyield* set$4(activeSessionId, activated.sessionId);",
+					"\t\t\t\t\t\tyield* set$3(activeSessionId, activated.sessionId);",
+					"\t\t\t\t\t\tyield* set$3(loadingSessionId, null);",
 					"\t\t\t\t\t\tyield* setActiveSessionSetup(activated);",
 					"\t\t\t\t\t\tyield* configureSession(activated, turnInput.modelSelection, turnInput.runtimePolicy);",
-					"\t\t\t\t\t\tyield* set$4(activeSelection, turnInput.modelSelection);",
-					"\t\t\t\t\t\tyield* set$4(activeInteractionMode, turnInput.runtimePolicy.interactionMode);",
+					"\t\t\t\t\t\tyield* set$3(activeSelection, turnInput.modelSelection);",
+					"\t\t\t\t\t\tyield* set$3(activeInteractionMode, turnInput.runtimePolicy.interactionMode);",
 					"\t\t\t\t\t\tdelete context.sessionLostFailure;",
 					"\t\t\t\t\t\tcontext.promptOutputSeen = false;",
 					"\t\t\t\t\t\tcontext.nativePromptId = void 0;",
-					"\t\t\t\t\t\tcontext.promptWireSettled = yield* make$74();",
-					"\t\t\t\t\t\tcontext.promptDispatched = yield* make$74();",
-					"\t\t\t\t\t\tcontext.promptStarted = yield* make$74();",
+					"\t\t\t\t\t\tcontext.promptWireSettled = yield* make$65();",
+					"\t\t\t\t\t\tcontext.promptDispatched = yield* make$65();",
+					"\t\t\t\t\t\tcontext.promptStarted = yield* make$65();",
+					"\t\t\t\t\t\tcontext.foregroundIdle = yield* make$65();",
 					"\t\t\t\t\t\tyield* dispatchPrompt();",
 					"\t\t\t\t\t}).pipe(exit);",
-					"\t\t\t\t\tif (isSuccess$1(retried)) return;",
-					"\t\t\t\t\tyield* set$4(runtimeRestartRequired, true);",
+					'\t\t\t\t\tif (retried._tag === "Success") return;',
+					"\t\t\t\t\tyield* set$3(runtimeRestartRequired, true);",
 					'\t\t\t\t\tyield* runtimeCallbackPermit.withPermit(finalizeTurn(context, "failed", lostFailure ?? makeProviderFailure({ cause: squash(retried.cause), class: "provider_error" })));',
 					'\t\t\t\t\tyield* logWarning$1("orchestration-v2.acp-session-lost-retry-failed", { driver, providerSessionId: input.providerSessionId, providerTurnId, cause: retried.cause });',
 					"\t\t\t\t}))));",

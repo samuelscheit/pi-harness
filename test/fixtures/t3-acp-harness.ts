@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, linkSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -9,11 +9,13 @@ import { packedFiles, readFile, readHeader } from "../../scripts/lib/asar.ts";
  * Runs the installed T3 server's own ACP adapter (`makeAcpAdapterV2`) with its own Antigravity flavor
  * (`makeAntigravityAcpAdapterFlavor`), patched or not, in this process. Only agy's process is fake: a
  * scripted runtime whose prompts, loads and cancels the test decides. The source below is appended
- * to the server chunk that defines both, so it is written in that chunk's dialect: Effect's
- * functions under the bundler's (build-specific) names, as the adapter itself uses them.
+ * to the server chunk that defines the flavor and imports the adapter, so it is written in that
+ * chunk's dialect: Effect's functions under the bundler's (build-specific) names.
  */
 const HARNESS_SOURCE = String.raw`
 export function __piAcpHarness(agent, hooks) {
+	// This build's names of Effect.gen, Effect.fail, Deferred.succeed and Queue.unbounded: the line to update when t3's bundle renames them.
+	const [gen$1, fail$1, succeed$1, unbounded$2] = [gen, fail$2, succeed$2, unbounded$1];
 	const log = { prompts: [], loads: [], cancels: [] };
 	const SESSION = "agy-session-1";
 	let runtimeOrdinal = 0;
@@ -50,6 +52,8 @@ export function __piAcpHarness(agent, hooks) {
 				if (promptOptions?.dispatched !== void 0) yield* succeed$1(promptOptions.dispatched, void 0);
 				const answer = yield* promise(() => Promise.resolve(agent.prompt(ordinal)));
 				for (const text of answer.texts ?? []) yield* sessionUpdate({ sessionId: SESSION, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } });
+				// agy ends every reply with a usage update.
+				if (!answer.sessionNotFound && answer.stopReason !== "cancelled") yield* sessionUpdate({ sessionId: SESSION, update: { sessionUpdate: "usage_update", used: 1, size: 1000 } });
 				if (answer.sessionNotFound) return yield* fail$1(new AcpRequestError({ code: -32603, errorMessage: "Internal error", data: { details: "Session not found: " + SESSION }, method: "session/prompt" }));
 				return { stopReason: answer.stopReason ?? "end_turn" };
 			}),
@@ -70,7 +74,7 @@ export function __piAcpHarness(agent, hooks) {
 		provideService(ChildProcessSpawner, {}),
 		provideService(IdAllocatorV2, { derive, allocate: { plan: () => succeed("plan:" + ++allocated), runtimeRequest: () => succeed("request:" + ++allocated) } }),
 		provideService(ProviderHost, { resolveAttachmentPath: () => succeed(void 0), resolveExtractedTextPath: () => succeed(void 0), paths: { attachmentsDir: "/tmp" } }),
-		provideService(McpProviderSessions, { read: () => succeed(void 0), takeHtmlRender: () => succeed(void 0) })
+		provideService(McpProviderSessions, { read: () => succeed(void 0), takeHtmlRender: () => succeed(void 0), clearToolResults: () => void_ })
 	);
 	const run = (effect) => new Promise((resolve, reject) => runFork(services(effect).pipe(onExit((exit) => sync(() => isSuccess$1(exit) ? resolve(exit.value) : reject(squash(exit.cause)))))));
 	const flavor = makeAntigravityAcpAdapterFlavor({ profileDirectory: void 0, host: { paths: { attachmentsDir: "/tmp" } }, withProcess: (_release, effect) => effect, makeRuntime: fakeRuntime, random, defaultModel: succeed(void 0), fileSystem: {}, path: {} });
@@ -185,10 +189,42 @@ function extractInstalledServer(archive: string): string {
 	return dist;
 }
 
-/** Loads `chunk` (the server chunk with the ACP adapter, patched or not) with the harness appended. */
-export async function loadAcpHarness(archive: string, chunk: string): Promise<AcpHarnessFactory> {
-	const source = chunk.replace(/\n\/\/# sourceMappingURL=.*\s*$/, "\n") + HARNESS_SOURCE;
-	const file = join(extractInstalledServer(archive), `pi-harness-acp-${createHash("sha256").update(source).digest("hex").slice(0, 16)}.mjs`);
-	if (!existsSync(file)) writeFileSync(file, source);
-	return ((await import(pathToFileURL(file).href)) as { __piAcpHarness: AcpHarnessFactory }).__piAcpHarness;
+const FLAVOR = "function makeAntigravityAcpAdapterFlavor(";
+
+/**
+ * Loads the installed server with `chunks` (archive path → text: the flavor's chunk and the ACP
+ * adapter's, patched or not) in place of its own, the harness appended to the flavor's chunk. The
+ * chunks import each other by file name, so each variant is a directory of its own: hard links to
+ * the installed files (the same module URLs' neighbors, no copies), the given chunks written over them.
+ */
+export async function loadAcpHarness(archive: string, chunks: Map<string, string>): Promise<AcpHarnessFactory> {
+	const dist = extractInstalledServer(archive);
+	const sources = new Map([...chunks].map(([path, text]) => [path.slice("apps/server/dist/".length), text.includes(FLAVOR) ? text.replace(/\n\/\/# sourceMappingURL=.*\s*$/, "\n") + HARNESS_SOURCE : text]));
+	const entry = [...sources].find(([, text]) => text.includes(FLAVOR))?.[0];
+	if (entry === undefined) throw new Error(`no chunk defines ${FLAVOR}`);
+	const hash = createHash("sha256");
+	for (const [name, text] of [...sources].sort()) hash.update(`${name}\0${text}\0`);
+	const variant = `${dist}-pi-harness-${hash.digest("hex").slice(0, 16)}`;
+	if (!existsSync(variant)) {
+		const staging = `${variant}.${process.pid}`;
+		rmSync(staging, { recursive: true, force: true });
+		for (const name of readdirSync(dist, { recursive: true, encoding: "utf8" })) {
+			const from = join(dist, name);
+			if (statSync(from).isDirectory()) mkdirSync(join(staging, name), { recursive: true });
+			else {
+				mkdirSync(dirname(join(staging, name)), { recursive: true });
+				// A link would share the installed file's content: the given chunks are new files.
+				if (sources.has(name)) writeFileSync(join(staging, name), sources.get(name)!);
+				else linkSync(from, join(staging, name));
+			}
+		}
+		try {
+			renameSync(staging, variant);
+		} catch (error) {
+			// A parallel test run made it first.
+			rmSync(staging, { recursive: true, force: true });
+			if (!existsSync(variant)) throw error;
+		}
+	}
+	return ((await import(pathToFileURL(join(variant, entry)).href)) as { __piAcpHarness: AcpHarnessFactory }).__piAcpHarness;
 }

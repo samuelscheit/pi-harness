@@ -169,8 +169,8 @@ const ALL = [
 	"connection-failure-resumable",
 	"background-released",
 	"background-released-contract",
+	"background-released-holds",
 	"between-turns-ordinal",
-	"effect-slot-wait",
 	"effect-slot-handback",
 	"keyed-lock-contended",
 	"background-tasks-from-pi",
@@ -184,14 +184,13 @@ const ALL = [
 	"thread-wait-report",
 	"bridge-long-calls",
 	"notification-origin",
-	"rollback-registers-thread",
-	"bridge-no-background-wait",
 	"antigravity-plugins",
 	"antigravity-no-native-subagents",
 	"followup-held-for-child-work",
 	"followup-held-for-child-work-status",
 	"antigravity-restart-after-interrupt",
 	"antigravity-lost-session-backstop",
+	"antigravity-session-lost-update",
 	"acp-session-lost-retry",
 ];
 
@@ -220,7 +219,7 @@ describe("patchBundle", () => {
 		assert.ok(text.includes("forkedFrom: null,\n\t\t\t\t\tpendingBackgroundTasks: backgroundWork,"), "a thread attached during background work lists its items");
 		assert.ok(text.includes('status: "idle",\n\t\t\t\t\tpendingBackgroundTasks: backgroundWork,'), "an existing thread lists this process's items, not an earlier one's");
 		assert.ok(!text.includes("PI_BACKGROUND_WORK_TASK") && !text.includes("backgroundWorkPending"), "no fixed task, no count flag");
-		assert.ok(text.includes("\titemId: optional(TurnItemId),\n"), "the contract takes a task's turn item");
+		assert.ok(text.includes("\tawaited: optional(Boolean$1),\n\t/** The instance of the provider thread that reports this work"), "every kind carries its instance");
 		assert.ok(text.includes("...providerThread.providerInstanceId === void 0 ? {} : { providerInstanceId: providerThread.providerInstanceId },"), "every reported task carries its instance");
 		assert.ok(text.includes("(task) => task.providerInstanceId === providerInstanceId /* providerOwnedWorkIsLive */"), "any provider-reported task keeps the caller live");
 		assert.ok(text.indexOf("const publishBackgroundWork") < text.indexOf("const updateProviderThread"));
@@ -238,7 +237,7 @@ describe("patchBundle", () => {
 		assert.ok(text.includes("\t\tforkSessionFile: optional(String$2),\n\t\tcreatedAt: optional(DateTimeUtc)"), "the command carries the file");
 		assert.ok(text.includes("\tsessionFile: optional(String$2)\n});\nconst OrchestrationV2ThreadForkSourcePoint"), "a source point can name a file");
 		assert.ok(text.includes("const templateFile = input.forkSessionFile === void 0 ? void 0 : resolveTemplateSessionFile(input.forkSessionFile);"));
-		assert.ok(text.includes("...templateFile === void 0 ? {} : { forkSessionFile: templateFile.file },\n\t\t\t\tcompletionWake:"), "the checked real path is dispatched");
+		assert.ok(text.includes("...templateFile === void 0 ? {} : { forkSessionFile: templateFile.file },\n\t\t\t\t\tcompletionWake:"), "the checked real path is dispatched");
 		assert.ok(text.includes('status: forkSource === void 0 && forkSessionFile === void 0 ? "consumed" : "pending",'), "a fork's or a template's spawn waits for its turn start");
 		assert.ok(text.includes("const templateFile = nativeForkTransfer?.sourcePoint.sessionFile;\n\t\t\tif (templateFile !== void 0) return yield* loadFromProvider(session.forkThread({"));
 		assert.ok(text.includes("No parent history, unless `fork:true` starts it from a copy of this conversation, or `forkSessionFile` from a Pi session template (Pi only)."));
@@ -250,16 +249,21 @@ describe("patchBundle", () => {
 		assert.ok(text.includes("const interrupted = (turn.interrupted || turn.nativeAborted) && turn.endedByHandoff !== true;"), "the handoff's own abort settles as completed");
 		// t3_thread_search: identity matches first, the tool reports them.
 		assert.ok(text.includes("const identityHits = identity.needle === \"\" && identity.title === \"\" ? [] : yield* read(threadIdentityMatches(identity));"));
-		assert.ok(text.includes('source: Literals([\n\t\t\t"id",\n\t\t\t"title",'));
+		assert.ok(text.includes('source: Literals([\n\t\t\t\t"id",\n\t\t\t\t"title",'));
 		assert.ok(!text.includes("Skips subagent threads."), "the tool no longer says it skips delegated children");
 		// A lost provider connection interrupts the turn instead of failing it.
 		// Work an item releases holds no result.
 		assert.ok(text.includes('awaited: piRecordField(item, "awaited") !== false /* releasedByItem */'));
-		assert.ok(text.includes("\tawaited: optional(Boolean$2),\n\t/** The shell command the work runs, when it is one. */"), "the contract takes false");
+		assert.ok(text.includes("absent lets the kind decide. Only the agent knows whether a command is a wait.\n\t*/\n\tawaited: optional(Boolean$1),"), "the contract takes false");
+		assert.ok(text.includes("absent lets the kind decide (commands and monitors hold nothing). */\n\tawaited: optional(Boolean$1),"), "thread_list reports a released task");
+		assert.ok(!text.includes("awaited: optional(Literal(true)),"), "no task contract is left that rejects false");
 		assert.ok(text.includes("task.awaited ?? backgroundWorkKindHoldsCompletion(task.kind)"));
 		// Pi learns which prompts t3 wrote itself, at a turn start and in a steer.
-		assert.ok(text.includes('kind: "turn_start",\n\t\t\t\t\t\t\trecord: {\n\t\t\t\t\t\t\t\ttype: "prompt",\n\t\t\t\t\t\t\t\tmessage: payload.message,\n\t\t\t\t\t\t\t\t...piPromptOrigin(turnInput.message),\n'));
-		assert.ok(text.includes('kind: "steer",\n\t\t\t\t\t\t\trecord: {\n\t\t\t\t\t\t\t\ttype: "prompt",\n\t\t\t\t\t\t\t\tmessage: payload.message,\n\t\t\t\t\t\t\t\t...piPromptOrigin(steerInput.message),\n'));
+		assert.ok(text.includes('kind: "turn_start",\n\t\t\t\t\t\t\t\trecord: {\n\t\t\t\t\t\t\t\t\ttype: "prompt",\n\t\t\t\t\t\t\t\t\tmessage: payload.message,\n\t\t\t\t\t\t\t\t\t...piPromptOrigin(turnInput.message),\n'));
+		assert.ok(text.includes('kind: "steer",\n\t\t\t\t\t\t\tmessageId: steerInput.message.messageId,\n\t\t\t\t\t\t\trecord: {\n\t\t\t\t\t\t\t\ttype: "prompt",\n\t\t\t\t\t\t\t\tmessage: payload.message,\n\t\t\t\t\t\t\t\t...piPromptOrigin(steerInput.message),\n'));
+		// A handoff's abort forks into the session's scope, under a name the bundler's renames cannot break.
+		assert.ok(text.includes("const scope$3 = yield* scope;\n\t\t\tconst piHandoffScope = scope$3;"));
+		assert.ok(text.includes('yield* request({ type: "abort" }).pipe(ignore, forkIn(piHandoffScope));'));
 		// A dialog shown between turns follows the last turn's items instead of ordinal 0.
 		assert.ok(text.includes("state.activeTurn = activeTurn;\n\t\t\t\t\t\tstate.lastTurn = activeTurn;"));
 		assert.ok(text.includes("ordinal: (turn ?? state?.lastTurn ?? null) === null ? 0 : itemOrdinal(turn ?? state.lastTurn, nativeRequestId)"));
@@ -267,13 +271,13 @@ describe("patchBundle", () => {
 		assert.ok(text.includes("}\n\t\t\t\tif (failure !== null) {\n\t\t\t\t\tconst failureItemId = `terminal-failure:${turn.providerTurn.id}`;\n\t\t\t\t\tyield* emit({\n\t\t\t\t\t\ttype: \"turn.terminal\","), "only a real failure fails the turn");
 		// A follow-up whose queued message was steered into the running turn is delivered; a wait on its run follows the message.
 		assert.ok(text.indexOf("function promotedIntoRun(") < text.indexOf("function delegatedTaskProgress("));
-		assert.ok(text.includes('const outcome = promotedInto === void 0 ? runOutcome(childRun) : "completed";'));
+		assert.ok(text.includes('let outcome = promotedInto === void 0 ? runOutcome(childRun) : "completed";'));
+		assert.ok(text.includes('(yield* projectionStore.getThreadRecords(childThreadId, ["messages"], { messageIds: [childRun.userMessageId] })).messages'), "the moved message is read by id");
 		assert.ok(text.includes("});\n\t\tif (promotedInto !== void 0) result.text = promotedTaskResult(promotedInto);"), "the result names where the message went");
 		assert.ok(text.includes("const current = selected === void 0 ? void 0 : promotedIntoRun(runs, movedMessages, selected) ?? selected;"));
 		assert.ok(text.includes("stored.event.payload.id === selectedRun.id || stored.event.payload.id === followedRunId ||"), "the wait hears the followed run");
 		assert.ok(text.includes("for a message you sent, pass the `runId` t3_thread_send returned"));
 		assert.ok(text.includes("      signal,\n      ...bridgeDispatch(),\n    });"), "the bridge's calls lift Pi's idle timeout");
-		assert.ok(text.includes('const name = tool.name;\n      // Pi has no provider background tasks to mark awaited (t3 implements it for Claude only).\n      if (name === "t3_background_wait") continue;\n'), "the bridge skips t3_background_wait");
 		assert.deepEqual(patchBundle(text), { text, applied: [] });
 	});
 
@@ -291,7 +295,7 @@ describe("patchBundle", () => {
 		const before = patchBundle(bundle, PATCHES.filter((patch) => !items(patch)));
 		assert.ok(before.text.includes("PI_BACKGROUND_WORK_TASK"));
 		const { text, applied } = patchBundle(before.text);
-		assert.deepEqual(applied, ["background-items", "background-items-contract", "background-items-caller", "background-released", "background-released-contract", "background-tasks-from-pi"]);
+		assert.deepEqual(applied, ["background-items", "background-items-contract", "background-items-caller", "background-released", "background-released-contract", "background-released-holds", "background-tasks-from-pi"]);
 		assert.equal(text, patchBundle(bundle).text);
 		assert.ok(!text.includes("PI_BACKGROUND_WORK_TASK") && !text.includes("pi-background-work"));
 		assert.deepEqual(patchBundle(text).applied, [], "the earlier patches' markers survive it");
@@ -340,8 +344,11 @@ describe("patchBundle", () => {
 		assert.throws(() => patchBundle(bundle + dialogs.edits[3]![0]), /dialogs patch\): expected the anchor once, found it 2 times/);
 	});
 
-	// t3's real bundle (the unpatched original the installer keeps), when this machine has it.
-	const original = "/Applications/T3 Code (Nightly).app/Contents/Resources/app.asar.pre-pi-harness";
+	// t3's real unpatched bundle, when this machine has t3: the original patchApp keeps, or the archive
+	// itself when it has none yet (patchApp takes that backup whenever it patches a fresh install or
+	// update), so these tests also run right after an update, when a broken anchor needs them.
+	const installed = "/Applications/T3 Code (Nightly).app/Contents/Resources/app.asar";
+	const original = existsSync(`${installed}.pre-pi-harness`) ? `${installed}.pre-pi-harness` : installed;
 	/** The installed bundle's server files as patchApp patches them, the names applied, and the unpatched texts. */
 	const patchInstalled = () => {
 		const { texts, fileOf } = serverBundles(original);
@@ -358,15 +365,16 @@ describe("patchBundle", () => {
 	// The installed server's own ACP adapter and Antigravity flavor, unpatched and patched, run with a
 	// scripted agy (test/fixtures/t3-acp-harness.ts). agy answers a prompt after its failed agent rebuild
 	// with LOST alone and end_turn; every later prompt to that process fails with `Session not found`.
-	describe("antigravity-restart-after-interrupt, antigravity-lost-session-backstop, acp-session-lost-retry: the installed adapter with agy", { skip: !existsSync(original) && "t3 not installed", timeout: 60_000 }, () => {
+	describe("antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry: the installed adapter with agy", { skip: !existsSync(original) && "t3 not installed", timeout: 60_000 }, () => {
 		const LOST = "Agent connection was lost and could not be re-established: Failed to rebuild agent: received 1000 (OK); then sent 1000 (OK)";
 		let unpatched: AcpHarnessFactory;
 		let patched: AcpHarnessFactory;
 		before(async () => {
 			const { texts, fileOf, patched: patchedTexts } = patchInstalled();
-			const file = fileOf(PATCHES.find((patch) => patch.name === "acp-session-lost-retry")!);
-			unpatched = await loadAcpHarness(original, texts.get(file)!);
-			patched = await loadAcpHarness(original, patchedTexts.get(file)!);
+			// The flavor and the adapter it configures are in different chunks.
+			const files = ["antigravity-session-lost-update", "acp-session-lost-retry"].map((name) => fileOf(PATCHES.find((patch) => patch.name === name)!));
+			unpatched = await loadAcpHarness(original, new Map(files.map((file) => [file, texts.get(file)!])));
+			patched = await loadAcpHarness(original, new Map(files.map((file) => [file, patchedTexts.get(file)!])));
 		});
 		const harnesses: AcpHarness[] = [];
 		afterEach(() => {
@@ -536,30 +544,25 @@ describe("patchBundle", () => {
 	test("antigravity-no-native-subagents: every agy session denies its native subagents and workflows", { skip: !existsSync(original) && "t3 not installed" }, () => {
 		const { texts, fileOf, patched } = patchInstalled();
 		const file = fileOf(PATCHES.find((patch) => patch.name === "antigravity-no-native-subagents")!);
-		/** The bundle's antigravitySessionMeta, run with the release gates the bundle defines around it. */
+		/** The bundle's antigravitySessionMeta; agy advertises the system-prompt append it honors in its initialize result. */
 		const sessionMeta = (text: string) => {
 			const start = text.indexOf("function antigravitySessionMeta(");
 			const source = text.slice(start, text.indexOf("\n}\n", start) + 2);
-			const gates = ["function parseAntigravityVersion(", "function compareVersions(", "function antigravityWritesRunWorkflowSkill(", "function isQualifiedAntigravityRelease("]
-				.map((name) => {
-					const at = text.indexOf(name);
-					return text.slice(at, text.indexOf("\n}\n", at) + 2);
-				})
-				.join("\n");
-			return new Function(`${gates}\nconst antigravityAppendsSystemPrompt = (r) => isQualifiedAntigravityRelease(r.agentInfo?.version);\n${source}\nreturn antigravitySessionMeta;`)() as (
-				initializeResult: { agentInfo?: { version?: string } },
+			return new Function(`const antigravityAppendsSystemPrompt = (r) => r.agentCapabilities?._meta?.antigravity?.systemPrompt?.append === true;\n${source}\nreturn antigravitySessionMeta;`)() as (
+				initializeResult: { agentInfo?: { version?: string }; agentCapabilities?: object },
 				append?: string,
 			) => { antigravity: { disabledTools?: string[]; systemPrompt?: { append: string } } } | undefined;
 		};
+		const appends = { agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } };
 		const before = sessionMeta(texts.get(file)!);
-		assert.equal(before({ agentInfo: { version: "1.5.1" } }), undefined, "unpatched, agy 1.5.1 keeps invoke_subagent (2026-11-23)");
-		assert.deepEqual(before({ agentInfo: { version: "1.4.5" } })?.antigravity.disabledTools, ["run_workflow"]);
+		assert.equal(before({ agentInfo: { version: "1.5.1" } }), undefined, "unpatched, agy keeps invoke_subagent and run_workflow (2026-11-23)");
+		assert.deepEqual(before({ agentInfo: { version: "1.5.1" }, ...appends }, "rules"), { antigravity: { systemPrompt: { append: "rules" } } });
 		const after = sessionMeta(patched.get(file)!);
 		for (const version of ["1.4.5", "1.5.1", "1.3.0", undefined]) {
-			assert.deepEqual(after({ agentInfo: { version } })?.antigravity.disabledTools, ["invoke_subagent", "run_workflow"], `agy ${version}`);
+			assert.deepEqual(after({ agentInfo: { version } }, "rules")?.antigravity, { disabledTools: ["invoke_subagent", "run_workflow"] }, `agy ${version} without the append`);
+			assert.deepEqual(after({ agentInfo: { version }, ...appends }, "rules")?.antigravity, { disabledTools: ["invoke_subagent", "run_workflow"], systemPrompt: { append: "rules" } }, `agy ${version} appending`);
 		}
-		assert.deepEqual(after({ agentInfo: { version: "1.4.5" } }, "rules")?.antigravity, { disabledTools: ["invoke_subagent", "run_workflow"], systemPrompt: { append: "rules" } });
-		assert.deepEqual(after({ agentInfo: { version: "1.5.1" } }, "rules")?.antigravity, { disabledTools: ["invoke_subagent", "run_workflow"] }, "the prompt append stays gated to 1.4.5");
+		assert.deepEqual(after(appends)?.antigravity, { disabledTools: ["invoke_subagent", "run_workflow"] }, "no prompt, no append");
 	});
 	// The incident (2026-11-23, phishing_reporter, 01:05:18): the parent's follow-up task F (a t3_thread_send to
 	// its finished child) ran as child run 6, which ended "waiting on the suite and the review" while the
@@ -581,13 +584,12 @@ describe("patchBundle", () => {
 				return this;
 			},
 		});
-		// t3's progress and the patch's rule, run as bundled; t3's predicates as t3code defines them.
-		const active = ["pending", "running", "waiting", "starting", "preparing", "queued"];
+		// t3's progress and the patch's rule, run as bundled; t3's predicates from other chunks as t3code defines them.
 		const { delegatedTaskProgress, followupHeldForChildWork } = new Function(
 			"deps",
-			`with (deps) { ${fnSource(text, "delegatedTaskProgress")}\n${fnSource(text, "followupHeldForChildWork")}\nreturn { delegatedTaskProgress, followupHeldForChildWork }; }`,
+			`with (deps) { ${["monitorUpdateRunIds", "subagentHoldsCompletion", "delegatedTaskProgress", "followupHeldForChildWork"].map((name) => fnSource(text, name)).join("\n")}\nreturn { delegatedTaskProgress, followupHeldForChildWork }; }`,
 		)({
-			isOrchestrationV2WorkActive: (status: string) => active.includes(status),
+			isOrchestrationV2WorkActive: (status: string) => ["pending", "running", "waiting"].includes(status),
 			backgroundWorkHoldsCompletion: (tasks: { kind: string; awaited?: boolean }[]) => tasks.some((task) => task.awaited ?? (task.kind === "subagent" || task.kind === "background_task")),
 			runRanAfter: (a: { ordinal: number }, b: { ordinal: number }) => a.ordinal > b.ordinal,
 		});
@@ -626,12 +628,14 @@ describe("patchBundle", () => {
 			const calls: string[] = [];
 			const finalize = new Function("deps", `with (deps) { return ${finalizeSource}; }`)({
 				fn: () => (body: unknown) => body,
-				delegatedTaskProgress,
 				followupHeldForChildWork,
 				projectionStore: {
 					getThreadRecords: (threadId: string) =>
-						effect(threadId === childId ? { ...records, thread: { id: childId, lineage: { relationshipToParent: "subagent", parentThreadId: parentId }, forkedFrom: { type: "node", nodeId: originalId } } } : { subagents: tasks, contextTransfers: [{ type: "subagent_result", sourceThreadId: childId }] }),
+						effect(threadId === childId ? { thread: { id: childId, lineage: { relationshipToParent: "subagent", parentThreadId: parentId }, forkedFrom: { type: "node", nodeId: originalId } }, contextTransfers: [{ type: "subagent_result", sourceThreadId: childId, targetThreadId: parentId }] } : { subagents: tasks }),
 				},
+				readDelegatedChildControls: () => effect({ controls: records, progress: delegatedTaskProgress(records) }),
+				// A cancelled task's interrupted end goes on to the child's questions; that part is not under test.
+				childAwaitsRestartContinuation: () => effect(true),
 				finalizeAppOwnedSubagentTask: (_child: unknown, options: { task: { id: string } }) => (calls.push(options.task.id), effect()),
 				runOutcome: (r: { status: string }) => r.status,
 				delegatedTaskTerminalStatus: (status: string) => status,
@@ -643,20 +647,24 @@ describe("patchBundle", () => {
 		assert.deepEqual(finalized(child(runs, [], [suiteJob])), [], "nor while the suite runs");
 		assert.deepEqual(finalized(child(runs, [review("completed", "delivered")])), [followupId], "the work settled: delivered");
 		assert.deepEqual(finalized(child([...runs, run(7, "running", "node:delegated-task:other")], [review("running")])), [followupId], "a newer task took over: this one's own result is final");
+		assert.deepEqual(finalized(child(runs, [review("running")]), [originalTask, { ...followupTask, cancelledRunId: "run:child:6" }]), [followupId], "a cancelled follow-up is not held: t3 ends it as its cancel says");
 		const heldOriginal = { ...originalTask, result: null, completionDelivery: { state: "pending" } };
 		assert.deepEqual(finalized(child([run(1, "completed", originalId)], [review("running")]), [heldOriginal]), [], "the original task is held as before");
 		assert.deepEqual(finalized(child([run(1, "completed", originalId)], []), [heldOriginal]), [originalId]);
 
-		// recordSubagentFollowup, run as bundled: a run started while the follow-up is held joins it.
-		const followupStart = text.indexOf("const recordSubagentFollowup = ");
-		const followupSource = text.slice(followupStart, text.indexOf("\n\t});\n", followupStart) + 4).replace("const recordSubagentFollowup = ", "");
+		// recordSubagentFollowup, run as bundled (patched and as t3 ships it): a run started while the follow-up is held joins it.
+		const followupSourceOf = (body: string) => {
+			const start = body.indexOf("const recordSubagentFollowup = ");
+			return body.slice(start, body.indexOf("\n\t});\n", start) + 4).replace("const recordSubagentFollowup = ", "");
+		};
+		const followupSource = followupSourceOf(text);
 		const pendingEvents = /yield\* ([\w$]+)\(events\);/.exec(followupSource)![1]!;
-		const isActiveRun = /\.filter\(([\w$]+)\)\.toSorted/.exec(followupSource)![1]!;
-		const mayStartSubagentFollowup = new Function(`${fnSource(text, "mayStartSubagentFollowup")}\nreturn mayStartSubagentFollowup;`)();
+		const mayStartSubagentFollowup = new Function("isCompactionCommandMessage", `${fnSource(text, "mayStartSubagentFollowup")}\nreturn mayStartSubagentFollowup;`)(() => false);
 		const wake = run(7, "starting");
-		const followUp = (records: ReturnType<typeof child>, heldTask: Record<string, unknown> | undefined, command: Record<string, unknown> = {}, original: Record<string, unknown> = originalTask) => {
+		const parentRun = { id: "run:parent:14", status: "running", ordinal: 14, rootNodeId: "node:14", providerThreadId: "provider-thread:parent" };
+		const followUp = (records: ReturnType<typeof child>, heldTask: Record<string, unknown> | undefined, command: Record<string, unknown> = {}, original: Record<string, unknown> = originalTask, source = followupSource) => {
 			const emitted: Record<string, any>[] = [];
-			const record = new Function("deps", `with (deps) { return ${followupSource}; }`)({
+			const record = new Function("deps", `with (deps) { return ${source}; }`)({
 				fnUntraced: (body: unknown) => body,
 				mayStartSubagentFollowup,
 				delegatedTaskProgress,
@@ -664,15 +672,15 @@ describe("patchBundle", () => {
 				[pendingEvents]: () => effect([{ type: "message.updated", payload: { id: "message:7", runId: wake.id, createdAt: "2026-11-24T00:09:23.000Z" } }, { type: "run.created", payload: wake }]),
 				projectionStore: {
 					getThread: () => effect({ id: childId, title: "Chain cases", lineage: { relationshipToParent: "subagent", parentThreadId: parentId }, forkedFrom: { type: "node", nodeId: originalId } }),
-					getThreadRecords: (threadId: string, fields: string[], filter?: { subagentIds?: string[] }) => {
+					getThreadRecords: (threadId: string, _fields: string[], filter?: { subagentIds?: string[] }) => {
 						if (threadId === childId) return effect(records);
-						if (filter?.subagentIds?.[0] === followupId) return effect({ subagents: heldTask ? [heldTask] : [] });
-						return effect({ runs: [{ id: "run:parent:14", status: "running", ordinal: 14, rootNodeId: "node:14", providerThreadId: "provider-thread:parent" }], subagents: [original], providerTurns: [], attempts: [] });
+						assert.equal(threadId, parentId);
+						return effect({ runs: [parentRun], subagents: [original, heldTask].filter((task) => task !== undefined && filter!.subagentIds!.includes(task.id as string)) });
 					},
+					getRunProviderRecords: () => effect({ providerTurns: [], attempts: [] }),
 				},
 				mapDispatchError: () => (value: unknown) => value,
-				[isActiveRun]: (r: { status: string }) => ["preparing", "starting", "running"].includes(r.status),
-				latestExecutedRun: (all: unknown[]) => all.at(-1),
+				followUpOwnerRun: (all: { status: string }[]) => all.find((r) => r.status === "running") ?? null,
 				providerAdapters: { get: () => effect({ driver: "pi" }) },
 				idAllocator: { derive: { delegatedTaskNode: ({ commandId }: { commandId: string }) => `node:delegated-task:${commandId}`, delegatedTaskTurnItem: ({ commandId }: { commandId: string }) => `turn-item:${commandId}` } },
 				providerTurnForRun: () => undefined,
@@ -687,28 +695,34 @@ describe("patchBundle", () => {
 		const joined = followUp(child(runs, [review("running")]), followupTask);
 		assert.deepEqual(joined.map((event) => [event.type, event.payload.id, event.payload.delegatedTaskId]), [["run.updated", wake.id, followupId]], "the wake joins the held follow-up: no new task");
 		assert.equal(followUp(child(runs, [], [suiteJob]), followupTask)[0]!.payload.delegatedTaskId, followupId, "also while only the child's job holds it");
-		const parentSend = followUp(child(runs, [review("running")]), followupTask, { commandId: "command:mcp:s2:thread-send:y", notification: undefined, creationSource: "mcp", senderThreadId: parentId });
-		assert.equal(parentSend[0]!.payload.delegatedTaskId, followupId, "the parent's next message joins it too: t3_thread_send then names that task");
+		const send = { commandId: "command:mcp:s2:thread-send:y", notification: undefined, creationSource: "mcp", senderThreadId: parentId };
+		const parentSend = followUp(child(runs, [review("running")]), followupTask, send);
+		assert.deepEqual(parentSend.map((event) => [event.type, event.payload.id, event.payload.delegatedTaskId]), [["run.updated", wake.id, followupId]], "the parent's next message joins it too: t3_thread_send then names that task");
 		const fresh = (emitted: Record<string, any>[]) => emitted.map((event) => event.type);
-		assert.deepEqual(fresh(followUp(child(runs, [review("completed", "delivered")]), followupTask)), ["run.updated", "node.updated", "subagent.updated", "turn-item.updated"], "work settled: a new task, as before");
-		assert.equal(followUp(child(runs, [review("completed", "delivered")]), followupTask)[0]!.payload.delegatedTaskId, "node:delegated-task:provider-continuation:message:7");
-		assert.equal(fresh(followUp(child(runs, [review("running")]), { ...followupTask, result: "done" })).length, 4, "a follow-up with a result takes no runs");
-		assert.equal(fresh(followUp(child(runs, [review("running")]), { ...followupTask, completionDelivery: { state: "disposed" } })).length, 4, "nor one whose delivery was disposed");
-		assert.equal(fresh(followUp(child(runs, [review("running")]), undefined)).length, 4, "nor one t3 does not know as the child's");
-		assert.equal(fresh(followUp(child(runs, [review("running")]), { ...followupTask, childThreadId: "thread:other" })).length, 4);
-		assert.deepEqual(followUp(child([run(1, "completed", originalId)], [review("running")]), followupTask, {}, heldOriginal), [], "the original task held: its runs stay its own, as before");
+		const newTask = ["run.updated", "node.updated", "subagent.updated", "turn-item.updated"];
+		const unpatchedSend = followUp(child(runs, [review("running")]), followupTask, send, originalTask, followupSourceOf(texts.get(runtimeFile)!));
+		assert.deepEqual(fresh(unpatchedSend), newTask, "t3 alone makes the parent's message a new task while the child's work holds the follow-up");
+		assert.equal(followUp(child(runs, [review("running")]), followupTask, {}, originalTask, followupSourceOf(texts.get(runtimeFile)!))[0]!.payload.delegatedTaskId, followupId, "a wake t3 joins to the open follow-up itself");
+		const settledSend = followUp(child(runs, [review("completed", "delivered")]), followupTask, send);
+		assert.deepEqual(fresh(settledSend), newTask, "work settled: the parent's message is a new task, as before");
+		assert.equal(settledSend[0]!.payload.delegatedTaskId, "node:delegated-task:command:mcp:s2:thread-send:y");
+		assert.deepEqual(fresh(followUp(child(runs, [review("running")]), { ...followupTask, result: "done" }, send)), newTask, "a follow-up with a result takes no runs");
+		assert.deepEqual(fresh(followUp(child(runs, [review("running")]), { ...followupTask, completionDelivery: { state: "disposed" } }, send)), newTask, "nor one whose delivery was disposed");
+		assert.deepEqual(fresh(followUp(child(runs, [review("running")]), undefined, send)), newTask, "nor one t3 does not know as the child's");
+		assert.deepEqual(fresh(followUp(child(runs, [review("running")]), { ...followupTask, childThreadId: "thread:other" }, send)), newTask);
+		assert.deepEqual(followUp(child([run(1, "completed", originalId)], [review("running")]), followupTask, send, heldOriginal), [], "the original task held: its runs stay its own, as before");
 
 		// task_status of a held follow-up: waiting_for_children (status running, `next`), not completed.
 		const server = patched.get(serverFile)!;
-		assert.ok(texts.get(serverFile)!.includes('const taskWorkState = childRun?.delegatedTaskId === task.id ? isTerminalTaskStatus(taskStatusForRun(taskResultRun)) ? "result_available" : "working"'));
-		assert.ok(server.includes('const taskWorkState = childRun?.delegatedTaskId === task.id ? followupHeldForChildWork(childControls.runs, progress, task.id) ? progress.state : isTerminalTaskStatus(taskStatusForRun(taskResultRun)) ? "result_available" : "working" : progress.state;'));
+		assert.ok(texts.get(serverFile)!.includes('const taskWorkState = followupRuns === void 0 ? progress.state : !isTerminalTaskStatus('));
+		assert.ok(server.includes('const taskWorkState = followupRuns === void 0 || followupHeldForChildWork(childControls.runs, progress, task.id) ? progress.state : !isTerminalTaskStatus(taskStatusForRun(taskResultRun)) ? "working" : delegatedTaskAwaitsWork(followupRuns, childControls) ? "waiting_for_children" : "result_available";'));
 		assert.ok(server.indexOf("const progress = delegatedTaskProgress(childControls);") < server.indexOf("followupHeldForChildWork(childControls.runs, progress, task.id) ? progress.state"), "the progress is computed before it is read");
 	});
 	test("patches t3's installed server bundle into valid JavaScript", { skip: !existsSync(original) && "t3 not installed" }, () => {
-		const { fileOf, patched, applied } = patchInstalled();
+		const { texts, fileOf, patched, applied } = patchInstalled();
 		assert.deepEqual(applied, ALL);
-		// The fork spans three chunks: contracts, the MCP service, and the orchestrator with the Pi adapter.
-		assert.equal(patched.size, 3);
+		// Four chunks: contracts, the MCP service with the Pi adapter and the Antigravity flavor, the orchestrator, and the ACP adapter.
+		assert.equal(patched.size, 4);
 		const text = patched.get(fileOf(PATCHES[0]!))!;
 		const server = patched.get(fileOf(PATCHES.find((patch) => patch.name === "delegate-fork-tool")!))!;
 
@@ -737,7 +751,7 @@ describe("patchBundle", () => {
 		assert.deepEqual(piUiResponse({ method: "select", questionId: "q" }, undefined, { q: "A" }), { value: "A" });
 
 		// Each Pi background item as a pending task, run as bundled (with the bundle's record helpers).
-		const recordHelpers = source("function piRecordField(", "function parsePiModelSlug(");
+		const recordHelpers = source("function piRecordField(", "function findReportedPiModel(");
 		const isNumber = /return ([\w$]+)\(value\) && Number\.isFinite/.exec(recordHelpers)![1]!;
 		const { piBackgroundTasks, piSameFlatRecords } = new Function(
 			isObject,
@@ -778,7 +792,8 @@ describe("patchBundle", () => {
 		assert.equal(taskPrompt({ task: "Spike A", role: "general" }), "Spike A", "a task without fork is unchanged");
 
 		// The template check, run as bundled with the chunk's own node imports (which the patch requires).
-		assert.ok(server.includes('import * as NodeFS from "node:fs";\nimport * as NodePath from "node:path";\nimport * as NodeOS from "node:os";\n'));
+		assert.ok(server.includes('import * as NodeFS from "node:fs";\nimport * as NodePath from "node:path";\n'));
+		assert.ok(server.includes('import * as NodeOS from "node:os";\n'));
 		const { piTemplatesDir, resolveTemplateSessionFile } = new Function("NodeFS", "NodePath", "NodeOS", "process", `${between(server, "function piTemplatesDir(", "function taskPrompt(")}\nreturn { piTemplatesDir, resolveTemplateSessionFile };`)(
 			{ realpathSync, statSync },
 			{ join, isAbsolute, sep },
@@ -805,11 +820,15 @@ describe("patchBundle", () => {
 		}
 
 		// The forked child's Pi process, as the patched adapter launches it: its launch-argument code run
-		// as bundled, composed as `PiAdapter.forkThread` composes it.
-		const forkThread = source("forkThread: fn(\"PiAdapter.forkThread\")", "forkScoped);");
-		assert.match(forkThread, /args: \[\n\t+\.\.\.forkLaunch\.args,\n\t+"--fork",\n\t+sourceFile\n\t+\],\n\t+cwd,/, "the fork runs `pi … --fork <source session file>` in the child's checkout");
+		// as bundled, composed as `PiAdapter.forkThread` (through forkSessionIntoCwd) composes it.
+		const forkSession = source("const forkSessionIntoCwd = ", "forkScoped);");
+		assert.match(forkSession, /args: \[\n\t+\.\.\.forkLaunch\.args,\n\t+"--fork",\n\t+sourceFile\n\t+\],\n\t+cwd,/, "the fork runs `pi … --fork <source session file>` in the child's checkout");
+		const forkThread = source("forkThread: fn(\"PiAdapter.forkThread\")", "new ProviderAdapterForkThreadError(");
 		assert.match(forkThread, /const boundary = target === void 0 \? \{ type: "nothing" \}/, "without a turn the whole branch is copied");
-		const launchModule = source("const RESERVED_PI_LAUNCH_ARGUMENTS", "const materializePiT3McpExtension") + source("function buildPiRpcLaunch(", "// ../../packages/provider-pi/src/server/usage.ts");
+		assert.match(forkThread, /forkSessionIntoCwd\(targetFile \?\? boundaryFile \?\? currentFile, boundary,/, "from the source's current session file");
+		// Pi's launch code lives in its own chunk, with the questions-capability patch.
+		const launchText = patched.get(fileOf(PATCHES.find((patch) => patch.name === "questions-capability")!))!;
+		const launchModule = between(launchText, "const RESERVED_PI_LAUNCH_ARGUMENTS", "const materializePiT3McpExtension") + between(launchText, "function buildPiRpcLaunch(", "// ../../packages/provider-pi/src/server/usage.ts");
 		const { resolvePiLaunchArgs, buildPiRpcLaunch } = new Function(
 			"tokenizeCliArgs",
 			"T3_MCP_URL_ENV",
@@ -837,9 +856,9 @@ describe("patchBundle", () => {
 		assert.deepEqual(forkLaunch.env, { HOME: "/home/u", PI_RPC_DIALOGS: "questions" });
 
 		// The handoff and connection checks, run as bundled.
-		const fnSource = (name: string) => {
-			const start = text.indexOf(`function ${name}(`);
-			return text.slice(start, text.indexOf("\n}\n", start) + 2);
+		const fnSource = (name: string, body = text) => {
+			const start = body.indexOf(`function ${name}(`);
+			return body.slice(start, body.indexOf("\n}\n", start) + 2);
 		};
 		const piHandoffEndsTurn = new Function(`${fnSource("piHandoffEndsTurn")}\nreturn piHandoffEndsTurn;`)();
 		const handoff = { toolName: "mcp__t3-code__t3_worktree_handoff", toolCallId: "call_1" };
@@ -894,6 +913,8 @@ describe("patchBundle", () => {
 				piConnectionFailure,
 				completeOpenStreamItems: step(() => {}),
 				emitCompaction: step(() => {}),
+				cancelPendingPrompts: step(() => {}),
+				emitSteerStatus: step(() => {}),
 				emitProviderRetry: step((_turn, retry, status) => seen.retries.push({ status, failure: retry.failure })),
 				captureTurnTreeRefs: () => done(null),
 				readTokenUsage: () => done(undefined),
@@ -904,7 +925,7 @@ describe("patchBundle", () => {
 				baseItemFields: (_turn: unknown, id: string) => ({ id }),
 				itemOrdinal: () => 7,
 			});
-			const turn = { interrupted: false, nativeAborted: false, activeCompaction: null, activeProviderRetry: null, rejectedPromptFailure: null, failure: null, providerTurn: { id: "turn-1" }, turnInput: { threadId: "thread-1", runOrdinal: 3 }, ...fields };
+			const turn = { interrupted: false, nativeAborted: false, activeCompaction: null, activeProviderRetry: null, unreadSteers: [], rejectedPromptFailure: null, failure: null, providerTurn: { id: "turn-1" }, turnInput: { threadId: "thread-1", runOrdinal: 3 }, ...fields };
 			const state = { activeTurn: turn, providerThread: { id: "provider-thread-1" } };
 			assert.equal(finalizeTurn(state, false).next().done, true);
 			assert.equal(state.activeTurn, null);
@@ -959,10 +980,11 @@ describe("patchBundle", () => {
 		assert.equal(outcome(stopped).terminal.reason, undefined, "a Stop names no connection failure");
 		assert.deepEqual(ofType(stopped, "turn_item.updated"), []);
 
-		// The handoff's turn start: the stale session goes before the thread's session opens.
-		const turnStart = source("const resolvedRuntimePolicy = resolvedPolicy.success;", "const sessionResult = ");
+		// The handoff's turn start (in the orchestrator's chunk): the stale session goes before the thread's session opens.
+		const orchestrator = patched.get(fileOf(PATCHES.find((patch) => patch.name === "handoff-waits-for-run")!))!;
+		const turnStart = between(orchestrator, "const resolvedRuntimePolicy = resolvedPolicy.success;", "const sessionResult = ");
 		assert.ok(turnStart.includes("/* workspaceMovedSessionRestarts */"), "the restart precedes providerSessions.open");
-		assert.match(text, /const workspaceMoveWaitsForRun = [^\n]+\n\t\tconst detachSessionIds = new Set\([^\n]*thread\.worktreePath \? \(providerContext\?\.providerSessions \?\? \[\]\)\.filter\(\(session\) => !workspaceMoveWaitsForRun/);
+		assert.match(orchestrator, /const workspaceMoveWaitsForRun = [^\n]+\n\t\tconst detachSessionIds = new Set\([^\n]*thread\.worktreePath \? \(providerContext\?\.providerSessions \?\? \[\]\)\.filter\(\(session\) => !workspaceMoveWaitsForRun/);
 
 		// t3_thread_search's identity matches: its query run as bundled on SQLite with t3's tables.
 		const identity = new Function("findAll", "Struct", "NullOr", "String$1", "ThreadId", "ProjectId", "sql", `${between(server, "\tconst threadIdentityQuery = ", "\tconst titleCandidates = findAll({")}\nreturn { threadIdentityQuery, threadIdentityMatches };`)(
@@ -1036,12 +1058,16 @@ describe("patchBundle", () => {
 				return this;
 			},
 		});
-		const followupStart = text.indexOf("const recordSubagentFollowup = ");
-		const followupSource = text.slice(followupStart, text.indexOf("\n\t});\n", followupStart) + 4).replace("const recordSubagentFollowup = ", "");
+		const followupText = patched.get(fileOf(PATCHES.find((patch) => patch.name === "followup-after-disposed-delivery")!))!;
+		const followupStart = followupText.indexOf("const recordSubagentFollowup = ");
+		const followupSource = followupText.slice(followupStart, followupText.indexOf("\n\t});\n", followupStart) + 4).replace("const recordSubagentFollowup = ", "");
 		assert.ok(followupSource.includes('original.result === null && original.completionDelivery?.state !== "disposed"'));
 		const pendingEvents = /yield\* ([\w$]+)\(events\);/.exec(followupSource)![1]!;
-		const isActiveRun = /\.filter\(([\w$]+)\)\.toSorted/.exec(followupSource)![1]!;
-		const mayStartSubagentFollowup = new Function(`${fnSource("mayStartSubagentFollowup")}\nreturn mayStartSubagentFollowup;`)();
+		const mayStartSource = fnSource("mayStartSubagentFollowup", followupText);
+		const isCompactionMessage = /if \(([\w$]+)\(\{\s*role: "user"/.exec(mayStartSource)![1]!;
+		const ownerSource = fnSource("followUpOwnerRun", followupText);
+		const isActiveRun = /\.filter\(([\w$]+)\)\.toSorted/.exec(ownerSource)![1]!;
+		const mayStartSubagentFollowup = new Function(isCompactionMessage, `${mayStartSource}\nreturn mayStartSubagentFollowup;`)(() => false);
 		const parentId = "thread:parent";
 		const childId = "thread:child";
 		const originalId = "node:delegated-task:original";
@@ -1061,6 +1087,7 @@ describe("patchBundle", () => {
 						{ type: "run.created", payload: childRun },
 					]),
 				projectionStore: {
+					getRunProviderRecords: () => effect({ providerTurns: [], attempts: [] }),
 					getThread: () => effect({ id: childId, title: "Werkzeuge", lineage: { relationshipToParent: "subagent", parentThreadId: parentId }, forkedFrom: { type: "node", nodeId: originalId } }),
 					getThreadRecords: (threadId: string) => {
 						// followup-held-for-child-work reads the child's settled work; the new run comes from the pending events.
@@ -1072,8 +1099,10 @@ describe("patchBundle", () => {
 				delegatedTaskProgress: () => ({ state: "working", resultRun: undefined }),
 				followupHeldForChildWork: () => false,
 				mapDispatchError: () => (value: unknown) => value,
-				[isActiveRun]: (run: { status: string }) => ["preparing", "starting", "running"].includes(run.status),
-				latestExecutedRun: (runs: unknown[]) => runs.at(-1),
+				followUpOwnerRun: new Function(isActiveRun, "latestExecutedRun", `${ownerSource}\nreturn followUpOwnerRun;`)(
+					(run: { status: string }) => ["preparing", "starting", "running"].includes(run.status),
+					(runs: unknown[]) => runs.at(-1),
+				),
 				providerAdapters: { get: () => effect({ driver: "pi" }) },
 				idAllocator: { derive: { delegatedTaskNode: ({ commandId }: { commandId: string }) => `node:delegated-task:${commandId}`, delegatedTaskTurnItem: ({ commandId }: { commandId: string }) => `turn-item:${commandId}` } },
 				providerTurnForRun: () => undefined,
@@ -1101,7 +1130,7 @@ describe("patchBundle", () => {
 		assert.equal(followUp({ ...disposed, status: "completed", result: "done", completionDelivery: { state: "delivered", observedByRunId: null } }).length, 4, "after a result a follow-up is a new task, as before");
 		assert.equal(followUp(disposed, { createdBy: "user", creationSource: "web", senderThreadId: undefined }).length, 4, "also when the user continues the child");
 		assert.deepEqual(followUp(disposed, { senderThreadId: "thread:coordinator" }), [], "another thread's agent message is no follow-up of the parent");
-		assert.deepEqual(followUp(disposed, { notification: { source: { kind: "monitor" } } }), [], "nor a monitor's notification");
+		assert.deepEqual(followUp(disposed, { notification: { source: { kind: "monitor" }, outcome: "updated" } }), [], "nor a monitor's notification");
 		assert.deepEqual(followUp(disposed, { restartContinuationOfRunId: "run:child:4" }), [], "nor a restart's continuation, which stays its run's task");
 
 		// task_status and task_cancel resolve a task named by part of its id or by its child, run as bundled.
@@ -1109,7 +1138,7 @@ describe("patchBundle", () => {
 			const start = server.indexOf(`function ${name}(`);
 			return server.slice(start, server.indexOf("\n}\n", start) + 2);
 		};
-		const resolveSource = between(server, "\tconst resolveTaskId = ", "\tconst loadTaskParent = ");
+		const resolveSource = between(server, "\tconst resolveTaskId = ", "\tconst loadCaller = ");
 		const failureName = /yield\* ([\w$]+)\("task_not_found"/.exec(resolveSource)![1]!;
 		const threadTasks: Record<string, any>[] = [];
 		const { delegatedTaskMatches, resolveTaskId } = new Function(
@@ -1139,6 +1168,7 @@ describe("patchBundle", () => {
 		assert.deepEqual(ids(" A330D203 "), [rebase.id], "any case, trimmed");
 		assert.deepEqual(ids("command%253Amcp%253Ab2c33702"), [rebase.id], "encoded parts are compared decoded");
 		assert.deepEqual(ids(`[Werkzeuge](t3-thread://v2/env-1/${werkzeugeChild})`), [rebase.id], "the child's link names its newest task");
+		assert.deepEqual(ids(`https://app.t3.codes/threads/env-1/${encodeURIComponent(werkzeugeChild)}`), [rebase.id], "so does its hosted link");
 		assert.deepEqual(ids("thread:delegated-task:command:mcp:a1933538-3b98-47bc-852c-0358a6e42848:delegate-task:06818319"), [rebase.id], "so does part of the child's decoded id");
 		assert.deepEqual(ids("thread:delegated-task:command:mcp:a1933538"), [werkzeuge.id, rebase.id, sibling.id], "a part two children share names all their tasks");
 		assert.deepEqual(ids("a1933538"), [werkzeuge.id, sibling.id], "a part task ids share is ambiguous");
@@ -1167,9 +1197,20 @@ describe("patchBundle", () => {
 		assert.ok(server.includes('requireThreadScope(callerScope, "task_cancel");\n\t\t\tinput = {\n\t\t\t\t...input,\n\t\t\t\ttaskId: yield* resolveTaskId(scope, input.taskId)\n\t\t\t};'), "task_cancel resolves before every use of its id");
 
 		// A queued follow-up promoted to steer the running turn (thread 7761f101, 2026-11-19): runs 6 and 7
-		// never started, ended cancelled, and their messages moved into run 5.
-		const promotedIntoRun = new Function(`${fnSource("promotedIntoRun")}\nreturn promotedIntoRun;`)();
-		const promotedTaskResult = new Function(`${fnSource("promotedTaskResult")}\nreturn promotedTaskResult;`)();
+		// never started, ended cancelled, and their messages moved into run 5. The orchestrator's chunk, patched and as t3 ships it.
+		const orchestratorFile = fileOf(PATCHES.find((patch) => patch.name === "promoted-task-delivered")!);
+		const promotedChunk = patched.get(orchestratorFile)!;
+		const orchestratorFn = (name: string, body = promotedChunk) => {
+			const start = body.indexOf(`function ${name}(`);
+			return body.slice(start, body.indexOf("\n}\n", start) + 2);
+		};
+		/** A service method's generator: `const name = fn("…")(function* … });` without the binding. */
+		const orchestratorMethod = (start: string, body = promotedChunk) => {
+			const at = body.indexOf(start);
+			return body.slice(at, body.indexOf("\n\t});\n", at) + 4).replace(/^const [\w$]+ = /, "").trimEnd().replace(/;$/, "");
+		};
+		const promotedIntoRun = new Function(`${orchestratorFn("promotedIntoRun")}\nreturn promotedIntoRun;`)();
+		const promotedTaskResult = new Function(`${orchestratorFn("promotedTaskResult")}\nreturn promotedTaskResult;`)();
 		const running = { id: "run:child:5", ordinal: 5, status: "running", startedAt: "2026-11-19T16:41:02.088Z", userMessageId: "message:5", delegatedTaskId: "node:delegated-task:first", providerInstanceId: "pi", providerThreadId: "provider-thread:child" };
 		const promoted = { ...running, id: "run:child:6", ordinal: 6, status: "cancelled", startedAt: null, completedAt: "2026-11-19T16:46:39.082Z", userMessageId: "message:6", delegatedTaskId: "node:delegated-task:followup" };
 		const childRuns = [running, promoted];
@@ -1190,65 +1231,97 @@ describe("patchBundle", () => {
 		assert.match(promotedTaskResult({ ...running, delegatedTaskId: undefined }), /running turn \(run run:child:5\), so/, "a run no task owns");
 
 		// The follow-up task's end, run as bundled with the bundle's own run helpers and recording stand-ins for the rest.
-		const isAwaitedWork = /\.some\(([\w$]+)\)/.exec(fnSource("runOutcome"))![1]!;
+		const isAwaitedWork = /\.some\(([\w$]+)\)/.exec(orchestratorFn("runOutcome"))![1]!;
 		const runHelpers = new Function(
-			isAwaitedWork,
-			"latestProviderTurnForAttempt",
-			"toEpochMillis",
-			"withExecutedModelNote",
-			`${fnSource("runOutcome")}\n${fnSource("delegatedTaskTerminalStatus")}\n${fnSource("subagentResultForRun")}\nreturn { runOutcome, delegatedTaskTerminalStatus, subagentResultForRun };`,
-		)(() => true, () => undefined, Date.parse, (text: string) => text);
-		const finalizeTaskSource = source('const finalizeAppOwnedSubagentTask = fn("Orchestrator.finalizeAppOwnedSubagentTask")', "\tconst finalizeAppOwnedSubagent = fn(").replace("const finalizeAppOwnedSubagentTask = ", "").trimEnd().replace(/;$/, "");
+			"deps",
+			`with (deps) { ${["runOutcome", "delegatedTaskTerminalStatus", "monitorUpdateRunIds", "delegatedTaskReportRuns", "reportRunsRead", "resultOfRun", "subagentResultForRun"].map((name) => orchestratorFn(name)).join("\n")}\nreturn { runOutcome, delegatedTaskTerminalStatus, delegatedTaskReportRuns, reportRunsRead, subagentResultForRun }; }`,
+		)({
+			[isAwaitedWork]: () => true,
+			latestProviderTurnForAttempt: () => undefined,
+			toEpochMillis: Date.parse,
+			withExecutedModelNote: (text: string) => text,
+			withStopNotice: (_projection: unknown, _run: unknown, text: string) => text,
+			subagentStopNotice: () => undefined,
+			runRanAfter: (a: { ordinal: number }, b: { ordinal: number }) => a.ordinal > b.ordinal,
+		});
+		// t3's task-run selection (RestartBackgroundNote.ts), as t3code defines it: an unstarted cancelled run is the result only when nothing else is.
+		const taskRunHelpers = {
+			delegatedTaskRuns: (projection: { runs: { delegatedTaskId?: string }[] }, taskId: string) => projection.runs.filter((r) => r.delegatedTaskId === taskId),
+			delegatedTaskResultRun: (runs: Record<string, any>[]) => {
+				const sorted = runs.toSorted((a, b) => b.ordinal - a.ordinal);
+				const awaited = sorted.filter((r) => !(r.status === "cancelled" && r.startedAt === null) && !(r.status === "queued" && r.queueHeld === true));
+				return awaited.find((r) => ["preparing", "starting", "running", "waiting"].includes(r.status)) ?? awaited.find((r) => r.status === "queued") ?? awaited[0] ?? sorted[0];
+			},
+			delegatedTaskAwaitsWork: () => false,
+		};
 		const followupTask = { id: promoted.delegatedTaskId, origin: "app_owned", threadId: parentId, runId: "run:parent:175", childThreadId: childId, driver: "pi", providerInstanceId: "pi", status: "pending", result: null, completionWake: "always", completionDelivery: { state: "pending", observedByRunId: null } };
-		const finalizeTask = (runs: Record<string, unknown>[], messages: Record<string, unknown>[]) => {
+		const finalizeTask = (runs: Record<string, unknown>[], messages: Record<string, unknown>[], body = promotedChunk) => {
 			const written: Record<string, any>[] = [];
-			const finalize = new Function("deps", `with (deps) { return ${finalizeTaskSource}; }`)({
+			const messageReads: unknown[] = [];
+			const finalize = new Function("deps", `with (deps) { return ${orchestratorMethod('const finalizeAppOwnedSubagentTask = fn("Orchestrator.finalizeAppOwnedSubagentTask")', body)}; }`)({
 				...runHelpers,
-				fn: () => (body: unknown) => body,
+				...taskRunHelpers,
+				fn: () => (generator: unknown) => generator,
 				now: effect("2026-11-19T16:46:39.100Z"),
 				promotedIntoRun,
 				promotedTaskResult,
 				childAwaitsRestartContinuation: () => effect(false),
+				SUBAGENT_RESULT_TURN_ITEM_TYPES: ["assistant_message"],
 				projectionStore: {
-					getThreadRecords: (threadId: string) =>
-						effect(
-							threadId === childId
-								? { messages: [], turnItems: [] }
-								: { thread: { id: parentId, providerInstanceId: "pi" }, runs: [{ id: "run:parent:175", providerInstanceId: "pi" }], subagents: [followupTask], nodes: [], turnItems: [], contextTransfers: [], messages: [] },
-						),
+					getThreadRecords: (threadId: string, fields: string[], filter?: { messageIds?: string[] }) => {
+						if (threadId !== childId) return effect({ subagents: [followupTask], nodes: [], turnItems: [] });
+						if (filter?.messageIds !== undefined) return (messageReads.push([fields, filter]), effect({ messages: messages.filter((message) => filter.messageIds!.includes(message.id as string)) }));
+						return effect({ messages: [], turnItems: [], providerTurns: [], attempts: [], contextTransfers: [] });
+					},
 				},
+				readDelegatedCompletionPlanRecords: () => effect({ parentRun: { id: "run:parent:175", providerInstanceId: "pi" }, thread: { id: parentId, providerInstanceId: "pi" } }),
 				planDelegatedCompletionDelivery: ({ updatedTask }: { updatedTask: unknown }) => effect({ task: updatedTask, offer: false }),
 				idAllocator: { allocate: { contextTransfer: () => effect("transfer:1") } },
 				contextSourcePointForRun: (_projection: unknown, run: { id: string }) => ({ threadId: childId, runId: run.id }),
 				delegatedCompletionPlanEvents: () => [],
 				writeSystemEvents: (events: Record<string, any>[]) => (written.push(...events), effect()),
+				releaseFinishedDelegateSessions: () => effect(),
 				offerDelegatedCompletionDelivery: () => effect(),
 			});
-			const child = { thread: { id: childId, lineage: { relationshipToParent: "subagent", parentThreadId: parentId }, forkedFrom: { type: "node", nodeId: originalId } }, runs, messages };
+			// t3's child controls hold only monitor and completion-wake user messages: the moved one is not among them.
+			const child = { thread: { id: childId, lineage: { relationshipToParent: "subagent", parentThreadId: parentId }, forkedFrom: { type: "node", nodeId: originalId } }, runs, messages: [], subagents: [], providerThreads: [] };
 			assert.equal(finalize(child, { task: followupTask, syncRunId: promoted.id }).next().done, true);
-			return written;
+			return Object.assign(written, { messageReads });
 		};
+		const unpatchedEnd = finalizeTask(childRuns, moved, texts.get(orchestratorFile)!).find((event) => event.type === "subagent.updated")!.payload;
+		assert.deepEqual([unpatchedEnd.status, unpatchedEnd.result], ["cancelled", "Child task ended with status cancelled."], "t3 alone ends the promoted task cancelled");
 		const delivered = finalizeTask(childRuns, moved);
+		assert.deepEqual(delivered.messageReads, [[["messages"], { messageIds: ["message:6"] }]], "only the queued run's own message is read");
 		const settled = delivered.find((event) => event.type === "subagent.updated")!.payload;
 		assert.equal(settled.status, "completed", "not cancelled: its message reached the child");
 		assert.equal(settled.result, promotedTaskResult(running));
 		assert.equal(delivered.find((event) => event.type === "context-transfer.created")!.payload.sourcePoint.runId, promoted.id, "its result is its own run's: the task of run 5 delivers that run's");
 		const removed = finalizeTask(childRuns, stayed).find((event) => event.type === "subagent.updated")!.payload;
 		assert.deepEqual([removed.status, removed.result], ["cancelled", "Child task ended with status cancelled."], "a message removed from the queue still ends its task cancelled");
-		const stoppedRun = finalizeTask([running, { ...promoted, startedAt: "2026-11-19T16:46:00.000Z" }], moved).find((event) => event.type === "subagent.updated")!.payload;
-		assert.equal(stoppedRun.status, "cancelled", "so does a run that was stopped while it ran");
+		const stoppedRun = finalizeTask([running, { ...promoted, startedAt: "2026-11-19T16:46:00.000Z" }], moved);
+		assert.equal(stoppedRun.find((event) => event.type === "subagent.updated")!.payload.status, "cancelled", "so does a run that was stopped while it ran");
+		assert.deepEqual(stoppedRun.messageReads, [], "a run that ran reads no message");
 
 		// t3_thread_wait on such a run, run as bundled: it waits for the run the message was moved into.
-		const waitSource = source('const waitForThread = fn("ThreadManagementService.waitForThread")', "\tconst settleAfterRun = ").replace("const waitForThread = ", "").trimEnd().replace(/;$/, "");
+		const waitSource = orchestratorMethod('const waitForThread = fn("ThreadManagementService.waitForThread")');
+		// Effect's stream plumbing under the bundler's (build-specific) names: any name the stand-ins below lack and the global scope does not define.
+		const plumbing: any = new Proxy(function () {}, {
+			get: (_target, key) => (key === "pipe" ? () => effect({ _tag: "None" }) : undefined),
+			apply: () => plumbing,
+		});
+		const withPlumbing = (deps: Record<string, unknown>) =>
+			new Proxy(deps, {
+				has: (target, key) => key in target || (typeof key === "string" && !(key in globalThis)),
+				get: (target, key) => (key in target ? target[key as string] : key === Symbol.unscopables ? undefined : plumbing),
+			});
+		const streamFilter = /([\w$]+)\(\(stored\) => untilDelegatedWorkSettled/.exec(waitSource)![1]!;
 		const isTerminal = (status: string) => ["completed", "failed", "cancelled", "interrupted", "rolled_back"].includes(status);
 		const waitFor = (runs: Record<string, any>[], messages: Record<string, unknown>[], runId: string) => {
 			const loads: unknown[][] = [];
 			const filters: ((stored: unknown) => boolean)[] = [];
-			const stub = () => ({ pipe: () => effect({ _tag: "None" }) });
-			const wait = new Function("deps", `with (deps) { return ${waitSource}; }`)({
+			const wait = new Function("deps", `with (deps) { return ${waitSource}; }`)(withPlumbing({
 				fn: () => (body: unknown) => body,
 				fnUntraced: (body: unknown) => body,
-				"gen$1": (body: unknown) => body,
 				promotedIntoRun,
 				isTerminalRunStatus: isTerminal,
 				latestRun: (projection: { runs: { ordinal: number }[] }) => projection.runs.toSorted((a, b) => b.ordinal - a.ordinal)[0],
@@ -1256,19 +1329,10 @@ describe("patchBundle", () => {
 				mapError: () => undefined,
 				orchestrator: { getThreadEventSequence: () => effect(41), restartContinuationPending: () => effect(false), streamStoredEventsFrom: () => "stream" },
 				getProjectThreadRecords: (_input: unknown, fields: string[], filter?: unknown) => (loads.push([fields, filter]), effect({ runs, messages })),
-				mergeAll$1: stub,
-				merge$3: stub,
-				"filter$2": (predicate: (stored: unknown) => boolean) => (filters.push(predicate), "op"),
-				"mapError$1": () => "op",
-				mapEffect: () => "op",
-				runHead: "op",
-				timeoutOption: () => "op",
-				"millis$1": () => "op",
-				fromEffect: () => "op",
-				"empty$8": "op",
-				"flatten$1": (value: unknown) => value,
+				[streamFilter]: (predicate: (stored: unknown) => boolean) => (filters.push(predicate), plumbing),
+				[/const waited = ([\w$]+)\(yield\* wait\);/.exec(waitSource)![1]!]: (value: unknown) => value,
 				isSome: (option: { _tag: string }) => option._tag === "Some",
-			});
+			}));
 			const step = wait({ projectId: "project", threadId: childId, runId, timeoutMs: 1_000 }).next();
 			assert.equal(step.done, true);
 			return { result: step.value, loads, hears: (id: string) => filters[0]!({ event: { type: "run.updated", payload: { id } } }) };
@@ -1359,24 +1423,6 @@ describe("patchBundle", () => {
 		}
 	});
 
-	// t3's Pi bridge as t3 writes it out: its tool registration, run over a catalog, registers every tool but t3_background_wait.
-	test("t3's Pi bridge registers every catalog tool except t3_background_wait, under both names", { skip: !existsSync(original) && "t3 not installed" }, () => {
-		const { texts, fileOf, patched } = patchInstalled();
-		const file = fileOf(PATCHES.find((patch) => patch.name === "bridge-no-background-wait")!);
-		const register = (bundle: string) => {
-			const start = bundle.indexOf("  const registerTools = () => {");
-			const section = bundle.slice(start, bundle.indexOf("  const ensureStarted = () => {", start));
-			const written = new Function(`return \`${section}\`;`)() as string;
-			const names: string[] = [];
-			const pi = { registerTool: (tool: { name: string }) => names.push(tool.name) };
-			const catalog = ["delegate_task", "t3_background_wait", "t3_thread_wait"].map((name) => ({ name, inputSchema: {} }));
-			new Function("pi", "catalog", "supportsExposure", "deferOptionalTools", "directTools", "readOnlyMcpTools", "jsonSchemaToTypebox", "mcpOutputSchema", "client", `${stripTypeScriptTypes(written)}\nregisterTools();`)(pi, catalog, true, true, new Set(), new Set(), () => ({}), () => ({}), {});
-			return names;
-		};
-		assert.deepEqual(register(texts.get(file)!).filter((name) => name.endsWith("t3_background_wait")), ["mcp__t3-code__t3_background_wait", "mcp__t3_code__t3_background_wait"], "unpatched, Pi gets the Claude-only tool");
-		assert.deepEqual(register(patched.get(file)!), ["mcp__t3-code__delegate_task", "mcp__t3_code__delegate_task", "mcp__t3-code__t3_thread_wait", "mcp__t3_code__t3_thread_wait"]);
-	});
-
 	// The Pi adapter's prompt records, as bundled: a message t3 wrote itself carries Pi's notification origin.
 	// t3_thread_wait's timeout result, the handler run as bundled (2026-11-19/20: a coordinator asked 6 h, t3 ended every
 	// wait after 60 min without saying so, and re-waited children whose runs had long completed).
@@ -1428,10 +1474,16 @@ describe("patchBundle", () => {
 		const running = run("run:2", 2, "running");
 
 		test("the contract and the tool description carry the report and the cap", () => {
-			assert.ok(contracts.includes("holding: ArraySchema(String$2)"));
-			assert.ok(contracts.includes("\ttimeout: optional(Struct({\n\t\trequestedMs: Finite,\n\t\teffectiveMs: Finite,\n\t\tmaxMs: Finite,\n\t\tcapped: Boolean$2\n\t})),"));
-			assert.ok(contracts.includes("\tnote: optional(String$2)\n});\nconst OrchestratorMcpThreadInterruptInput = "));
-			assert.ok(server.includes("The server waits at most 60 minutes per call, whatever `timeoutMs` asks (the result then says `capped`)."));
+			assert.ok(contracts.includes("holding: ArraySchema(String$1)"));
+			assert.ok(contracts.includes("\toutput: optional(Json),\n\t/** On timeout: the timeout asked for, the one applied and the server's maximum. */\n\ttimeout: optional(Struct({\n\t\trequestedMs: Finite,\n\t\teffectiveMs: Finite,\n\t\tmaxMs: Finite,\n\t\tcapped: Boolean$1\n\t})),"), "after t3's own `output`");
+			assert.ok(contracts.includes("\tnote: optional(String$1)\n});\nconst OrchestratorMcpThreadInterruptInput = "));
+			// The description as the module evaluates it, with the bundle's own cap.
+			const maxMs = Number(/\nconst MAX_WAIT_TIMEOUT_MS = ([^;]+);/.exec(server)![1]);
+			const toolStart = server.indexOf('const ThreadWaitTool = ');
+			const descriptionSource = /\tdescription: (.+),\n/.exec(server.slice(toolStart))![1]!;
+			const description = new Function("MAX_WAIT_TIMEOUT_MS", `return ${descriptionSource};`)(maxMs) as string;
+			assert.ok(description.includes(`The server waits at most ${maxMs / 1000} seconds per call, whatever \`timeoutMs\` asks (the result then says \`capped\`).`), description);
+			assert.ok(description.startsWith("Wait for a thread's run to finish. No `runId`: the latest, also one that already ended;"), "thread-wait-description's part stays");
 			assert.ok(!server.includes("On timeout, with `next` end your turn; without, call again."), "the old sentence is replaced");
 			assert.ok(server.includes("An immediate re-wait with nothing changed gains nothing."));
 		});
@@ -1566,6 +1618,8 @@ describe("patchBundle", () => {
 		// steerTurn, run as bundled with recording stand-ins: the record it sends to Pi.
 		const start = text.indexOf('steerTurn: fn("PiAdapter.steerTurn")(') + 'steerTurn: fn("PiAdapter.steerTurn")('.length;
 		const steerSource = text.slice(start, text.indexOf("}, (effect, steerInput) =>", start) + 1);
+		// Effect's gen under the bundler's (build-specific) name.
+		const gen = /withPermits\(1\)\(([\w$]+)\(function\*/.exec(steerSource)![1]!;
 		const done = (value?: unknown) => ({ *[Symbol.iterator]() { return value; } });
 		const steer = (message: Record<string, unknown>) => {
 			const sent: unknown[] = [];
@@ -1576,7 +1630,7 @@ describe("patchBundle", () => {
 				parsePiCompactCommand: () => null,
 				resolvePromptPayload: (text: string) => done({ message: text, images: [] }),
 				sessionEventPermit: { withPermits: () => (effect: unknown) => effect },
-				gen$1: (body: () => Generator) => ({ [Symbol.iterator]: body }),
+				[gen]: (body: () => Generator) => ({ [Symbol.iterator]: body }),
 				sendPrompt: (prompt: { record: unknown }) => done(void sent.push(prompt.record)),
 				piPromptOrigin,
 			});
@@ -1587,55 +1641,6 @@ describe("patchBundle", () => {
 		};
 		assert.deepEqual(steer(wake), [{ type: "prompt", message: "Delegated task t1 [completed]:\ndone", origin: "notification", streamingBehavior: "steer" }]);
 		assert.deepEqual(steer(typed), [{ type: "prompt", message: "Delegated task t1 [completed]:\ndone", streamingBehavior: "steer" }], "a user who quotes a wake is still the user");
-	});
-
-	test("a rollback on a fresh Pi runtime loads the thread's session first; one without a session still fails", { skip: !existsSync(original) && "t3 not installed" }, () => {
-		const { texts, fileOf, patched } = patchInstalled();
-		const file = fileOf(PATCHES.find((patch) => patch.name === "rollback-registers-thread")!);
-		const head = 'rollbackThread: fn("PiAdapter.rollbackThread")(';
-		// rollbackThread, run as bundled up to its fork boundary with recording stand-ins.
-		const rollbackOf = (text: string) => {
-			const start = text.indexOf(head) + head.length;
-			return text.slice(start, text.indexOf("}, (effect, rollbackInput) =>", start) + 1);
-		};
-		const done = (value?: unknown) => ({ *[Symbol.iterator]() { return value; } });
-		const sessionFile = "/Users/u/.pi/agent/sessions/--repo--/2026-11-21_01a1.jsonl";
-		const providerThread = (nativeId: string | undefined) => ({ id: "provider-thread:pi:1", appThreadId: "mcp:f67b3905", nativeThreadRef: nativeId === undefined ? null : { driver: "pi", nativeId } });
-		const rollback = (source: string, thread: ReturnType<typeof providerThread>, loaded: ReturnType<typeof providerThread> | null) => {
-			const registered: unknown[][] = [];
-			const deps = {
-				threadState: loaded === null ? null : { providerThread: loaded, activeTurn: null },
-				pendingWake: null,
-				input: { threadId: "session-thread", modelSelection: { model: "m" }, runtimePolicy: { mode: "auto" } },
-				registerThread: (threadInput: { existingProviderThread: unknown }, publish: boolean) =>
-					done(void (registered.push([threadInput, publish]), (deps.threadState = { providerThread: threadInput.existingProviderThread as typeof thread, activeTurn: null }))),
-				protocolError: (detail: string) => ({
-					*[Symbol.iterator]() {
-						throw new Error(detail);
-					},
-				}),
-				piForkBoundary: () => ({ type: "nothing" }),
-				piThreadSnapshot: (snapshotThread: unknown) => ({ snapshot: snapshotThread }),
-			};
-			const run = new Function("deps", `with (deps) { return ${source}; }`)(deps)({ providerThread: thread, target: { checkpointId: "c1" } });
-			let step = run.next();
-			while (!step.done) step = run.next();
-			return { result: step.value, registered };
-		};
-		const fixed = rollbackOf(patched.get(file)!);
-		const thread = providerThread(sessionFile);
-
-		assert.throws(() => rollback(rollbackOf(texts.get(file)!), thread, null), /Pi session has no registered thread/, "unpatched, a fresh runtime refuses (2026-11-21)");
-		const fresh = rollback(fixed, thread, null);
-		assert.deepEqual(fresh.registered, [[{ threadId: "mcp:f67b3905", modelSelection: { model: "m" }, runtimePolicy: { mode: "auto" }, existingProviderThread: thread }, false]], "switches to the session, unpublished");
-		assert.deepEqual(fresh.result, { snapshot: thread });
-
-		const loaded = rollback(fixed, thread, thread);
-		assert.deepEqual(loaded.registered, [], "a runtime that hosts the thread is not switched again");
-		assert.deepEqual(loaded.result, { snapshot: thread });
-
-		assert.throws(() => rollback(fixed, providerThread(undefined), null), /Pi session has no registered thread/, "a thread without a session file has nothing to load");
-		assert.throws(() => rollback(fixed, thread, { ...thread, id: "provider-thread:pi:2" }), /does not host/, "a runtime hosting another thread is not taken over");
 	});
 });
 
@@ -1769,7 +1774,7 @@ describe("keeping t3 patched", () => {
 			const earlier = patchBundle(chunks[adapterChunk]!, chunkPatches[adapterChunk]!.filter((patch) => !fork(patch))).text;
 			writeArchive(archive, { ...chunks, [adapterChunk]: earlier });
 			const original = readFileSync(archive);
-			assert.match(await keepPatched(app, tell), /\(delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, thread-identity-search, background-released, background-released-contract, keyed-lock-contended, background-tasks-from-pi, task-id-resolution, thread-wait-description, thread-wait-report-contract, thread-wait-report, antigravity-plugins, antigravity-no-native-subagents, followup-held-for-child-work-status, antigravity-restart-after-interrupt, antigravity-lost-session-backstop, acp-session-lost-retry;/);
+			assert.match(await keepPatched(app, tell), /\(questions-capability, delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, handoff-waits-for-run, thread-identity-search, background-released, background-released-contract, background-released-holds, effect-slot-handback, keyed-lock-contended, background-tasks-from-pi, followup-after-disposed-delivery, task-id-resolution, promoted-task-delivered, promoted-run-wait, thread-wait-description, thread-wait-report-contract, thread-wait-report, bridge-long-calls, antigravity-plugins, antigravity-no-native-subagents, followup-held-for-child-work, followup-held-for-child-work-status, antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry;/);
 			assert.ok(!existsSync(`${archive}.pre-pi-harness`), "an already patched archive is not t3's own");
 			for (const path of Object.keys(chunks)) assert.equal(readFile(archive, path).toString(), patchedChunk(path), path);
 
