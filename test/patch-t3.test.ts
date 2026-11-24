@@ -8,10 +8,11 @@ import { DatabaseSync } from "node:sqlite";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { stripTypeScriptTypes } from "node:module";
-import { afterEach, beforeEach, describe, test } from "node:test";
+import { afterEach, before, beforeEach, describe, test } from "node:test";
 import { Agent, getGlobalDispatcher, setGlobalDispatcher, fetch as undiciFetch } from "undici";
 import { integrity, packedFiles, readFile, readHeader, replaceFiles } from "../scripts/lib/asar.ts";
 import { withHugePs } from "./fixtures/huge-ps.ts";
+import { type AcpHarness, type AcpHarnessFactory, type FakeAgy, loadAcpHarness, type TurnEvent } from "./fixtures/t3-acp-harness.ts";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -189,6 +190,9 @@ const ALL = [
 	"antigravity-no-native-subagents",
 	"followup-held-for-child-work",
 	"followup-held-for-child-work-status",
+	"antigravity-restart-after-interrupt",
+	"antigravity-lost-session-backstop",
+	"acp-session-lost-retry",
 ];
 
 describe("patchBundle", () => {
@@ -351,6 +355,184 @@ describe("patchBundle", () => {
 		}
 		return { texts, fileOf, patched, applied };
 	};
+	// The installed server's own ACP adapter and Antigravity flavor, unpatched and patched, run with a
+	// scripted agy (test/fixtures/t3-acp-harness.ts). agy answers a prompt after its failed agent rebuild
+	// with LOST alone and end_turn; every later prompt to that process fails with `Session not found`.
+	describe("antigravity-restart-after-interrupt, antigravity-lost-session-backstop, acp-session-lost-retry: the installed adapter with agy", { skip: !existsSync(original) && "t3 not installed", timeout: 60_000 }, () => {
+		const LOST = "Agent connection was lost and could not be re-established: Failed to rebuild agent: received 1000 (OK); then sent 1000 (OK)";
+		let unpatched: AcpHarnessFactory;
+		let patched: AcpHarnessFactory;
+		before(async () => {
+			const { texts, fileOf, patched: patchedTexts } = patchInstalled();
+			const file = fileOf(PATCHES.find((patch) => patch.name === "acp-session-lost-retry")!);
+			unpatched = await loadAcpHarness(original, texts.get(file)!);
+			patched = await loadAcpHarness(original, patchedTexts.get(file)!);
+		});
+		const harnesses: AcpHarness[] = [];
+		afterEach(() => {
+			for (const harness of harnesses.splice(0)) harness.close();
+		});
+		const open = async (factory: AcpHarnessFactory, agent: FakeAgy, hooks?: { beforeSessionLossRetry?: () => unknown }) => {
+			const harness = await factory(agent, hooks);
+			harnesses.push(harness);
+			return harness;
+		};
+		const turn = async (harness: AcpHarness, ordinal: number) => {
+			await harness.startTurn(ordinal);
+			return harness.turnEvents();
+		};
+		const terminal = (events: TurnEvent[]) => events.at(-1)!;
+		const answers = (events: TurnEvent[]) => events.filter((event) => event.type === "turn_item.updated" && event.turnItem?.type === "assistant_message").map((event) => event.turnItem!.text);
+		/** agy after a failed rebuild: the first prompt to `process` gets LOST, every later one `Session not found`; other processes answer. */
+		const droppedOn = (lostProcesses: number[], answer = "the real answer"): FakeAgy => {
+			const dropped = new Set<number>();
+			return {
+				prompt: (process) => {
+					if (dropped.has(process)) return { sessionNotFound: true };
+					if (!lostProcesses.includes(process)) return { texts: [answer] };
+					dropped.add(process);
+					return { texts: [LOST] };
+				},
+			};
+		};
+
+		test("unpatched: the lost message is the answer and the thread stays on the dead session (2026-11-24 runs 2/3)", async () => {
+			const harness = await open(unpatched, droppedOn([1]));
+			const first = await turn(harness, 1);
+			assert.equal(terminal(first).status, "completed");
+			assert.deepEqual([...new Set(answers(first))], [LOST]);
+			assert.equal(terminal(await turn(harness, 2)).status, "failed");
+			assert.equal(terminal(await turn(harness, 3)).status, "failed");
+			assert.deepEqual(harness.log.prompts, [1, 1, 1], "every prompt goes to the process that dropped the session");
+		});
+
+		test("the lost prompt is re-sent once on a fresh agy that loaded the session, inside the same turn", async () => {
+			const harness = await open(patched, droppedOn([1]));
+			const first = await turn(harness, 1);
+			assert.equal(terminal(first).status, "completed");
+			assert.deepEqual([...new Set(answers(first))], ["the real answer"]);
+			assert.ok(!JSON.stringify(first).includes("Agent connection was lost"), "the lost message is never shown");
+			assert.deepEqual(
+				first.filter((event) => event.type === "provider_turn.updated").map((event) => event.providerTurn!.status),
+				["running", "completed"],
+				"one turn",
+			);
+			assert.deepEqual(harness.log, { prompts: [1, 2], loads: [2], cancels: [] });
+			assert.equal(terminal(await turn(harness, 2)).status, "completed");
+			assert.deepEqual(harness.log.prompts, [1, 2, 2], "the reloaded process stays");
+		});
+
+		test("a retry that loses the session again fails the turn, and the next turn starts a fresh agy", async () => {
+			const harness = await open(patched, droppedOn([1, 2]));
+			const first = await turn(harness, 1);
+			assert.equal(terminal(first).status, "failed");
+			assert.equal(terminal(first).failure?.message, LOST);
+			assert.deepEqual(answers(first), []);
+			assert.deepEqual(harness.log.prompts, [1, 2], "one retry only");
+			assert.equal(terminal(await turn(harness, 2)).status, "completed");
+			assert.deepEqual(harness.log, { prompts: [1, 2, 3], loads: [2, 3], cancels: [] });
+		});
+
+		test("a failed reload fails the turn without re-sending, and the next turn starts a fresh agy", async () => {
+			const harness = await open(patched, { ...droppedOn([1]), load: (process) => process !== 2 });
+			const first = await turn(harness, 1);
+			assert.equal(terminal(first).status, "failed");
+			assert.equal(terminal(first).failure?.message, LOST, "the user sees why the turn ended");
+			assert.deepEqual(harness.log.prompts, [1]);
+			assert.equal(terminal(await turn(harness, 2)).status, "completed");
+			assert.deepEqual(harness.log, { prompts: [1, 3], loads: [2, 3], cancels: [] });
+		});
+
+		test("a prompt that answered before losing the session is not re-sent", async () => {
+			const harness = await open(patched, { prompt: (process) => ({ texts: process === 1 ? ["partial answer", LOST] : ["the real answer"] }) });
+			const first = await turn(harness, 1);
+			assert.equal(terminal(first).status, "failed");
+			assert.equal(terminal(first).failure?.message, LOST);
+			assert.deepEqual([...new Set(answers(first))], ["partial answer"]);
+			assert.deepEqual(harness.log.prompts, [1]);
+			assert.equal(terminal(await turn(harness, 2)).status, "completed");
+			assert.deepEqual(harness.log.prompts, [1, 2], "the next turn starts a fresh agy");
+		});
+
+		test("a Stop during the reload cancels the re-sent prompt, and agy is replaced after it", async () => {
+			const loadStarted = Promise.withResolvers<void>();
+			const releaseLoad = Promise.withResolvers<boolean>();
+			const cancelled = Promise.withResolvers<{ stopReason: "cancelled" }>();
+			const agent = droppedOn([1]);
+			const harness = await open(patched, {
+				prompt: (process) => (process === 2 ? cancelled.promise : agent.prompt(process)),
+				load: (process) => {
+					if (process !== 2) return true;
+					loadStarted.resolve();
+					return releaseLoad.promise;
+				},
+				cancel: () => cancelled.resolve({ stopReason: "cancelled" }),
+			});
+			await harness.startTurn(1);
+			await loadStarted.promise;
+			const stop = harness.interrupt(1);
+			releaseLoad.resolve(true);
+			await stop;
+			const first = await harness.turnEvents();
+			assert.equal(terminal(first).status, "interrupted");
+			assert.ok(!JSON.stringify(first).includes("Agent connection was lost"));
+			assert.deepEqual(harness.log, { prompts: [1, 2], loads: [2], cancels: [2] });
+			assert.equal(terminal(await turn(harness, 2)).status, "completed");
+			assert.deepEqual(harness.log.prompts, [1, 2, 3], "the turn after a Stop starts a fresh agy");
+		});
+
+		test("a Stop before the retry starts ends the turn interrupted without re-sending", async () => {
+			const retryWaiting = Promise.withResolvers<void>();
+			const releaseRetry = Promise.withResolvers<void>();
+			const harness = await open(patched, droppedOn([1]), {
+				beforeSessionLossRetry: () => {
+					retryWaiting.resolve();
+					return releaseRetry.promise;
+				},
+			});
+			await harness.startTurn(1);
+			await retryWaiting.promise;
+			await harness.interrupt(1);
+			releaseRetry.resolve();
+			const first = await harness.turnEvents();
+			assert.equal(terminal(first).status, "interrupted");
+			assert.deepEqual(harness.log, { prompts: [1], loads: [], cancels: [] }, "no prompt on the wire, so no cancel");
+			assert.equal(terminal(await turn(harness, 2)).status, "completed");
+			assert.deepEqual(harness.log.prompts, [1, 2]);
+		});
+
+		test("`Session not found` from any other path replaces agy before the next turn", async () => {
+			const sessionDropped = (factory: AcpHarnessFactory) => open(factory, { prompt: (process) => (process === 1 ? { sessionNotFound: true } : { texts: ["the real answer"] }) });
+			for (const [factory, expected] of [
+				[unpatched, [1, 1]],
+				[patched, [1, 2]],
+			] as const) {
+				const harness = await sessionDropped(factory);
+				assert.equal(terminal(await turn(harness, 1)).status, "failed");
+				await turn(harness, 2);
+				assert.deepEqual(harness.log.prompts, expected);
+			}
+		});
+
+		test("agy is replaced after every Stop", async () => {
+			for (const [factory, expected] of [
+				[unpatched, [1, 1]],
+				[patched, [1, 2]],
+			] as const) {
+				const cancelled = Promise.withResolvers<{ stopReason: "cancelled" }>();
+				let prompts = 0;
+				const harness = await open(factory, {
+					prompt: () => (++prompts === 1 ? cancelled.promise : { texts: ["the real answer"] }),
+					cancel: () => cancelled.resolve({ stopReason: "cancelled" }),
+				});
+				await harness.startTurn(1);
+				await harness.interrupt(1);
+				assert.equal(terminal(await harness.turnEvents()).status, "interrupted");
+				assert.equal(terminal(await turn(harness, 2)).status, "completed");
+				assert.deepEqual(harness.log.prompts, expected);
+			}
+		});
+	});
 	test("antigravity-no-native-subagents: every agy session denies its native subagents and workflows", { skip: !existsSync(original) && "t3 not installed" }, () => {
 		const { texts, fileOf, patched } = patchInstalled();
 		const file = fileOf(PATCHES.find((patch) => patch.name === "antigravity-no-native-subagents")!);
@@ -1587,7 +1769,7 @@ describe("keeping t3 patched", () => {
 			const earlier = patchBundle(chunks[adapterChunk]!, chunkPatches[adapterChunk]!.filter((patch) => !fork(patch))).text;
 			writeArchive(archive, { ...chunks, [adapterChunk]: earlier });
 			const original = readFileSync(archive);
-			assert.match(await keepPatched(app, tell), /\(delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, thread-identity-search, background-released, background-released-contract, keyed-lock-contended, background-tasks-from-pi, task-id-resolution, thread-wait-description, thread-wait-report-contract, thread-wait-report, antigravity-plugins, antigravity-no-native-subagents, followup-held-for-child-work-status;/);
+			assert.match(await keepPatched(app, tell), /\(delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, thread-identity-search, background-released, background-released-contract, keyed-lock-contended, background-tasks-from-pi, task-id-resolution, thread-wait-description, thread-wait-report-contract, thread-wait-report, antigravity-plugins, antigravity-no-native-subagents, followup-held-for-child-work-status, antigravity-restart-after-interrupt, antigravity-lost-session-backstop, acp-session-lost-retry;/);
 			assert.ok(!existsSync(`${archive}.pre-pi-harness`), "an already patched archive is not t3's own");
 			for (const path of Object.keys(chunks)) assert.equal(readFile(archive, path).toString(), patchedChunk(path), path);
 

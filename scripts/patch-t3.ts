@@ -217,6 +217,25 @@
 //   read-only native children instead of T3 threads (2026-11-23, four batches in one thread). Every
 //   session/new, load and resume now sends `disabledTools: ["invoke_subagent", "run_workflow"]`,
 //   which agy applies as a denylist and skips unknown names in, so it is safe on any build.
+// - antigravity-restart-after-interrupt (branch pi-dialogs-outlive-turns, f5417c549 "fix(antigravity):
+//   replace agy after every interrupt"): a cancelled turn can leave agy's localharness dead (websocket
+//   closed 1000); agy's one in-process rebuild on the next prompt then fails and drops the session. The
+//   Antigravity flavor sets `restartRuntimeOnEveryInterrupt` and `restartRuntimeAfterInterrupt`, so the
+//   turn after an interrupt starts a fresh agy process and `session/load`s the session.
+// - antigravity-lost-session-backstop (same branch, 8bc27606d "fix(antigravity): recover a session agy
+//   dropped after a failed agent rebuild", its backstop): once agy dropped a session, every prompt to it
+//   fails with -32603 `Session not found: <id>`; the installed flavor had no
+//   `restartRuntimeAfterPromptError`, so T3 kept prompting the dead session forever. Such an error now
+//   marks the runtime for replacement.
+// - acp-session-lost-retry (same branch, 8bc27606d's `sessionLostUpdate` plus 8278ec26b "fix(acp):
+//   re-send a prompt whose agent lost the session, inside the same turn"): agy answers a prompt after
+//   a failed rebuild with only "Agent connection was lost and could not be re-established: …" and
+//   `end_turn`, and the user's message was lost (2026-11-23 thread 9030e27a runs 35/36, 2026-11-24
+//   `…p197-p130d-neon-agy` runs 2/3). The ACP adapter now hides that message; when it was the prompt's
+//   only output it replaces the process, loads the same session and re-sends the prompt once inside
+//   the same turn (under the runtime transition permit, with a fresh callback generation and fresh
+//   per-prompt deferreds). A second loss, a failed reload, or output before the loss fails the turn
+//   with the runtime marked for replacement; a Stop before the retry starts ends the turn interrupted.
 // - followup-held-for-child-work, followup-held-for-child-work-status (a follow-up task waits on the
 //   child's own work, as the original task does): t3 holds a child's original task while the child,
 //   its turn over, still waits on its own delegated tasks or awaited background jobs (workState
@@ -396,6 +415,10 @@ function piHarnessApplyAntigravityPlugins(home, input, env) {
 	};
 }
 `;
+
+/** The installed Antigravity flavor; its file also holds the ACP adapter. */
+const ANTIGRAVITY_FLAVOR = "function makeAntigravityAcpAdapterFlavor(options) {";
+const ANTIGRAVITY_FLAVOR_FILE = "function makeAntigravityAcpAdapterFlavor(";
 
 /** In order: a later patch's anchors may contain an earlier one's result. */
 export const PATCHES: Patch[] = [
@@ -1687,6 +1710,191 @@ export const PATCHES: Patch[] = [
 			[
 				'const taskWorkState = childRun?.delegatedTaskId === task.id ? isTerminalTaskStatus(taskStatusForRun(taskResultRun)) ? "result_available" : "working"',
 				'const taskWorkState = childRun?.delegatedTaskId === task.id ? followupHeldForChildWork(childControls.runs, progress, task.id) ? progress.state : isTerminalTaskStatus(taskStatusForRun(taskResultRun)) ? "result_available" : "working"',
+			],
+		],
+	},
+	{
+		name: "antigravity-restart-after-interrupt",
+		file: ANTIGRAVITY_FLAVOR_FILE,
+		marker: "requiresSignIn: isAntigravitySignInRequiredError,\n\t\trestartRuntimeOnEveryInterrupt: true,",
+		edits: [
+			[
+				"requiresSignIn: isAntigravitySignInRequiredError,",
+				"requiresSignIn: isAntigravitySignInRequiredError,\n\t\trestartRuntimeOnEveryInterrupt: true,\n\t\trestartRuntimeAfterInterrupt: true,",
+			],
+		],
+	},
+	{
+		name: "antigravity-lost-session-backstop",
+		file: ANTIGRAVITY_FLAVOR_FILE,
+		marker: "function isAntigravityLostSessionError(",
+		edits: [
+			[
+				ANTIGRAVITY_FLAVOR,
+				[
+					"function isAntigravityLostSessionError(error) {",
+					'\tif (!is(AcpRequestError)(error) || error.method !== "session/prompt" || error.code !== -32603) return false;',
+					"\tconst data = error.data;",
+					'\tconst details = typeof data === "object" && data !== null && !Array.isArray(data) ? data.details : void 0;',
+					'\treturn [error.errorMessage, details].some((text) => typeof text === "string" && text.includes("Session not found: "));',
+					"}",
+					ANTIGRAVITY_FLAVOR,
+				].join("\n"),
+			],
+			['promptInactivityTimeout: "15 minutes",', 'promptInactivityTimeout: "15 minutes",\n\t\trestartRuntimeAfterPromptError: isAntigravityLostSessionError,'],
+		],
+	},
+	{
+		name: "acp-session-lost-retry",
+		file: ANTIGRAVITY_FLAVOR_FILE,
+		marker: "retryPromptAfterSessionLoss",
+		edits: [
+			// The flavor: agy's lost-connection message reports the dropped session.
+			[
+				ANTIGRAVITY_FLAVOR,
+				[
+					'const ANTIGRAVITY_CONNECTION_LOST_MESSAGE = "Agent connection was lost and could not be re-established: ";',
+					"function antigravitySessionLostUpdate(notification) {",
+					"\tconst update = notification.update;",
+					'\tif (update.sessionUpdate !== "agent_message_chunk" || update.content.type !== "text") return void 0;',
+					"\tconst text = update.content.text;",
+					'\treturn text.startsWith(ANTIGRAVITY_CONNECTION_LOST_MESSAGE) ? makeProviderFailure({ message: text, class: "provider_error", retryable: true }) : void 0;',
+					"}",
+					ANTIGRAVITY_FLAVOR,
+				].join("\n"),
+			],
+			["reportsPerTurnPromptUsage: true,\n\t\tgeminiPromptUsage: true,", "sessionLostUpdate: antigravitySessionLostUpdate,\n\t\treportsPerTurnPromptUsage: true,\n\t\tgeminiPromptUsage: true,"],
+			// The adapter: output that makes a re-send unsafe.
+			[
+				"const ACP_PROMPT_ACTIVITY_UPDATES = /* @__PURE__ */ new Set([",
+				[
+					"const ACP_PROMPT_OUTPUT_UPDATES = /* @__PURE__ */ new Set([",
+					'\t"agent_message",',
+					'\t"agent_message_chunk",',
+					'\t"agent_thought",',
+					'\t"agent_thought_chunk",',
+					'\t"tool_call",',
+					'\t"tool_call_update",',
+					'\t"tool_call_content_chunk",',
+					'\t"terminal_output_chunk",',
+					'\t"terminal_update"',
+					"]);",
+					"const ACP_PROMPT_ACTIVITY_UPDATES = /* @__PURE__ */ new Set([",
+				].join("\n"),
+			],
+			// The lost update is never projected; other output marks the prompt as answered.
+			[
+				"\t\t\t\tif (flavor.ignoreSessionUpdate?.(rawNotification) === true) return;\n\t\t\t\tyield* notePromptProgress(rawNotification);",
+				[
+					"\t\t\t\tif (flavor.ignoreSessionUpdate?.(rawNotification) === true) return;",
+					"\t\t\t\tconst turnContext = yield* get$7(activeTurn);",
+					"\t\t\t\tconst sessionLost = flavor.sessionLostUpdate?.(rawNotification);",
+					"\t\t\t\tif (sessionLost !== void 0) {",
+					"\t\t\t\t\tyield* set$4(runtimeRestartRequired, true);",
+					"\t\t\t\t\tif (turnContext !== null && turnContext.nativeThreadId === rawNotification.sessionId) turnContext.sessionLostFailure ??= sessionLost;",
+					"\t\t\t\t\treturn;",
+					"\t\t\t\t}",
+					"\t\t\t\tif (turnContext !== null && ACP_PROMPT_OUTPUT_UPDATES.has(rawNotification.update.sessionUpdate) && (turnContext.nativeThreadId === rawNotification.sessionId || turnContext.subagentsBySessionId.has(rawNotification.sessionId))) turnContext.promptOutputSeen = true;",
+					"\t\t\t\tyield* notePromptProgress(rawNotification);",
+				].join("\n"),
+			],
+			["\t\t\t\t\tpromptSettledStatus: null,\n\t\t\t\t\tworkAccepted: false,", '\t\t\t\t\tpromptSettledStatus: null,\n\t\t\t\t\tsessionLossRetry: "unused",\n\t\t\t\t\tpromptOutputSeen: false,\n\t\t\t\t\tworkAccepted: false,'],
+			// The prompt's dispatch becomes `dispatchPrompt`, which the retry calls again.
+			[
+				[
+					"\t\t\t\tconst checkPromptOutcome = flavor.watchPromptOutcome === void 0 ? void 0 : yield* flavor.watchPromptOutcome(requestedSessionId);",
+					"\t\t\t\tconst promptGeneration = yield* get$7(runtimeCallbackGeneration);",
+					"\t\t\t\tconst promptOptions = { dispatched: context.promptDispatched };",
+					"\t\t\t\tcontext.promptSentAt = yield* currentTimeMillis;",
+					"\t\t\t\tif (promptInactivityTimeoutMillis !== void 0) context.inactivityWatchdog = yield* watchPromptInactivity(context, promptGeneration, promptInactivityTimeoutMillis).pipe(forkIn(sessionScope));",
+					"\t\t\t\tconst compactSession = isCompactionMessage(turnInput.message) ? flavor.compactSession : void 0;",
+				].join("\n"),
+				[
+					"\t\t\t\tconst compactSession = isCompactionMessage(turnInput.message) ? flavor.compactSession : void 0;",
+					"\t\t\t\tconst dispatchPrompt = fnUntraced(function* () {",
+					"\t\t\t\tconst checkPromptOutcome = flavor.watchPromptOutcome === void 0 ? void 0 : yield* flavor.watchPromptOutcome(requestedSessionId);",
+					"\t\t\t\tconst promptGeneration = yield* get$7(runtimeCallbackGeneration);",
+					"\t\t\t\tconst promptOptions = { dispatched: context.promptDispatched };",
+					"\t\t\t\tcontext.promptSentAt = yield* currentTimeMillis;",
+					"\t\t\t\tif (promptInactivityTimeoutMillis !== void 0) context.inactivityWatchdog = yield* watchPromptInactivity(context, promptGeneration, promptInactivityTimeoutMillis).pipe(forkIn(sessionScope));",
+				].join("\n"),
+			],
+			// A lost session with no output before it asks for the retry instead of settling the turn.
+			[
+				[
+					"\t\t\t\t\tif (context.finalized || followsAgentWorkState) return;",
+					'\t\t\t\t\tconst idleError = result.stopReason === "error" && !context.interrupted;',
+					'\t\t\t\t\tconst hiddenFailure = checkPromptOutcome === void 0 || context.interrupted || result.stopReason === "error" || result.stopReason === "cancelled" ? void 0 : yield* checkPromptOutcome(result);',
+				].join("\n"),
+				[
+					"\t\t\t\t\tif (context.finalized || followsAgentWorkState) return;",
+					'\t\t\t\t\tif (context.sessionLostFailure !== void 0 && context.sessionLossRetry === "unused" && !context.promptOutputSeen && !context.interrupted && compactSession === void 0 && result.stopReason !== "error" && result.stopReason !== "cancelled") {',
+					'\t\t\t\t\t\tcontext.sessionLossRetry = "pending";',
+					'\t\t\t\t\t\treturn "retry";',
+					"\t\t\t\t\t}",
+					'\t\t\t\t\tconst idleError = result.stopReason === "error" && !context.interrupted;',
+					'\t\t\t\t\tconst hiddenFailure = context.interrupted || result.stopReason === "error" || result.stopReason === "cancelled" ? void 0 : context.sessionLostFailure ?? (checkPromptOutcome === void 0 ? void 0 : yield* checkPromptOutcome(result));',
+				].join("\n"),
+			],
+			[
+				"\t\t\t\t\tyield* finalizeTurn(context, status);\n\t\t\t\t})).pipe(asVoid)), catchCause(",
+				'\t\t\t\t\tyield* finalizeTurn(context, status);\n\t\t\t\t})).pipe(flatMap((decision) => decision._tag === "Some" && decision.value === "retry" ? retryPromptAfterSessionLoss() : void_))), catchCause(',
+			],
+			// The retry, under the transition permit like a turn start's own restart and load.
+			[
+				"\t\t\t\t})).pipe(asVoid)), forkIn(sessionScope));\n\t\t\t}, (effect, turnInput) =>",
+				[
+					"\t\t\t\t})).pipe(asVoid)), forkIn(sessionScope));",
+					"\t\t\t\t});",
+					"\t\t\t\tconst retryPromptAfterSessionLoss = () => (options.testHooks?.beforeSessionLossRetry?.() ?? void_).pipe(andThen(runtimeTransitionPermit.withPermit(gen$1(function* () {",
+					"\t\t\t\t\tif (context.finalized) return;",
+					'\t\t\t\t\tcontext.sessionLossRetry = "used";',
+					"\t\t\t\t\tconst lostFailure = context.sessionLostFailure;",
+					"\t\t\t\t\tconst watchdog = context.inactivityWatchdog;",
+					"\t\t\t\t\tcontext.inactivityWatchdog = void 0;",
+					"\t\t\t\t\tif (watchdog !== void 0) yield* interrupt$4(watchdog).pipe(forkDetach, asVoid);",
+					'\t\t\t\t\tyield* logWarning$1("orchestration-v2.acp-session-lost-retry", { driver, providerSessionId: input.providerSessionId, providerTurnId, failure: lostFailure });',
+					"\t\t\t\t\tconst retried = yield* gen$1(function* () {",
+					"\t\t\t\t\t\tyield* runtimeCallbackPermit.withPermit(gen$1(function* () {",
+					"\t\t\t\t\t\t\tyield* quarantineNativeTransportAtGeneration(yield* get$7(runtimeCallbackGeneration));",
+					"\t\t\t\t\t\t\tyield* advanceRuntimeCallbackGeneration;",
+					"\t\t\t\t\t\t}));",
+					"\t\t\t\t\t\tyield* restartAcpRuntime(turnInput.threadId);",
+					"\t\t\t\t\t\tyield* set$4(runtimeRestartRequired, false);",
+					"\t\t\t\t\t\tconst activated = yield* activateSession(requestedSessionId, turnInput.threadId);",
+					"\t\t\t\t\t\tyield* set$4(activeSessionId, activated.sessionId);",
+					"\t\t\t\t\t\tyield* setActiveSessionSetup(activated);",
+					"\t\t\t\t\t\tyield* configureSession(activated, turnInput.modelSelection, turnInput.runtimePolicy);",
+					"\t\t\t\t\t\tyield* set$4(activeSelection, turnInput.modelSelection);",
+					"\t\t\t\t\t\tyield* set$4(activeInteractionMode, turnInput.runtimePolicy.interactionMode);",
+					"\t\t\t\t\t\tdelete context.sessionLostFailure;",
+					"\t\t\t\t\t\tcontext.promptOutputSeen = false;",
+					"\t\t\t\t\t\tcontext.nativePromptId = void 0;",
+					"\t\t\t\t\t\tcontext.promptWireSettled = yield* make$74();",
+					"\t\t\t\t\t\tcontext.promptDispatched = yield* make$74();",
+					"\t\t\t\t\t\tcontext.promptStarted = yield* make$74();",
+					"\t\t\t\t\t\tyield* dispatchPrompt();",
+					"\t\t\t\t\t}).pipe(exit);",
+					"\t\t\t\t\tif (isSuccess$1(retried)) return;",
+					"\t\t\t\t\tyield* set$4(runtimeRestartRequired, true);",
+					'\t\t\t\t\tyield* runtimeCallbackPermit.withPermit(finalizeTurn(context, "failed", lostFailure ?? makeProviderFailure({ cause: squash(retried.cause), class: "provider_error" })));',
+					'\t\t\t\t\tyield* logWarning$1("orchestration-v2.acp-session-lost-retry-failed", { driver, providerSessionId: input.providerSessionId, providerTurnId, cause: retried.cause });',
+					"\t\t\t\t}))));",
+					"\t\t\t\tyield* dispatchPrompt();",
+					"\t\t\t}, (effect, turnInput) =>",
+				].join("\n"),
+			],
+			// Stop while the retry waits for the permit: no prompt is on the wire, so Stop settles the turn.
+			[
+				'\t\t\t\t\t\t\t\tif ((hardRestart || context.promptSettled || settledSoftInterrupt) && !context.finalized) yield* finalizeTurn(context, "interrupted");',
+				[
+					'\t\t\t\t\t\t\t\tconst awaitingRetry = context.sessionLossRetry === "pending";',
+					'\t\t\t\t\t\t\t\tif ((hardRestart || context.promptSettled || settledSoftInterrupt || awaitingRetry) && !context.finalized) yield* finalizeTurn(context, "interrupted");',
+				].join("\n"),
+			],
+			[
+				"if (!settledSoftInterrupt && (yield* promptStillRunsAfterHold(context))) yield* runtime.cancel;",
+				"if (!settledSoftInterrupt && !awaitingRetry && (yield* promptStillRunsAfterHold(context))) yield* runtime.cancel;",
 			],
 		],
 	},
