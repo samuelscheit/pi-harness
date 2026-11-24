@@ -630,7 +630,7 @@ export const PATCHES: Patch[] = [
 				"\tinteractionMode: optional(OrchestratorMcpInteractionMode)\n});\nconst ORCHESTRATOR_MCP_RUNNING_TASK_NEXT = ",
 				[
 					"\tinteractionMode: optional(OrchestratorMcpInteractionMode),",
-					"\tfork: optional(Boolean$2.annotate({ description: \"Start the child from a copy of this conversation so far, with this thread's model, options and checkout (Pi only; no `target` or worktree).\" })),",
+					"\tfork: optional(Boolean$1.annotate({ description: \"Start the child from a copy of this conversation so far, with this thread's model, options and checkout (Pi only; no `target` or worktree).\" })),",
 					'\tforkThreadId: optional(ThreadId.annotate({ description: "With `fork:true`: fork this thread instead of yours. Only a thread you delegated, directly or through your tasks." }))',
 					"});",
 					"const ORCHESTRATOR_MCP_RUNNING_TASK_NEXT = ",
@@ -743,11 +743,11 @@ export const PATCHES: Patch[] = [
 			],
 			[
 				"\t\tforkSource: optional(Struct({\n\t\t\tthreadId: ThreadId,\n\t\t\trunId: RunId\n\t\t})),\n\t\tcreatedAt: optional(DateTimeUtc)",
-				"\t\tforkSource: optional(Struct({\n\t\t\tthreadId: ThreadId,\n\t\t\trunId: RunId\n\t\t})),\n\t\tforkSessionFile: optional(String$2),\n\t\tcreatedAt: optional(DateTimeUtc)",
+				"\t\tforkSource: optional(Struct({\n\t\t\tthreadId: ThreadId,\n\t\t\trunId: RunId\n\t\t})),\n\t\tforkSessionFile: optional(String$1),\n\t\tcreatedAt: optional(DateTimeUtc)",
 			],
 			[
 				"\tproviderThreadRef: optional(OrchestrationV2ProviderRef),\n\tproviderTurnRef: optional(OrchestrationV2ProviderRef)\n});\nconst OrchestrationV2ThreadForkSourcePoint",
-				"\tproviderThreadRef: optional(OrchestrationV2ProviderRef),\n\tproviderTurnRef: optional(OrchestrationV2ProviderRef),\n\tsessionFile: optional(String$2)\n});\nconst OrchestrationV2ThreadForkSourcePoint",
+				"\tproviderThreadRef: optional(OrchestrationV2ProviderRef),\n\tproviderTurnRef: optional(OrchestrationV2ProviderRef),\n\tsessionFile: optional(String$1)\n});\nconst OrchestrationV2ThreadForkSourcePoint",
 			],
 		],
 	},

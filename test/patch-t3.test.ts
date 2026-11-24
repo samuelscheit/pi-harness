@@ -225,7 +225,7 @@ describe("patchBundle", () => {
 		assert.ok(text.indexOf("const publishBackgroundWork") < text.indexOf("const updateProviderThread"));
 		// delegate_task with fork: the tool, its command, the child's spawn transfer and its turn start.
 		assert.ok(text.includes("forkThreadId: optional(ThreadId.annotate("), "the tool takes forkThreadId");
-		assert.ok(text.includes("fork: optional(Boolean$2.annotate("), "the tool takes fork");
+		assert.ok(text.includes("fork: optional(Boolean$1.annotate("), "the tool takes fork");
 		assert.ok(text.includes("forkSource: optional(Struct({\n\t\t\tthreadId: ThreadId,\n\t\t\trunId: RunId\n\t\t})),"), "the command carries its source");
 		assert.ok(text.includes("const forkSource = fork ? yield* resolveForkSource(parent.thread.id, parentRun, input.forkThreadId) : void 0;"));
 		assert.ok(text.includes("modelSelection: forkSource.run.modelSelection\n\t\t\t};"), "a fork takes its source run's selection");
@@ -234,8 +234,8 @@ describe("patchBundle", () => {
 		assert.ok(text.includes('...nativeForkTransfer.type === "subagent_spawn" || sourceProviderTurn === void 0 ? {} : {'), "a delegated fork copies up to now");
 		// delegate_task with forkSessionFile: the tool, its command, the source point, the check and the turn start.
 		assert.ok(text.includes("forkSessionFile: optional(TrimmedNonEmptyString.annotate("), "the tool takes forkSessionFile");
-		assert.ok(text.includes("\t\tforkSessionFile: optional(String$2),\n\t\tcreatedAt: optional(DateTimeUtc)"), "the command carries the file");
-		assert.ok(text.includes("\tsessionFile: optional(String$2)\n});\nconst OrchestrationV2ThreadForkSourcePoint"), "a source point can name a file");
+		assert.ok(text.includes("\t\tforkSessionFile: optional(String$1),\n\t\tcreatedAt: optional(DateTimeUtc)"), "the command carries the file");
+		assert.ok(text.includes("\tsessionFile: optional(String$1)\n});\nconst OrchestrationV2ThreadForkSourcePoint"), "a source point can name a file");
 		assert.ok(text.includes("const templateFile = input.forkSessionFile === void 0 ? void 0 : resolveTemplateSessionFile(input.forkSessionFile);"));
 		assert.ok(text.includes("...templateFile === void 0 ? {} : { forkSessionFile: templateFile.file },\n\t\t\t\t\tcompletionWake:"), "the checked real path is dispatched");
 		assert.ok(text.includes('status: forkSource === void 0 && forkSessionFile === void 0 ? "consumed" : "pending",'), "a fork's or a template's spawn waits for its turn start");
@@ -1350,6 +1350,23 @@ describe("patchBundle", () => {
 		const plain = waitFor([{ ...running, status: "completed" }], moved, running.id);
 		assert.equal(plain.result.run.id, running.id);
 		assert.deepEqual(plain.loads.filter(([fields]) => (fields as string[]).includes("messages")), [], "a run that ran reads no message");
+
+		// Every bundler-suffixed identifier ($N) introduced by a patch must exist in its target chunk;
+		// `node --check` only checks syntax and would miss a ReferenceError like String$2 -> String$1.
+		for (const patch of PATCHES) {
+			const path = fileOf(patch);
+			const origText = texts.get(path)!;
+			for (const [find, replace] of patch.edits) {
+				const findIds = new Set(find.match(/\b[A-Za-z_][A-Za-z0-9_]*\$\d+\b/g) ?? []);
+				for (const id of new Set(replace.match(/\b[A-Za-z_][A-Za-z0-9_]*\$\d+\b/g) ?? [])) {
+					if (findIds.has(id)) continue;
+					assert.ok(
+						new RegExp(`\\b${id.replace("$", "\\$")}\\b`).test(origText),
+						`patch ${patch.name} introduces ${id} which is not defined in ${path}`,
+					);
+				}
+			}
+		}
 
 		const dir = mkdtempSync(join(tmpdir(), "t3-bundle-"));
 		try {
