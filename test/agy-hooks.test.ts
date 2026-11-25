@@ -390,6 +390,12 @@ describe("agy lifecycle hooks", () => {
 			["tail -f land.log", /- `tail -f land\.log`/],
 			["watch -n 60 'ps aux | grep land.py'", /- `watch -n 60 'ps aux \| grep land\.py'`/],
 			["bash -c 'while pgrep -f land.py; do sleep 2; done'", /- `pgrep -f land\.py`/],
+			// Waiting for a line or file a producer writes.
+			["until grep -q DONE land.log; do sleep 3; done", /waits for a file another process writes[^\n]*:\n- `grep -q DONE land\.log`\n- `sleep 3`\n/],
+			["while ! grep -q passed out.txt; do sleep 1; done", /- `grep -q passed out\.txt`/],
+			["until [ -s out ]; do sleep 1; done", /- `\[ -s out \]`/],
+			["until test -f done.flag; do sleep 5; done", /- `test -f done\.flag`/],
+			["until [[ -f done.flag ]]; do sleep 5; done", /- `\[\[ -f done\.flag \]\]`/],
 		] as const) {
 			const result = decide(command);
 			assert.equal(result.decision, "deny", command);
@@ -411,6 +417,12 @@ describe("agy lifecycle hooks", () => {
 			"cat <<'EOF' > wait.sh\nsleep 60\ntail -f log\nEOF",
 			"tail -n 40 land.log",
 			"kill -0 4242 && echo alive",
+			"until curl -s localhost:3000; do sleep 1; done",
+			"until nc -z localhost 5432; do sleep 1; done",
+			"until pg_isready; do sleep 1; done",
+			"(until grep -q DONE land.log; do sleep 3; done; touch ready) > /dev/null 2>&1 &",
+			"grep -q DONE land.log && echo done",
+			"echo 'until [ -s out ]; do sleep 1; done'",
 		]) {
 			assert.equal(decide(command).decision, "allow", command);
 		}

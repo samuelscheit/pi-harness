@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { commandsIn, startsSubshellJobs } from "../extensions/bash/commands.ts";
-import { fastGhPolls, foregroundWaits, PI_WAIT_HINT, processPolls, sleepSeconds, type WaitHint, waitRefusal } from "../extensions/bash/wait.ts";
+import { fastGhPolls, filePolls, foregroundWaits, PI_WAIT_HINT, processPolls, sleepSeconds, type WaitHint, waitRefusal } from "../extensions/bash/wait.ts";
 
 describe("refused: a foreground wait", () => {
 	for (const [command, waits] of [
@@ -327,5 +327,92 @@ describe("hint", () => {
 			assert.doesNotMatch(waitRefusal(command, hint)!, /wakes you with a message/);
 			assert.match(waitRefusal(command)!, new RegExp(PI_WAIT_HINT.background.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 		}
+	});
+});
+
+describe("refused: waiting for a file another process writes", () => {
+	for (const [command, polls] of [
+		// A line in a log.
+		["until grep -q DONE build.log; do sleep 3; done", ["grep -q DONE build.log", "sleep 3"]],
+		["while ! grep -q 'Listening on' server.log; do sleep 1; done", ["grep -q 'Listening on' server.log", "sleep 1"]],
+		["until grep -qE 'passed|failed' out.txt; do sleep 0.5; done && cat out.txt", ["grep -qE 'passed|failed' out.txt", "sleep 0.5"]],
+		["until grep -q -e DONE -e FAIL log; do sleep 2; done", ["grep -q -e DONE -e FAIL log", "sleep 2"]],
+		["until grep -qe DONE log; do sleep 2; done", ["grep -qe DONE log", "sleep 2"]],
+		["until grep --regexp=DONE log; do sleep 2; done", ["grep --regexp=DONE log", "sleep 2"]],
+		["until grep -m 1 DONE log; do sleep 2; done", ["grep -m 1 DONE log", "sleep 2"]],
+		["until grep -q DONE < log; do sleep 2; done", ["grep -q DONE < log", "sleep 2"]],
+		["until rg -q DONE log; do sleep 2; done", ["rg -q DONE log", "sleep 2"]],
+		["while true; do grep -q DONE log && break; sleep 3; done", ["grep -q DONE log", "sleep 3"]],
+		["for i in $(seq 100); do grep -q DONE log && break; sleep 5; done", ["grep -q DONE log", "sleep 5"]],
+		["./build.sh > build.log 2>&1 & until grep -q DONE build.log; do sleep $n; done", ["grep -q DONE build.log", "sleep $n"]],
+		["cd repo && until grep -q DONE log; do sleep 1; done && echo ok", ["grep -q DONE log", "sleep 1"]],
+		["bash -c 'until grep -q DONE log; do sleep 1; done'", ["grep -q DONE log", "sleep 1"]],
+		// A file appearing or filling.
+		["until [ -s out ]; do sleep 1; done", ["[ -s out ]", "sleep 1"]],
+		["while [ ! -f done.flag ]; do sleep 2; done", ["[ ! -f done.flag ]", "sleep 2"]],
+		["until test -f done.flag; do sleep 5; done", ["test -f done.flag", "sleep 5"]],
+		["until [[ -s out ]]; do sleep 1; done", ["[[ -s out ]]", "sleep 1"]],
+		["until [[ -e a && -e b ]]; do sleep 1; done", ["[[ -e a && -e b ]]", "sleep 1"]],
+		["while [[ ! -d dist ]]; do sleep 1; done", ["[[ ! -d dist ]]", "sleep 1"]],
+		["until [ out -nt src ]; do sleep 1; done", ["[ out -nt src ]", "sleep 1"]],
+	] as const) {
+		test(JSON.stringify(command), () => {
+			assert.deepEqual(filePolls(command), polls);
+			assert.match(waitRefusal(command)!, /^Not run: this command waits for a file another process writes, in a loop that sleeps/m);
+		});
+	}
+});
+
+describe("allowed: file checks that do not wait, service probes", () => {
+	for (const command of [
+		// Readiness probes of a service.
+		"until curl -s localhost:3000; do sleep 1; done",
+		"until curl -s localhost:3000/health | grep -q ok; do sleep 1; done",
+		"until nc -z localhost 5432; do sleep 1; done",
+		"until pg_isready -h localhost; do sleep 1; done",
+		"until docker info > /dev/null 2>&1; do sleep 1; done",
+		"until [ -S /var/run/docker.sock ]; do sleep 1; done",
+		"until redis-cli ping | grep -q PONG; do sleep 1; done",
+		// One check, no loop or no sleep.
+		"grep -q DONE build.log && echo done",
+		"[ -s out ] || ./build.sh > out",
+		"[[ -f done.flag ]] && cat result",
+		"test -f done.flag",
+		"while read -r line; do grep -q \"$line\" known.txt || echo \"$line\"; done < new.txt",
+		"for f in *.log; do grep -c ERROR \"$f\"; done",
+		"until [ -s out ]; do ./make-out.sh; done",
+		// A sleeping loop without a file check.
+		"until [ \"$n\" -ge 3 ]; do n=$((n+1)); sleep 1; done",
+		"until [[ $x == ready ]]; do sleep 1; x=ready; done",
+		"while true; do echo tick | grep -q tick; sleep 1; break; done",
+		"until grep; do sleep 1; done",
+		// In a background job.
+		"(until grep -q DONE build.log; do sleep 3; done; echo done > ready.txt) &",
+		"until [ -s out ]; do sleep 1; done > /dev/null 2>&1 &",
+		"nohup bash -c 'until test -f flag; do sleep 1; done; ./next.sh' > next.log 2>&1 &",
+		// Text, not commands.
+		"echo 'until grep -q DONE log; do sleep 3; done'",
+		"git commit -m 'refuse until [ -s out ]; do sleep 1; done'",
+		"cat <<'EOF'\nuntil grep -q DONE log; do sleep 3; done\nuntil [[ -f x ]]; do sleep 1; done\nEOF",
+		"# until test -f flag; do sleep 1; done",
+	]) {
+		test(JSON.stringify(command), () => {
+			assert.deepEqual(filePolls(command), []);
+			assert.equal(waitRefusal(command), undefined);
+		});
+	}
+
+	test("`[[ … ]]` counts as the command `[[` with its expression's words, where it runs", () => {
+		const [test1, test2] = commandsIn("until [[ ! -s out && ( $a == b || -e c ) ]]; do sleep 1; done; [[ -f x ]] &").filter((c) => c.name === "[[");
+		assert.deepEqual(test1!.args, ["!", "-s", "out", "&&", "(", "$a", "==", "b", "||", "-e", "c", ")"]);
+		assert.equal(test1!.loop?.type, "While");
+		assert.deepEqual([test2!.text, test2!.background], ["[[ -f x ]]", true]);
+	});
+
+	test("the message names the producer as what to wait on and keeps service probes", () => {
+		const text = waitRefusal("until grep -q DONE build.log; do sleep 3; done", { background: "HINT." })!;
+		assert.match(text, /^Not run: [^\n]*:\n- `grep -q DONE build\.log`\n- `sleep 3`\nWhen the producer dies/);
+		assert.match(text, /Wait on the producer itself[^\n]*HINT\. Then read the file once\./);
+		assert.match(text, /until nc -z localhost 5432/);
 	});
 });

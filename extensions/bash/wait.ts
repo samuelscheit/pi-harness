@@ -31,6 +31,13 @@
 // (`-F`, `--follow`) and `watch`. They idle the turn until the process ends, or forever when it
 // hangs; a background job with its output in a file reports its end by itself. In a background job
 // they are allowed (`(while kill -0 $pid; do sleep 5; done; notify) &`).
+// Waiting for a file another process writes is refused alike (rule wait-on-process-not-log): a
+// foreground loop that sleeps and checks a file, with `grep`/`rg` on a file operand or `< file`
+// (`until grep -q DONE build.log; do sleep 3; done`) or a file test of `test`, `[` or `[[`
+// (`until [ -s out ]`, `until test -f done.flag`). When the producer dies or never writes the
+// line, the loop never ends. Readiness probes of a service stay allowed: they check the service,
+// not a file (`until curl -s …`, `until nc -z …`, `until pg_isready`, `curl … | grep -q ok`), and so
+// does `-S`, the test for a socket a service opens.
 // Not refused: `wait` for a job the command started (`job & wait`), which the 2-minute move to the
 // background (../background) bounds.
 //
@@ -115,15 +122,65 @@ function follows({ name, args }: RunCommand): boolean {
 	return name === "tail" && (end < 0 ? args : args.slice(0, end)).some((arg) => /^-[a-zA-Z]*[fF]/.test(arg) || arg.startsWith("--follow"));
 }
 
+/** File tests of `test`, `[` and `[[` whose answer another process changes by writing the file; not `-S`, a service's socket. */
+const FILE_TESTS = new Set(["-b", "-c", "-d", "-e", "-f", "-g", "-G", "-h", "-k", "-L", "-N", "-O", "-p", "-r", "-s", "-u", "-w", "-x", "-nt", "-ot", "-ef"]);
+/** Per search command, its short options that take a value, the pattern ones (`e`, `f`) first. */
+const SEARCH_VALUE_OPTIONS: Record<string, string> = { grep: "efmABCdD", egrep: "efmABCdD", fgrep: "efmABCdD", rg: "efgtTmABCjMr" };
+/** Long options of the search commands that take the next word as value unless written `--x=value`. */
+const SEARCH_LONG_VALUES = new Set(["--regexp", "--file", "--max-count", "--after-context", "--before-context", "--context", "--glob", "--type", "--type-not", "--replace", "--devices", "--directories"]);
+
+/** Whether `command` checks a file another process may write: a file test, or `grep`/`rg` on a file operand or `< file`. */
+function checksFile({ name, args, stdin }: RunCommand): boolean {
+	if (name === "test" || name === "[" || name === "[[") return args.some((arg) => FILE_TESTS.has(arg));
+	const values = SEARCH_VALUE_OPTIONS[name];
+	if (values === undefined) return false;
+	if (stdin !== undefined) return true;
+	let patternOption = false;
+	const operands: string[] = [];
+	for (let i = 0; i < args.length; i += 1) {
+		const arg = args[i]!;
+		if (arg === "--") {
+			operands.push(...args.slice(i + 1));
+			break;
+		}
+		if (arg.startsWith("--")) {
+			const option = arg.split("=")[0]!;
+			if (option === "--regexp" || option === "--file") patternOption = true;
+			if (!arg.includes("=") && SEARCH_LONG_VALUES.has(option)) i += 1;
+		} else if (arg.startsWith("-") && arg.length > 1) {
+			const at = [...arg.slice(1)].findIndex((flag) => values.includes(flag));
+			if (at < 0) continue;
+			if (arg[at + 1] === "e" || arg[at + 1] === "f") patternOption = true;
+			if (at === arg.length - 2) i += 1;
+		} else operands.push(arg);
+	}
+	return operands.length > (patternOption ? 0 : 1);
+}
+
+/** The commands of `source` outside background jobs. */
+function foreground(source: string): RunCommand[] {
+	return commandsIn(source).filter((command) => !command.background);
+}
+
+/** Of `commands`, those that poll: in a loop that sleeps and runs a command `checks` accepts, those commands and the loop's sleeps. */
+function sleepingPolls(commands: readonly RunCommand[], checks: (command: RunCommand) => boolean): Set<RunCommand> {
+	const sleepingLoops = new Set(commands.flatMap((command) => (command.name === "sleep" && command.loop ? [command.loop] : [])));
+	const polling = new Set([...sleepingLoops].filter((loop) => commands.some((command) => checks(command) && command.loops?.includes(loop))));
+	return new Set(commands.filter((command) => command.loops?.some((loop) => polling.has(loop)) && (checks(command) || (command.name === "sleep" && polling.has(command.loop!)))));
+}
+
 /** The commands in `source` that watch a running process in the foreground: process checks in a loop that sleeps, with its sleeps; `tail -f`; `watch`. */
 export function processPolls(source: string): string[] {
-	const commands = commandsIn(source).filter((command) => !command.background);
-	const sleepingLoops = new Set(commands.flatMap((command) => (command.name === "sleep" && command.loop ? [command.loop] : [])));
-	const polling = new Set([...sleepingLoops].filter((loop) => commands.some((command) => checksProcess(command) && command.loops?.includes(loop))));
-	return commands.flatMap((command) => {
-		const inPoll = command.loops?.some((loop) => polling.has(loop)) && (checksProcess(command) || (command.name === "sleep" && polling.has(command.loop!)));
-		return inPoll || follows(command) ? [command.text] : [];
-	});
+	const commands = foreground(source);
+	const polls = sleepingPolls(commands, checksProcess);
+	return commands.flatMap((command) => (polls.has(command) || follows(command) ? [command.text] : []));
+}
+
+/** The commands in `source` that wait in the foreground for a file another process writes: file checks in a loop that sleeps, with its sleeps. */
+export function filePolls(source: string): string[] {
+	const commands = foreground(source);
+	const polls = sleepingPolls(commands, checksFile);
+	return commands.flatMap((command) => (polls.has(command) ? [command.text] : []));
 }
 
 /** What a background job does when it ends, in the agent that runs the command: the sentence after "start it as a background job". */
@@ -140,6 +197,7 @@ export function waitRefusal(source: string, hint: WaitHint = PI_WAIT_HINT): stri
 	const waits = foregroundWaits(source);
 	const polls = fastGhPolls(source);
 	const watches = processPolls(source);
+	const files = filePolls(source);
 	const parts: string[] = [];
 	if (waits.length > 0)
 		parts.push(
@@ -168,6 +226,15 @@ export function waitRefusal(source: string, hint: WaitHint = PI_WAIT_HINT): stri
 				watches,
 				"The turn would idle without progress until the process ends, and forever when it hangs or the log line never comes.",
 				`Wait on the process itself: run the step in the foreground, or start it as a background job with its output in a file (\`./land.py > land.log 2>&1 &\`). ${hint.background} Meanwhile do every step that does not depend on it, such as merging work that is already finished; read the log once afterwards instead of following it.`,
+			),
+		);
+	if (files.length > 0)
+		parts.push(
+			refusalText(
+				"waits for a file another process writes, in a loop that sleeps (`until grep -q DONE log`, `until [ -s out ]`, `until test -f done.flag`)",
+				files,
+				"When the producer dies or never writes the line or file, the loop never ends, and the turn idles until then.",
+				`Wait on the producer itself: run it in the foreground, or start it as a background job with its output in a file (\`./build.sh > build.log 2>&1 &\`). ${hint.background} Then read the file once. For a service, probe the service instead (\`until curl -s localhost:3000; do sleep 1; done\`, \`until nc -z localhost 5432; do sleep 1; done\`).`,
 			),
 		);
 	return parts.length > 0 ? parts.join("\n\n") : undefined;

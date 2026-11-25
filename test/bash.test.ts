@@ -459,6 +459,7 @@ describe("a foreground wait", () => {
 		respond(
 			bash(`touch '${ran}'; sleep 30 & p=$!; while kill -0 $p; do sleep 1; done`),
 			bash(`touch '${ran}' && tail -f /dev/null`),
+			bash(`touch '${ran}' && until grep -q DONE '${finished}'; do sleep 1; done`),
 			bash(`p=$$; (while kill -0 $p 2>/dev/null && [ ! -e '${ran}' ]; do sleep 0.1; done; touch '${finished}') > /dev/null 2>&1 & echo started`),
 			fauxAssistantMessage("ok"),
 		);
@@ -468,7 +469,8 @@ describe("a foreground wait", () => {
 		assert.match(texts[0]!, /^Not run: this command watches a running process instead of waiting on it [^\n]*:\n- `kill -0 \$p`\n- `sleep 1`\n/);
 		assert.match(texts[0]!, /Its end wakes you with a message, also after your turn\./);
 		assert.match(texts[1]!, /^Not run: this command watches a running process [^\n]*:\n- `tail -f \/dev\/null`\n/);
-		assert.match(texts[2]!, /^started\n/);
+		assert.match(texts[2]!, /^Not run: this command waits for a file another process writes[^\n]*:\n- `grep -q DONE '[^']*'`\n- `sleep 1`\n/);
+		assert.match(texts[3]!, /^started\n/);
 	});
 });
 
@@ -513,8 +515,10 @@ describe("shared checkouts", () => {
 			(pi) => void delegatedChild(pi, delegations),
 			(pi) => pi.on("tool_call", (event) => void (event.toolName === "bash" && seen.push(String(event.input.command)))),
 		]);
+		// The command blocks reading a FIFO until the test writes it (a loop polling a file is refused: wait.ts).
 		const [started, release] = [marker(), marker()];
-		const command = `touch '${started}'; until [ -e '${release}' ]; do sleep 0.05; done; printf x > mine.txt`;
+		assert.equal(spawnSync("mkfifo", [release]).status, 0);
+		const command = `touch '${started}'; read -r _ < '${release}'; printf x > mine.txt`;
 		respond(bash(command), fauxAssistantMessage("Done."));
 		const prompting = s.prompt(delegationMessage(spec, 1, "write mine"));
 		await until("the child's command runs", () => existsSync(started));
@@ -522,7 +526,7 @@ describe("shared checkouts", () => {
 		mkdirSync(repoFile("src/app/[id]/_components"), { recursive: true });
 		writeFileSync(repoFile("src/app/[id]/_components/RouteSelector.tsx"), "the parent's new file\n");
 		writeFileSync(repoFile("a.ts"), "the parent's edit\n");
-		writeFileSync(release, "");
+		writeFileSync(release, "go\n");
 		await prompting;
 		assert.equal(toolTexts(s)[0], "(no output)");
 		assert.deepEqual(seen, [command], "tool_call handlers see the command as written, without the harness's record line");

@@ -6,7 +6,7 @@
 // `env`, `sudo`), in an `&&` chain, a function, a `$(…)`, an `eval` or a literal `bash -c '…'`
 // script does.
 
-import { type Command, forEachChild, parse, type SyntaxNode } from "../../vendor/pi-lens/node_modules/unbash/dist/parser.js";
+import { type Command, forEachChild, parse, type SyntaxNode, type TestExpression } from "../../vendor/pi-lens/node_modules/unbash/dist/parser.js";
 import { clip } from "../background/jobs.ts";
 
 /** One command a command line runs: its name without a directory, its arguments after quote removal. */
@@ -62,6 +62,22 @@ export function unwrap(command: Command, text: string): RunCommand[] {
 	return found;
 }
 
+/** The words of a `[[ … ]]` expression in source order, operators included: `[[ ! -s out && $a == b ]]` → `!`, `-s`, `out`, `&&`, `$a`, `==`, `b`. */
+function testWords(expression: TestExpression): string[] {
+	switch (expression.type) {
+		case "TestUnary":
+			return [expression.operator, expression.operand.value];
+		case "TestBinary":
+			return [expression.left.value, expression.operator, expression.right.value];
+		case "TestLogical":
+			return expression.operands.flatMap((operand, i) => (i === 0 ? testWords(operand) : [expression.operator, ...testWords(operand)]));
+		case "TestNot":
+			return ["!", ...testWords(expression.operand)];
+		case "TestGroup":
+			return ["(", ...testWords(expression.expression), ")"];
+	}
+}
+
 /** The script a command runs as shell code, when it is literal text: `bash -c '…'` (also `-lc`, `-ec`), `eval …`. */
 export function scriptOf({ name, args }: RunCommand): string | undefined {
 	if (name === "eval") return args.join(" ");
@@ -73,17 +89,19 @@ export function scriptOf({ name, args }: RunCommand): string | undefined {
 /**
  * Every command `source` runs, wrappers and the commands they run included, in source order, each
  * with where it runs ({@link RunCommand.background}, {@link RunCommand.loop}); a script it runs
- * (`bash -c`, `eval`) runs where the command does.
+ * (`bash -c`, `eval`) runs where the command does. A `[[ … ]]` test counts as the command `[[`
+ * with its expression's words as arguments, like `[ … ]` does as `[`.
  */
 export function commandsIn(source: string, context: Context = {}): RunCommand[] {
 	const found: RunCommand[] = [];
 	const visit = (node: SyntaxNode, context: Context) => {
 		if ((node.type === "Statement" && node.background) || node.type === "Coproc") context = { ...context, background: true };
 		if (LOOPS.has(node.type)) context = { ...context, loop: node, loops: [...(context.loops ?? []), node] };
+		const where = { ...(context.background ? { background: true } : {}), ...(context.loop ? { loop: context.loop, loops: context.loops } : {}) };
+		if (node.type === "TestCommand") found.push({ name: "[[", args: testWords(node.expression), text: source.slice(node.pos, node.end), env: {}, ...where });
 		if (node.type === "Command") {
 			for (const command of unwrap(node, source.slice(node.pos, node.end))) {
-				const located = { ...command, ...(context.background ? { background: true } : {}), ...(context.loop ? { loop: context.loop, loops: context.loops } : {}) };
-				found.push(located);
+				found.push({ ...command, ...where });
 				const script = scriptOf(command);
 				if (script !== undefined) found.push(...commandsIn(script, context));
 			}
