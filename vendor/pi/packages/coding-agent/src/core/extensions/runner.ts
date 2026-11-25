@@ -406,7 +406,7 @@ export class ExtensionRunner {
 	private getSystemPromptOptionsFn: () => BuildSystemPromptOptions = () =>
 		normalizeBuildSystemPromptOptions({ cwd: this.cwd });
 	private executeToolFn: ExtensionContextActions["executeTool"];
-	private getCallableToolsFn: () => readonly AgentTool[] = () => [];
+	private getCallableToolsFn: (forModel: boolean) => readonly AgentTool[] = () => [];
 	/** Registered MCP servers already reported as unhandled. */
 	private readonly reportedMcpServers = new Set<string>();
 	private newSessionHandler: NewSessionHandler = async () => ({ cancelled: false });
@@ -1029,14 +1029,14 @@ export class ExtensionRunner {
 	 * Create the context for executing the tool call `toolCallId`: the extension context plus
 	 * `tools` and `executeTool()`. `signal` is the default signal of nested calls. The context
 	 * survives reloads (see toolCallRunner()), so calls running in the background across a reload
-	 * reach the reloaded tools.
+	 * reach the reloaded tools. `forModel`: the tool acts for the model (`ToolDefinition.actsForModel`).
 	 */
-	createToolContext(toolCallId: string, signal: AbortSignal | undefined): ExtensionToolContext {
+	createToolContext(toolCallId: string, signal: AbortSignal | undefined, forModel = false): ExtensionToolContext {
 		const resolve = () => this.toolCallRunner();
 		// The context is a fresh object, so adding properties does not affect other contexts.
 		return Object.defineProperties(this.createContextResolvingTo(resolve) as ExtensionToolContext, {
 			tools: {
-				get: () => resolve().getCallableToolsFn(),
+				get: () => resolve().getCallableToolsFn(forModel),
 			},
 			executeTool: {
 				value: async (name: string, args: unknown, options: ExecuteToolOptions = {}) => {
@@ -1051,7 +1051,13 @@ export class ExtensionRunner {
 							isError: true,
 						};
 					}
-					return runner.executeToolFn(toolCallId, name, args, { ...options, signal: options.signal ?? signal });
+					return runner.executeToolFn(
+						toolCallId,
+						name,
+						args,
+						{ ...options, signal: options.signal ?? signal },
+						forModel,
+					);
 				},
 			},
 		});

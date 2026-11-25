@@ -105,6 +105,8 @@ export interface NestedToolCallOptions {
 	signal?: AbortSignal;
 	/** Receives partial results of the nested tool, in addition to `tool_execution_update` events. */
 	onUpdate?: AgentToolUpdateCallback;
+	/** The caller acts for the model (`ToolDefinition.actsForModel`): the active `model-only` tools are callable too. */
+	forModel?: boolean;
 }
 
 /** `tool_execution_*` events of nested calls. */
@@ -129,8 +131,8 @@ export type NestedToolExecutionEvent =
 	  };
 
 export interface NestedToolCallHost {
-	/** Tools nested calls resolve against. */
-	getTools(): readonly AgentTool[];
+	/** Tools nested calls resolve against; `forModel`: for a caller that acts for the model. */
+	getTools(forModel: boolean): readonly AgentTool[];
 	/** Whether every nested call runs exclusively, as when the agent executes tool calls sequentially. */
 	isSequential(): boolean;
 	/** Run the call through the tool pipeline, with hooks that report `parentToolCallId`. */
@@ -139,6 +141,7 @@ export interface NestedToolCallHost {
 		parentToolCallId: string,
 		signal: AbortSignal | undefined,
 		onUpdate: (partialResult: AgentToolResult<unknown>) => Promise<void>,
+		forModel: boolean,
 	): Promise<AgentToolCallOutcome>;
 	emit(event: NestedToolExecutionEvent): Promise<void>;
 }
@@ -202,7 +205,8 @@ export class NestedToolCallRunner {
 		const exclusive =
 			!scope.holdsQueue &&
 			(this.host.isSequential() ||
-				this.host.getTools().find((tool) => tool.name === name)?.executionMode === "sequential");
+				this.host.getTools(options.forModel === true).find((tool) => tool.name === name)?.executionMode ===
+					"sequential");
 		let release: (() => void) | undefined;
 		if (exclusive) {
 			const previous = this.queueTail;
@@ -218,17 +222,23 @@ export class NestedToolCallRunner {
 		});
 		let outcome: AgentToolCallOutcome;
 		try {
-			outcome = await this.host.runToolCall(toolCall, callerId, options.signal, async (partialResult) => {
-				options.onUpdate?.(partialResult);
-				await this.host.emit({
-					type: "tool_execution_update",
-					toolCallId: toolCall.id,
-					toolName: name,
-					args: toolCall.arguments,
-					partialResult,
-					parentToolCallId: callerId,
-				});
-			});
+			outcome = await this.host.runToolCall(
+				toolCall,
+				callerId,
+				options.signal,
+				async (partialResult) => {
+					options.onUpdate?.(partialResult);
+					await this.host.emit({
+						type: "tool_execution_update",
+						toolCallId: toolCall.id,
+						toolName: name,
+						args: toolCall.arguments,
+						partialResult,
+						parentToolCallId: callerId,
+					});
+				},
+				options.forModel === true,
+			);
 		} finally {
 			this.scopes.delete(toolCall.id);
 			release?.();

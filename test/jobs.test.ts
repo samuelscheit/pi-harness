@@ -282,6 +282,22 @@ describe("every job is an item", () => {
 	});
 });
 
+describe("the `tool` command reaches every tool the model can call", () => {
+	test("model-only workflow is listed and runs through `tool workflow`; its script's tools still exclude it", async () => {
+		const x = await newSession();
+		const code = 'return await tools.workflow({ code: "return 1", budget: 0.1 }).then(() => "reached", (e) => `nested: ${e.message}`);';
+		model(bash(`tool --help | grep -c '^  workflow ' && tool workflow --budget 0.1 --code '${code}'`));
+		await x.s.prompt("go");
+		// The bash call may outlast the short detach limit of these tests: then its result arrives as the job's end.
+		const output = () => [...x.s.messages.flatMap((m) => (m.role === "toolResult" ? [textOf(m.content)] : [])), ...jobMessages(x.s)].find((text) => text.includes("Workflow "));
+		await until("its result", () => output() !== undefined);
+		const result = output()!;
+		assert.match(result, /(^|\n)1\n/, "listed by tool --help");
+		assert.match(result, /Workflow completed/);
+		assert.match(result, /\nnested: Tool workflow not found\n/, "the run's script does not reach workflow");
+	});
+});
+
 // t3 finalizes a delegated child once its last held item goes. Reported gone before the turn its end
 // woke had started, the child's previous turn ("Waiting for the e2e regression run (call toolu_…)")
 // was delivered to the parent as its result (workflow run 20261116-174918-b2d928, four children).

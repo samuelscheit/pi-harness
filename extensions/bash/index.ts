@@ -201,6 +201,8 @@ export default function bash(pi: ExtensionAPI, options: BashOptions = {}) {
 
 	pi.registerTool({
 		...builtin,
+		// `tool <name>` is the model calling a tool: it reaches every tool the model can call, `model-only` ones (workflow, note_improvement) included.
+		actsForModel: true,
 		description: `${builtin.description} ${REFUSED}`,
 		promptGuidelines: [
 			...(builtin.promptGuidelines ?? []),

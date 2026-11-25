@@ -565,8 +565,8 @@ export interface ToolRenderContext<TState = any, TArgs = any> extends Keybinding
  * `ctx.executeTool()`, as the `codemode` tool does.
  *
  * - `direct`: declared to the model while active, and callable while active.
- * - `model-only`: declared to the model while active, never callable. Use it for orchestrating or
- *   interactive tools.
+ * - `model-only`: declared to the model while active, never callable, except by tools that act for
+ *   the model ({@link ToolDefinition.actsForModel}). Use it for orchestrating or interactive tools.
  * - `codemode`: callable whenever registered. Not declared to the model unless explicitly
  *   activated. Codemode tools list it in their description.
  * - `deferred`: like `codemode`, but codemode tools do not list it; tool search can find it.
@@ -681,6 +681,13 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 	 * use it from their `tool_call` handler to finish registering those tools before the call runs.
 	 */
 	reachesTools?: (input: Record<string, unknown>) => "all" | readonly string[];
+
+	/**
+	 * The tool runs calls the model issues through it, such as a shell's `tool` command: its
+	 * `ctx.tools` and `ctx.executeTool()` reach every tool the model can call, the active
+	 * `model-only` tools included, besides the callable ones. Default: `false`.
+	 */
+	actsForModel?: boolean;
 
 	/** Hints about what the tool does, for example from an MCP server. */
 	annotations?: ToolAnnotations;
@@ -2475,15 +2482,16 @@ export interface ExtensionContextActions {
 	compact: (options?: CompactOptions) => void;
 	getSystemPrompt: () => string;
 	getSystemPromptOptions?: () => BuildSystemPromptOptions;
-	/** Backs `ExtensionToolContext.executeTool()`. Without it, nested calls fail. */
+	/** Backs `ExtensionToolContext.executeTool()`. Without it, nested calls fail. `forModel`: the caller acts for the model ({@link ToolDefinition.actsForModel}). */
 	executeTool?: (
 		callerId: string,
 		name: string,
 		args: unknown,
 		options: ExecuteToolOptions,
+		forModel: boolean,
 	) => Promise<AgentToolCallOutcome>;
 	/** Backs `ExtensionToolContext.tools`. */
-	getCallableTools?: () => readonly AgentTool[];
+	getCallableTools?: (forModel: boolean) => readonly AgentTool[];
 }
 
 /**

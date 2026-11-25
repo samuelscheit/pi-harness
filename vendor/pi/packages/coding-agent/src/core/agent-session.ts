@@ -921,11 +921,12 @@ export class AgentSession {
 		name: string,
 		args: unknown,
 		options: ExecuteToolOptions,
+		forModel: boolean,
 	): Promise<AgentToolCallOutcome> {
 		this._nestedToolCalls ??= new NestedToolCallRunner({
-			getTools: () => this._getCallableTools(),
+			getTools: (forModel) => this._getCallableTools(forModel),
 			isSequential: () => this.agent.toolExecution === "sequential",
-			runToolCall: (toolCall, parentId, signal, onUpdate) => {
+			runToolCall: (toolCall, parentId, signal, onUpdate, forModel) => {
 				const assistantMessage = this._findLastAssistantMessage();
 				if (!assistantMessage) {
 					return Promise.resolve({
@@ -935,7 +936,7 @@ export class AgentSession {
 					});
 				}
 				return runToolCall(toolCall, {
-					tools: this._getCallableTools(),
+					tools: this._getCallableTools(forModel),
 					assistantMessage,
 					context: { messages: this.agent.state.messages, tools: this.agent.state.tools },
 					beforeToolCall: (context) => this._beforeToolCall(context, parentId),
@@ -949,7 +950,7 @@ export class AgentSession {
 				this._emit(event);
 			},
 		});
-		return this._nestedToolCalls.execute(parentToolCallId, name, args, options);
+		return this._nestedToolCalls.execute(parentToolCallId, name, args, { ...options, forModel });
 	}
 
 	/** Whether `projection`, the current session projection, exceeds the compaction threshold of `model`. */
@@ -2027,12 +2028,17 @@ export class AgentSession {
 
 	/**
 	 * Tools callable through `ctx.executeTool()`: the active `direct` tools and every registered
-	 * `codemode` or `deferred` tool.
+	 * `codemode` or `deferred` tool; `forModel` (a caller that acts for the model, see
+	 * `ToolDefinition.actsForModel`): the active `model-only` tools too.
 	 */
-	private _getCallableTools(active: ReadonlySet<string> = new Set(this.getActiveToolNames())): AgentTool[] {
+	private _getCallableTools(
+		forModel = false,
+		active: ReadonlySet<string> = new Set(this.getActiveToolNames()),
+	): AgentTool[] {
 		return [...this._toolRegistry.values()].filter((tool) => {
 			const exposure = this._getToolExposure(tool.name);
-			return exposure === "codemode" || exposure === "deferred" || (exposure === "direct" && active.has(tool.name));
+			if (exposure === "codemode" || exposure === "deferred") return true;
+			return (exposure === "direct" || (forModel && exposure === "model-only")) && active.has(tool.name);
 		});
 	}
 
@@ -2061,7 +2067,7 @@ export class AgentSession {
 		if (hooks.length > 0) {
 			const loadout: ToolLoadout = {
 				declared: tools,
-				callable: this._getCallableTools(new Set(tools.map((tool) => tool.name))),
+				callable: this._getCallableTools(false, new Set(tools.map((tool) => tool.name))),
 				registered: [...this._toolRegistry.values()],
 				getExposure: (name) => this._getToolExposure(name),
 				getNamespace: (name) => this._toolDefinitions.get(name)?.definition.namespace,
@@ -4060,8 +4066,9 @@ export class AgentSession {
 				},
 				getSystemPrompt: () => this.systemPrompt,
 				getSystemPromptOptions: () => this._baseSystemPromptOptions,
-				executeTool: (callerId, name, args, options) => this._executeNestedToolCall(callerId, name, args, options),
-				getCallableTools: () => this._getCallableTools(),
+				executeTool: (callerId, name, args, options, forModel) =>
+					this._executeNestedToolCall(callerId, name, args, options, forModel),
+				getCallableTools: (forModel) => this._getCallableTools(forModel),
 			},
 			{
 				registerProvider: (name, config) => {

@@ -112,6 +112,68 @@ describe("AgentSession tool orchestration", () => {
 		expect(persisted?.type === "message" && persisted.message).toMatchObject({ nestedCalls: result.nestedCalls });
 	});
 
+	it("lets a tool that acts for the model reach its active model-only tools", async () => {
+		const seen: string[][] = [];
+		const harness = await createHarness({
+			initialActiveToolNames: [],
+			extensionFactories: [
+				orchestratorExtension,
+				(pi) => {
+					pi.registerTool({
+						name: "shell",
+						label: "shell",
+						description: "Runs the model's tools.",
+						parameters: Type.Object({ names: Type.Array(Type.String()) }),
+						actsForModel: true,
+						execute: async (_id, { names }, _signal, _onUpdate, ctx) => {
+							seen.push(ctx.tools.map((tool) => tool.name));
+							const outcomes = [];
+							for (const name of names)
+								outcomes.push(await ctx.executeTool(name, name === "echo" ? { text: "x" } : {}));
+							const text = outcomes
+								.map((outcome) => (outcome.result.content[0] as { text: string }).text)
+								.join(" | ");
+							return { content: [{ type: "text", text }], details: {} };
+						},
+					});
+					pi.registerTool({
+						name: "dormant",
+						label: "dormant",
+						description: "Model-only, never activated.",
+						parameters: Type.Object({}),
+						exposure: "model-only",
+						defaultActive: false,
+						execute: async () => ({ content: [{ type: "text", text: "dormant ran" }], details: {} }),
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		await harness.session.bindExtensions({});
+		expect(harness.session.getActiveToolNames()).toEqual(["echo", "run_tools", "shell"]);
+
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("shell", { names: ["run_tools", "helper", "dormant"] })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("go");
+
+		// The active model-only run_tools is reachable, the inactive one is not; codemode helpers stay reachable.
+		expect(seen[0]).toEqual(expect.arrayContaining(["echo", "helper", "run_tools", "shell"]));
+		expect(seen[0]).not.toContain("dormant");
+		const result = harness.session.messages.find(
+			(message): message is ToolResultMessage => message.role === "toolResult",
+		);
+		// run_tools itself does not act for the model: from it, run_tools stays unreachable.
+		expect(result?.content).toEqual([
+			{ type: "text", text: "helped | echo: hi | Tool run_tools not found | helped | Tool dormant not found" },
+		]);
+		// Without actsForModel, the callable set is unchanged.
+		expect(harness.session.getCallableToolNames()).toEqual(["echo", "helper", "shell"]);
+	});
+
 	it("registers codemode and tool_search inactive until they are named", async () => {
 		const extensionFactories = [createCodemodeExtension(), createToolSearchExtension()];
 		const plain = await createHarness({ extensionFactories });
