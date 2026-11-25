@@ -254,6 +254,22 @@
 //   (`delegatedTaskAwaitsWork`) and joins only a notification's run to the open follow-up, so work an
 //   earlier run started (the incident's review) and the parent's next message still need this.
 //   Spans the orchestrator (runtime layer chunk) and the MCP service.
+// - antigravity-deferred-mcp-tools, mcp-core-tools-listed, acp-mcp-exposure-headers,
+//   acp-mcp-bridge-headers (agy lists the T3 tools it needs, not all of them): T3 Nightly
+//   0.1.12-nightly.20261124 runs its own agy 1.5.16, which declares every t3-code tool to the model up
+//   front (`mcp_t3-code_<tool>`) within a per-session declaration limit and silently drops the largest
+//   schemas once the server's 89 tools (58.6 KB) exceed it: `delegate_task`, `schedule_task`,
+//   `t3_thread_launch`, `t3_project_update` and `html_render` vanished, and `call_mcp_tool` refuses a
+//   tool of that server it did not declare ("declaring permissions: … tool delegate_task is not
+//   enabled for server t3-code", 2026-11-25 orchestrator thread 54cfa081, 11 of 11 delegations since
+//   the update; 106 of 106 before). The Antigravity flavor now defers its MCP tools as Copilot's does
+//   (`t3-tool-exposure: deferred`: the direct tools plus what `tool_search` loaded) and names the
+//   tools agy always lists (`ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS`, sent as `t3-tool-exposure-core`).
+//   agy reaches t3 through the stdio `acp-mcp-bridge`, which sent only the authorization, so the
+//   bridge now forwards the headers t3 gives it in `T3_ACP_MCP_HEADERS`. agy re-reads `tools/list`
+//   after `notifications/tools/list_changed` but declares the new tools only from its next turn
+//   (checked against agy 1.5.16 with a stub MCP server), so the ACP fallback instructions say to call
+//   a tool loaded this turn through `acp-mcp-call`, which t3 never gates.
 //
 // Usage: node scripts/patch-t3.ts [path/to/T3 Code.app]   (default: T3 Code (Nightly))
 // Idempotent per patch: one already applied (its marker present) is skipped. The original archive
@@ -428,6 +444,50 @@ const ANTIGRAVITY_FLAVOR = "function makeAntigravityAcpAdapterFlavor(options) {"
 const ANTIGRAVITY_FLAVOR_FILE = "function makeAntigravityAcpAdapterFlavor(";
 /** Identifies the bundled file that holds t3's ACP adapter (`makeAcpAdapterV2`), patched or not. */
 const ACP_ADAPTER_FILE = 'fn("AcpAdapterV2.startTurn")';
+
+/** The t3-code tools agy always lists besides t3's direct ones (orchestrator_capabilities, delegate_task, task_status, tool_search): what its threads call most (2026-11-22..25 transcripts). */
+export const ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS = [
+	"task_cancel",
+	"t3_thread_read",
+	"t3_thread_send",
+	"t3_thread_list",
+	"t3_thread_wait",
+	"t3_pending_request",
+	"t3_environment_links",
+	"t3_project_list",
+	"t3_worktree_status",
+	"html_preview",
+	"html_render",
+	"request_secret",
+	"send_to_user",
+	"link_pull_request",
+	"pull_request_read",
+];
+
+/** The request headers that make t3's MCP server defer a client's tools: `deferMcpTools` is true, or the tools that client always lists. */
+export const MCP_EXPOSURE_HEADERS = String.raw`/** pi-harness (scripts/patch-t3.ts acp-mcp-exposure-headers): deferMcpTools is true, or the tools a deferring client always lists. */
+function piHarnessMcpExposureHeaders(deferMcpTools) {
+	if (deferMcpTools !== true && !Array.isArray(deferMcpTools)) return {};
+	return {
+		[MCP_TOOL_EXPOSURE_HEADER]: "deferred",
+		...Array.isArray(deferMcpTools) ? { "t3-tool-exposure-core": deferMcpTools.join(",") } : {}
+	};
+}
+`;
+
+/** The headers t3 gives its stdio MCP bridge (`T3_ACP_MCP_HEADERS`, a JSON object of strings); anything else is ignored. */
+export const BRIDGE_HEADERS = String.raw`/** pi-harness (scripts/patch-t3.ts acp-mcp-bridge-headers): the MCP request headers t3 gives this bridge, e.g. its tool exposure. */
+function piHarnessBridgeHeaders(value = process.env.T3_ACP_MCP_HEADERS) {
+	let headers;
+	try {
+		headers = JSON.parse(value ?? "{}");
+	} catch {
+		return {};
+	}
+	if (typeof headers !== "object" || headers === null || Array.isArray(headers)) return {};
+	return Object.fromEntries(Object.entries(headers).filter(([, header]) => typeof header === "string"));
+}
+`;
 
 /** In order: a later patch's anchors may contain an earlier one's result. */
 export const PATCHES: Patch[] = [
@@ -1863,6 +1923,70 @@ export const PATCHES: Patch[] = [
 			[
 				"if (!settledSoftInterrupt && (yield* promptStillRunsAfterHold(context))) yield* runtime.cancel;",
 				"if (!settledSoftInterrupt && !awaitingRetry && (yield* promptStillRunsAfterHold(context))) yield* runtime.cancel;",
+			],
+		],
+	},
+	{
+		name: "antigravity-deferred-mcp-tools",
+		file: ANTIGRAVITY_FLAVOR_FILE,
+		marker: "ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS",
+		edits: [
+			[
+				ANTIGRAVITY_FLAVOR,
+				`/** pi-harness (scripts/patch-t3.ts antigravity-deferred-mcp-tools): agy drops the largest tools past its declaration limit, so it lists these besides the direct ones and loads the rest with tool_search. */\nconst ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS = ${JSON.stringify(ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS)};\n${ANTIGRAVITY_FLAVOR}`,
+			],
+			[
+				"\t\tmcpOverHttp: true,\n\t\tsessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,",
+				"\t\tmcpOverHttp: true,\n\t\tdeferMcpTools: ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS,\n\t\tsessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,",
+			],
+		],
+	},
+	{
+		name: "mcp-core-tools-listed",
+		file: "const layerDeferredListing = visibility(",
+		marker: 'headers["t3-tool-exposure-core"]',
+		edits: [
+			[
+				"\t\treturn exposure.isListed(providerSessionId, target);",
+				'\t\treturn exposure.isListed(providerSessionId, target) || String(headers["t3-tool-exposure-core"] ?? "").split(",").includes(target);',
+			],
+		],
+	},
+	{
+		name: "acp-mcp-exposure-headers",
+		file: "function acpMcpContext(",
+		marker: "piHarnessMcpExposureHeaders",
+		edits: [
+			[
+				"function acpMcpContext(session, self, mcpOverHttp, deferMcpTools, callLauncher) {",
+				`${MCP_EXPOSURE_HEADERS}function acpMcpContext(session, self, mcpOverHttp, deferMcpTools, callLauncher) {\n\tconst exposureHeaders = piHarnessMcpExposureHeaders(deferMcpTools);`,
+			],
+			// The stdio bridge agy runs gets them in its environment.
+			[
+				'\t\t\t\t{\n\t\t\t\t\tname: "T3_ACP_MCP_AUTHORIZATION",\n\t\t\t\t\tvalue: session.authorizationHeader\n\t\t\t\t}\n\t\t\t]\n\t\t}],',
+				'\t\t\t\t{\n\t\t\t\t\tname: "T3_ACP_MCP_AUTHORIZATION",\n\t\t\t\t\tvalue: session.authorizationHeader\n\t\t\t\t},\n\t\t\t\t...Object.keys(exposureHeaders).length === 0 ? [] : [{\n\t\t\t\t\tname: "T3_ACP_MCP_HEADERS",\n\t\t\t\t\tvalue: JSON.stringify(exposureHeaders)\n\t\t\t\t}]\n\t\t\t]\n\t\t}],',
+			],
+			[
+				'}, ...deferMcpTools === true ? [{\n\t\t\t\tname: MCP_TOOL_EXPOSURE_HEADER,\n\t\t\t\tvalue: "deferred"\n\t\t\t}] : []]',
+				"}, ...Object.entries(exposureHeaders).map(([name, value]) => ({\n\t\t\t\tname,\n\t\t\t\tvalue\n\t\t\t}))]",
+			],
+			// agy declares the tools tool_search loads only from its next turn.
+			[
+				"const T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS = `ACP fallback: if the T3 tools are absent and",
+				"const T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS = `ACP fallback: if the T3 tools are absent, or \\`tool_search\\` loaded them this turn (you may see them only from your next turn), and",
+			],
+		],
+	},
+	{
+		name: "acp-mcp-bridge-headers",
+		file: 'fn("AcpMcpStdioBridge.forward")',
+		marker: "piHarnessBridgeHeaders",
+		edits: [
+			["function runAcpMcpStdioBridge(options) {", `${BRIDGE_HEADERS}function runAcpMcpStdioBridge(options) {`],
+			["\t\t\t\t\t\tauthorization: options.authorization,\n", "\t\t\t\t\t\t...options.headers,\n\t\t\t\t\t\tauthorization: options.authorization,\n"],
+			[
+				"\t\tawait runPromise(runAcpMcpStdioBridge({\n\t\t\tendpoint,\n\t\t\tauthorization,\n",
+				"\t\tawait runPromise(runAcpMcpStdioBridge({\n\t\t\tendpoint,\n\t\t\tauthorization,\n\t\t\theaders: piHarnessBridgeHeaders(),\n",
 			],
 		],
 	},
