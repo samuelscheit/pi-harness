@@ -451,6 +451,25 @@ describe("a foreground wait", () => {
 		assert.match(texts[2]!, /^started\n/);
 		assert.equal(jobsOf(s).size + sessionJobs(s.sessionManager.getSessionId()).leftovers.size, 1, "the background sleep runs as a job");
 	});
+
+	test("watching a running process is refused before anything runs; the same loop in a background job runs", async () => {
+		const s = await newSession();
+		const ran = marker();
+		const finished = marker();
+		respond(
+			bash(`touch '${ran}'; sleep 30 & p=$!; while kill -0 $p; do sleep 1; done`),
+			bash(`touch '${ran}' && tail -f /dev/null`),
+			bash(`p=$$; (while kill -0 $p 2>/dev/null && [ ! -e '${ran}' ]; do sleep 0.1; done; touch '${finished}') > /dev/null 2>&1 & echo started`),
+			fauxAssistantMessage("ok"),
+		);
+		await s.prompt("wait for the job");
+		const texts = toolTexts(s);
+		assert.ok(!existsSync(ran), "nothing of the refused commands ran");
+		assert.match(texts[0]!, /^Not run: this command watches a running process instead of waiting on it [^\n]*:\n- `kill -0 \$p`\n- `sleep 1`\n/);
+		assert.match(texts[0]!, /Its end wakes you with a message, also after your turn\./);
+		assert.match(texts[1]!, /^Not run: this command watches a running process [^\n]*:\n- `tail -f \/dev\/null`\n/);
+		assert.match(texts[2]!, /^started\n/);
+	});
 });
 
 describe("a publish gated on a filtered pipeline", () => {
@@ -744,7 +763,7 @@ describe("long commands move to the background", () => {
 		const s = await newSession();
 		let steered = "";
 		respond(
-			bash("echo waiting; tail -f /dev/null"),
+			bash("echo waiting; perl -e sleep"),
 			(context) => {
 				steered = JSON.stringify(context.messages.slice(-2));
 				const [job] = [...jobsOf(s).values()];
@@ -772,9 +791,9 @@ describe("long commands move to the background", () => {
 		// No command reaches the detach limit, however slow the machine: a message moves the first one
 		// to the background, so the second stays in the foreground until the abort.
 		const s = await newSession(FOREGROUND_MS);
-		// Long commands (not `sleep`, refused in the foreground: wait.ts) with arguments of their own, so no other test run's matches.
+		// Long commands (not `sleep` or `tail -f`, refused in the foreground: wait.ts) with arguments of their own, so no other test run's matches.
 		const id = `${process.pid}${Date.now() % 1000}`;
-		const [first, second] = [`tail -n 30${id} -f /dev/null`, `tail -n 31${id} -f /dev/null`];
+		const [first, second] = [`perl -e sleep 30${id}`, `perl -e sleep 31${id}`];
 		respond(bash(first), bash(second), fauxAssistantMessage("unused"));
 		const run = s.prompt("go");
 		// pgrep, not every command line from ps: those exceed spawnSync's output limit when many processes run.
@@ -798,11 +817,11 @@ describe("long commands move to the background", () => {
 
 	test("a command's own timeout still ends it in the background, and the report says so", async () => {
 		const s = await newSession();
-		respond(bash("echo started; tail -f /dev/null", 1.5), fauxAssistantMessage("In the background."), fauxAssistantMessage("It timed out."));
+		respond(bash("echo started; perl -e sleep", 1.5), fauxAssistantMessage("In the background."), fauxAssistantMessage("It timed out."));
 		await s.prompt("go");
 		await until("the wake run", settled(s, "It timed out."));
 		// The command itself, not the call's JSON with its timeout.
-		assert.match(jobMessages(s)[0]!, /^Your background `bash` call `echo started; tail -f \/dev\/null` \(call [^)]+\) failed after \d s:\n\nstarted\n+Command timed out after 1\.5 seconds$/);
+		assert.match(jobMessages(s)[0]!, /^Your background `bash` call `echo started; perl -e sleep` \(call [^)]+\) failed after \d s:\n\nstarted\n+Command timed out after 1\.5 seconds$/);
 	});
 
 	test("a command a script runs through ctx.executeTool stays in the foreground of the script: only the script moves", async () => {

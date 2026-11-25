@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { commandsIn, startsSubshellJobs } from "../extensions/bash/commands.ts";
-import { fastGhPolls, foregroundWaits, sleepSeconds, waitRefusal } from "../extensions/bash/wait.ts";
+import { fastGhPolls, foregroundWaits, PI_WAIT_HINT, processPolls, sleepSeconds, type WaitHint, waitRefusal } from "../extensions/bash/wait.ts";
 
 describe("refused: a foreground wait", () => {
 	for (const [command, waits] of [
@@ -223,4 +223,109 @@ describe("allowed: gh in loops", () => {
 	]) {
 		test(command, () => assert.equal(fastGhPolls(command).length, 0));
 	}
+});
+
+describe("refused: watching a running process in the foreground", () => {
+	for (const [command, watches] of [
+		// Liveness loops, whatever the sleep.
+		["while kill -0 $pid; do sleep 1; done", ["kill -0 $pid", "sleep 1"]],
+		["while kill -0 \"$PID\" 2>/dev/null; do sleep 0.5; done; cat land.log", ['kill -0 "$PID" 2>/dev/null', "sleep 0.5"]],
+		["while kill -s 0 123; do sleep 2; done", ["kill -s 0 123", "sleep 2"]],
+		["until ! ps -p 4242 > /dev/null; do sleep 5; done", ["ps -p 4242 > /dev/null", "sleep 5"]],
+		["while ps aux | grep -q '[l]and.py'; do sleep 3; done", ["ps aux", "sleep 3"]],
+		["while pgrep -f land.py >/dev/null; do sleep $n; done", ["pgrep -f land.py >/dev/null", "sleep $n"]],
+		["while pidof node; do sleep 1; done", ["pidof node", "sleep 1"]],
+		["while true; do kill -0 $p || break; sleep 2; done", ["kill -0 $p", "sleep 2"]],
+		["./land.py > land.log 2>&1 & p=$!; while kill -0 $p; do sleep 1; tail -1 land.log; done", ["kill -0 $p", "sleep 1"]],
+		["cd repo && while kill -0 1; do sleep 1; done && echo done", ["kill -0 1", "sleep 1"]],
+		["bash -c 'while kill -0 1; do sleep 1; done'", ["kill -0 1", "sleep 1"]],
+		["timeout 600 bash -c 'until ! pgrep land; do sleep 4; done'", ["pgrep land", "sleep 4"]],
+		// The process check in an inner loop, the sleep in the outer.
+		["while true; do for p in 1 2; do kill -0 $p; done; sleep 1; done", ["kill -0 $p", "sleep 1"]],
+		// Following a log, rerunning a command.
+		["tail -f land.log", ["tail -f land.log"]],
+		["tail -F land.log", ["tail -F land.log"]],
+		["tail -fn 20 land.log", ["tail -fn 20 land.log"]],
+		["tail -n 20 -f land.log | grep -m1 DONE", ["tail -n 20 -f land.log"]],
+		["tail --follow=name land.log", ["tail --follow=name land.log"]],
+		["timeout 300 tail -f land.log", ["timeout 300 tail -f land.log"]],
+		["watch -n 5 'gh run list'", ["watch -n 5 'gh run list'"]],
+		["watch ls", ["watch ls"]],
+	] as const) {
+		test(JSON.stringify(command), () => {
+			assert.deepEqual(processPolls(command), watches);
+			assert.match(waitRefusal(command)!, /^Not run: this command watches a running process instead of waiting on it/m);
+		});
+	}
+});
+
+describe("allowed: process checks and logs that do not watch", () => {
+	for (const command of [
+		"kill -0 $pid && echo alive",
+		"ps -p 4242; tail -20 land.log",
+		"pgrep -f land.py || ./land.py > land.log 2>&1 &",
+		"tail -n 50 land.log",
+		"tail -100 land.log | grep -i error",
+		"tail -c 200 out.bin",
+		"tail -- -f",
+		"./land.py > land.log 2>&1 & wait",
+		"wait $pid; echo $?",
+		// In a background job.
+		"(while kill -0 $pid; do sleep 5; done; echo finished > done.txt) &",
+		"tail -f land.log > copy.log 2>&1 &",
+		"nohup watch -n 60 date > w.log 2>&1 &",
+		// A loop with a process check but no sleep, or a sleep loop without one.
+		"for p in $(pgrep node); do kill -0 $p && echo $p; done",
+		"until curl -s localhost:3000; do sleep 1; done",
+		"for i in 1 2 3; do sleep 1; done; ps -p 1",
+		// Text, not commands.
+		"echo 'while kill -0 $p; do sleep 1; done'",
+		"git commit -m 'refuse tail -f and watch'",
+		"cat <<'EOF'\nwhile kill -0 1; do sleep 1; done\ntail -f x\nEOF",
+		"# watch -n 1 ls",
+		"npm run watch -- --help > /dev/null &",
+		"gh run watch 1 --exit-status > ci.log 2>&1 &",
+	]) {
+		test(JSON.stringify(command), () => {
+			assert.deepEqual(processPolls(command), []);
+			assert.equal(waitRefusal(command), undefined);
+		});
+	}
+});
+
+describe("edge cases across the refusals", () => {
+	for (const [command, refused] of [
+		["sleep 9", false],
+		["sleep 10", true],
+		["sleep 9 && sleep 1", true],
+		["sleep 4 && make && sleep 5", false],
+		["make && sleep 10 && make test", true],
+		["(sleep 60; gh run watch 1) &", false],
+		["(sleep 60; x) & echo next", false],
+		["(sleep 60; x)", true],
+		["echo 'sleep 60'", false],
+		['echo "sleep 60; gh run watch 1"', false],
+		["grep -rn 'sleep 600' .", false],
+		["git commit -m \"don't sleep 60\"", false],
+		["cat <<'EOF' > s.sh\nsleep 60\ngh run watch 1\nEOF", false],
+		["cat <<EOF\nsleep 60\nEOF", false],
+		["bash <<'EOF'\nsleep 60\nEOF", false],
+		["while true; do gh run view 1; sleep 1; done", true],
+		["for i in 1 2; do gh pr view 1; sleep 1; done", true],
+		["until gh run view 1 --exit-status; do sleep 1; done &", true],
+		["while true; do gh run view 1; sleep 60; done &", false],
+	] as const) {
+		test(JSON.stringify(command), () => assert.equal(waitRefusal(command) !== undefined, refused));
+	}
+});
+
+describe("hint", () => {
+	test("every refusal says what a background job does in the agent that runs it", () => {
+		const hint: WaitHint = { background: "HINT-SENTENCE." };
+		for (const command of ["sleep 30", "while true; do gh api x; sleep 5; done &", "tail -f x.log"]) {
+			assert.match(waitRefusal(command, hint)!, /HINT-SENTENCE\./);
+			assert.doesNotMatch(waitRefusal(command, hint)!, /wakes you with a message/);
+			assert.match(waitRefusal(command)!, new RegExp(PI_WAIT_HINT.background.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+		}
+	});
 });

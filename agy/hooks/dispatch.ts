@@ -12,6 +12,7 @@ import { setsidCommands } from "../../extensions/bash/detach.ts";
 import { refusalText } from "../../extensions/bash/commands.ts";
 import { gitRefusal } from "../../extensions/bash/git.ts";
 import { messageFileRefusal } from "../../extensions/bash/message.ts";
+import { type WaitHint, waitRefusal } from "../../extensions/bash/wait.ts";
 import { sectionText } from "../../extensions/goal/goal.ts";
 import { agyArms, armBodies, sharedConversationId } from "../experiments.ts";
 import { HARNESS_ROOT, RELEASE } from "../../extensions/lib/repository.ts";
@@ -168,6 +169,12 @@ function endPendingChanges(conversationId: string, dataDir: string): void {
 	saveOwnWrites(conversationId, files, dataDir);
 }
 
+/** What a background job does in Antigravity: it runs on beside the turn, its state readable with `command_status`. */
+const AGY_WAIT_HINT: WaitHint = {
+	background:
+		"It runs on while you continue; read its log (or `command_status`) once, when every independent step is done. If every remaining step depends on it, end your turn naming what you wait for, instead of sleeping or polling.",
+};
+
 function handlePreToolUse(payload: HookPayload, dataDir: string, now: number): Record<string, unknown> {
 	const conversationId = agyConversationId(payload.conversationId);
 	if (payload.toolCall && payload.toolCall.id === undefined) endPendingChanges(conversationId, dataDir);
@@ -202,7 +209,7 @@ function handlePreToolUse(payload: HookPayload, dataDir: string, now: number): R
 		return { decision: "allow" };
 	}
 
-	// 2. Shell command safety guards (git destructive commands, -F message files, setsid, own-writes commit guard).
+	// 2. Shell command safety guards (git destructive commands, -F message files, setsid, idle waits and polls, own-writes commit guard).
 	if (rawName === "run_command") {
 		const command = str(rawArgs.CommandLine) ?? str(rawArgs.command) ?? "";
 		const commandCwd = str(rawArgs.Cwd) ? resolve(cwd, str(rawArgs.Cwd)!) : cwd;
@@ -225,6 +232,9 @@ function handlePreToolUse(payload: HookPayload, dataDir: string, now: number): R
 					),
 				};
 			}
+
+			const waitDenied = waitRefusal(command, AGY_WAIT_HINT);
+			if (waitDenied) return { decision: "deny", reason: waitDenied };
 
 			const files = loadOwnWrites(conversationId, dataDir);
 			const commitDenied = commitRefusal(files, command, commandCwd);

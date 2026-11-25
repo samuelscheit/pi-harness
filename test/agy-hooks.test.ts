@@ -373,6 +373,49 @@ describe("agy lifecycle hooks", () => {
 		assert.match(String(setsid.reason), /setsid/i);
 	});
 
+	test("PreToolUse refuses idle waits and polls with Pi's rules and agy's background wording", () => {
+		const decide = (CommandLine: string) =>
+			handleHookEvent({ hookEventName: "PreToolUse", conversationId: "conv-wait", toolCall: { id: `w-${CommandLine}`, name: "run_command", args: { CommandLine, Cwd: repoDir } } }, { dataDir, harnessRoot: harnessDir });
+		for (const [command, reason] of [
+			["sleep 10", /^Not run: this command waits idly in the foreground[^\n]*:\n- `sleep 10`\n/],
+			["make && sleep 10 && make test", /- `sleep 10`/],
+			["sleep 9; sleep 1", /- `sleep 9`\n- `sleep 1`/],
+			["timeout 3000 gh run watch 1 --exit-status; gh run view 1", /- `timeout 3000 gh run watch 1 --exit-status`/],
+			["gh pr checks 12 --watch", /- `gh pr checks 12 --watch`/],
+			["while true; do gh run view 1; sleep 1; done", /polls GitHub in a loop that sleeps under 60s per iteration/],
+			["(while ! gh run view 1 --exit-status; do sleep 9; done) > ci.log 2>&1 &", /polls GitHub/],
+			// The agy incidents: polling a land.py job, following its log.
+			["while kill -0 4242; do sleep 30; done; tail land.log", /watches a running process[^\n]*:\n- `kill -0 4242`\n- `sleep 30`\n/],
+			["until ! ps -p 4242 > /dev/null; do sleep 5; done", /- `ps -p 4242 > \/dev\/null`/],
+			["tail -f land.log", /- `tail -f land\.log`/],
+			["watch -n 60 'ps aux | grep land.py'", /- `watch -n 60 'ps aux \| grep land\.py'`/],
+			["bash -c 'while pgrep -f land.py; do sleep 2; done'", /- `pgrep -f land\.py`/],
+		] as const) {
+			const result = decide(command);
+			assert.equal(result.decision, "deny", command);
+			assert.match(String(result.reason), reason, command);
+			assert.match(String(result.reason), /`command_status`/, "agy's background wording");
+			assert.doesNotMatch(String(result.reason), /wakes you with a message/, "not Pi's background wording");
+		}
+		for (const command of [
+			"sleep 9",
+			"sleep 4 && make && sleep 5",
+			"(sleep 60; ./land.py) > land.log 2>&1 &",
+			"./land.py > land.log 2>&1 &",
+			"(while kill -0 4242; do sleep 5; done; touch done) &",
+			"gh run watch 1 --exit-status > ci.log 2>&1 &",
+			"until curl -s localhost:3000; do sleep 1; done",
+			"while true; do gh run view 1; sleep 60; done > poll.log 2>&1 &",
+			"echo 'sleep 60; tail -f x; while kill -0 1; do sleep 1; done'",
+			"git log --grep='sleep 600'",
+			"cat <<'EOF' > wait.sh\nsleep 60\ntail -f log\nEOF",
+			"tail -n 40 land.log",
+			"kill -0 4242 && echo alive",
+		]) {
+			assert.equal(decide(command).decision, "allow", command);
+		}
+	});
+
 	test("PreToolUse + PostToolUse enforce own-writes commit scoping", () => {
 		initGitRepo(repoDir);
 		const conv = "conv-own-writes";
