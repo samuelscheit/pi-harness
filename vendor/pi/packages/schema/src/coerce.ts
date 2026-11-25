@@ -7,9 +7,11 @@
 // 2. Conversion rules ported from TypeBox 1.3.27's Value.Convert (MIT), keyed on JSON Schema structure (`$ref`, `const`,
 //    `enum`, `anyOf`/`oneOf`, `allOf`, `type`, `items`/`prefixItems`, `properties`/`patternProperties`) instead of
 //    TypeBox's kind marks: `null` becomes "null" for a string, `"3.5"` becomes 3 for an integer, a single value becomes
-//    a one-item array, and a union takes the first branch whose conversion passes.
+//    a one-item array, and a union takes the first branch whose conversion passes. Beyond TypeBox, a string holding
+//    JSON for an object or array schema is parsed (models often send a nested object or array JSON-encoded), and the
+//    parsed value is then converted like any other.
 // 3. Primitive coercion by `type` (also type arrays), as in Ajv's `coerceTypes`: what pass 2 left, for example a type
-//    array `["integer", "null"]`, or `""` for `null`.
+//    array `["integer", "null"]`, `""` for `null`, or a JSON-encoded object for `["object", "null"]`.
 // A value that cannot be coerced is left as it is; the check then reports it.
 //
 // Every pass is copy-on-write: an object or array is copied only when one of its members changes, so an unchanged
@@ -211,18 +213,29 @@ export class Coercer {
 			case "undefined":
 				return orValue(tryUndefined(value), value);
 			case "array":
-				return this.convertArray(node, b, value);
+				return this.convertArray(node, b, this.decoded(node, b, value, "array"));
 			case "object":
-				return this.convertObject(node, b, value);
+				return this.convertObject(node, b, this.decoded(node, b, value, "object"));
 			case undefined:
 				if (node.properties !== undefined || node.patternProperties !== undefined) {
-					return this.convertObject(node, b, value);
+					return this.convertObject(node, b, this.decoded(node, b, value, "object"));
 				}
-				if (node.items !== undefined || node.prefixItems !== undefined) return this.convertArray(node, b, value);
+				if (node.items !== undefined || node.prefixItems !== undefined) {
+					return this.convertArray(node, b, this.decoded(node, b, value, "array"));
+				}
 				return value;
 			default:
 				return value;
 		}
+	}
+
+	/**
+	 * `value` parsed when it is a string holding a JSON `type` (pass 1 never saw inside it, so its optional nulls are
+	 * dropped here); else `value` itself.
+	 */
+	private decoded(node: SchemaObject, base: string, value: unknown, type: "object" | "array"): unknown {
+		const parsed = parseJsonContainer(value, type);
+		return parsed === undefined ? value : this.dropOptionalNulls(parsed.value, node, base);
 	}
 
 	/** An enum is a union of its values: a member stays, else the first value the input converts to. */
@@ -239,11 +252,21 @@ export class Coercer {
 	 * A value one branch accepts stays; else the first branch's conversion that the whole union accepts. Branches are
 	 * converted in order and only until one is accepted, so a later recursive branch is not entered needlessly. A node
 	 * that also declares members (plain JSON Schema; TypeBox's never do) converts them into each candidate before it is
-	 * checked, so a branch is not discarded for a sibling property that is converted after it.
+	 * checked, so a branch is not discarded for a sibling property that is converted after it. A string holding a JSON
+	 * object or array is tried parsed first, so a branch that would wrap the string into an array does not win over the
+	 * object or array it encodes.
 	 */
 	private convertUnion(node: SchemaObject, branches: readonly unknown[], base: string, value: unknown): unknown {
 		if (branches.some((branch) => this.passes(branch, base, value) === true))
 			return this.convertMembers(node, base, value);
+		const parsed = parseJsonContainer(value, "object") ?? parseJsonContainer(value, "array");
+		if (parsed !== undefined) {
+			for (const branch of branches) {
+				const decoded = this.dropOptionalNulls(parsed.value, branch, base);
+				const candidate = this.convertMembers(node, base, this.convert(branch, base, decoded));
+				if (this.passes(node, base, candidate) === true) return candidate;
+			}
+		}
 		for (const branch of branches) {
 			const candidate = this.convertMembers(node, base, this.convert(branch, base, value));
 			if (this.passes(node, base, candidate) === true) return candidate;
@@ -518,6 +541,20 @@ function tryNull(value: unknown): Converted<null> {
 		: undefined;
 }
 
+/** The object or array a string holds as JSON (surrounding whitespace allowed); undefined for anything else. */
+function parseJsonContainer(value: unknown, type: "object" | "array"): Converted<unknown> {
+	if (typeof value !== "string") return undefined;
+	const text = value.trim();
+	if (!text.startsWith(type === "object" ? "{" : "[")) return undefined;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		return undefined;
+	}
+	return (type === "object" ? isPlainObject(parsed) : Array.isArray(parsed)) ? { value: parsed } : undefined;
+}
+
 function isFiniteNumber(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value);
 }
@@ -580,6 +617,9 @@ function coercePrimitive(value: unknown, type: string): unknown {
 			return value;
 		case "null":
 			return value === "" || value === 0 || value === false ? null : value;
+		case "object":
+		case "array":
+			return orValue(parseJsonContainer(value, type), value);
 		default:
 			return value;
 	}

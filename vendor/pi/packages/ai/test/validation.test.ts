@@ -192,6 +192,38 @@ describe("validateToolArguments", () => {
 		expect(validateToolArguments(tool, toolCall)).toEqual({ value: null });
 	});
 
+	// An MCP tool's free-form object parameter (T3's t3_pending_request `answers: { type: "object" }`): the model
+	// sent it JSON-encoded, and validation failed with "expected object, got string".
+	it("parses an object or array parameter the model sent as a JSON string", () => {
+		const tool: Tool = {
+			name: "respond",
+			description: "Respond",
+			parameters: {
+				type: "object",
+				properties: {
+					action: { type: "string", enum: ["list", "respond"] },
+					answers: { type: "object" },
+					ids: { type: "array", items: { type: "integer" } },
+				},
+				required: ["action"],
+			} as Tool["parameters"],
+		};
+		const toolCall: ToolCall = {
+			type: "toolCall",
+			id: "tool-1",
+			name: "respond",
+			arguments: { action: "respond", answers: '{"q1": "Continue", "q2": ["a", "b"]}', ids: '["1", 2]' },
+		};
+		expect(validateToolArguments(tool, toolCall)).toEqual({
+			action: "respond",
+			answers: { q1: "Continue", q2: ["a", "b"] },
+			ids: [1, 2],
+		});
+		expect(() =>
+			validateToolArguments(tool, { ...toolCall, arguments: { action: "respond", answers: "Continue" } }),
+		).toThrow("  - answers: expected object, got string");
+	});
+
 	it("rejects invalid coercions for serialized plain JSON schemas", () => {
 		const failingCases: Array<{
 			schema: Tool["parameters"];

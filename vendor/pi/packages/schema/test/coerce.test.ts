@@ -311,6 +311,83 @@ describe("pass 3: primitive coercion by type", () => {
 	});
 });
 
+describe("JSON-encoded objects and arrays", () => {
+	it("parses a string holding a JSON object for a free-form object schema", () => {
+		expect(coerceValue({ type: "object" }, '{"q1": "Continue", "n": [1]}')).toEqual({ q1: "Continue", n: [1] });
+		expect(coerceValue({ type: "object" }, '  {"a": 1}\n')).toEqual({ a: 1 });
+		expect(coerceValue({ type: "object", additionalProperties: true }, "{}")).toEqual({});
+	});
+
+	it("converts the parsed members by the schema, also nested and through records", () => {
+		const record = {
+			type: "object",
+			additionalProperties: { type: "object", properties: { n: { type: "integer" } } },
+		};
+		expect(coerceValue(record, '{"a": {"n": "3"}, "b": "{\\"n\\": \\"4.5\\"}"}')).toEqual({
+			a: { n: 3 },
+			b: { n: 4 },
+		});
+		const nested = obj({ outer: obj({ inner: obj({ flag: { type: "boolean" } }) }) });
+		expect(coerce(nested, { outer: '{"inner": "{\\"flag\\": \\"true\\"}"}' })).toEqual({
+			outer: { inner: { flag: true } },
+		});
+		expect(coerceValue({ properties: { n: { type: "number" } } }, '{"n": "1"}')).toEqual({ n: 1 });
+	});
+
+	it("drops optional nulls inside the parsed object", () => {
+		expect(coerce(obj({ o: obj({ a: opt(str()), b: str() }) }), { o: '{"a": null, "b": "x"}' })).toEqual({
+			o: { b: "x" },
+		});
+	});
+
+	it("parses a string holding a JSON array instead of wrapping it", () => {
+		expect(coerceValue(arr(num()), '["1", 2]')).toEqual([1, 2]);
+		expect(coerceValue(arr(str()), '["a", "b"]')).toEqual(["a", "b"]);
+		expect(coerceValue(arr(obj({ id: int() })), '[{"id": "1"}, "{\\"id\\": 2}"]')).toEqual([{ id: 1 }, { id: 2 }]);
+		expect(coerceValue({ items: { type: "number" } }, "[1]")).toEqual([1]);
+		expect(coerceValue(tuple([num(), { type: "boolean" }]), '["1", "true"]')).toEqual([1, true]);
+	});
+
+	it("parses for a union branch or a type array that is an object or array", () => {
+		expect(coerceValue(nullable(obj({ a: num() })), '{"a": "1"}')).toEqual({ a: 1 });
+		expect(coerceValue({ type: ["object", "null"], properties: { a: { type: "number" } } }, '{"a": "1"}')).toEqual({
+			a: 1,
+		});
+		expect(coerceValue({ type: ["array", "null"], items: { type: "integer" } }, '["7"]')).toEqual([7]);
+		expect(
+			coerceValue({ anyOf: [{ type: "array", items: { type: "string" } }, { type: "object" }] }, '{"k": 1}'),
+		).toEqual({ k: 1 });
+	});
+
+	it("parses the root arguments when they arrive as a JSON string", () => {
+		expect(coerce(obj({ n: num() }), '{"n": "5"}')).toEqual({ n: 5 });
+	});
+
+	it("leaves a string a schema also accepts as a string", () => {
+		expect(coerceValue({ type: ["string", "object"] }, '{"a": 1}')).toBe('{"a": 1}');
+		expect(coerceValue({ anyOf: [{ type: "string" }, { type: "object" }] }, '{"a": 1}')).toBe('{"a": 1}');
+		expect(coerceValue(str(), '{"a": 1}')).toBe('{"a": 1}');
+	});
+
+	it("leaves strings that hold no JSON of the schema's type, so the check reports them", () => {
+		const validator = compile({ type: "object", properties: { value: { type: "object" } } }, { coerce: true });
+		for (const input of ["Continue", "{oops", '{"a": 1} trailing', "[1, 2]", "null", '"{}"', "42", ""]) {
+			const coerced = validator.coerce({ value: input });
+			expect(coerced).toEqual({ value: input });
+			expect(validator.check(coerced)).toBe(false);
+		}
+		expect(coerceValue(arr(str()), '{"a": 1}')).toEqual(['{"a": 1}']);
+		expect(coerceValue(arr(str()), "[oops")).toEqual(["[oops"]);
+		expect(coerceValue(tuple([num()]), '{"0": 1}')).toBe('{"0": 1}');
+	});
+
+	it("never modifies the input", () => {
+		const input = { o: '{"a": "1"}' };
+		expect(coerce(obj({ o: obj({ a: num() }) }), input)).toEqual({ o: { a: 1 } });
+		expect(input).toEqual({ o: '{"a": "1"}' });
+	});
+});
+
 describe("where the passes conflict, the conversion rules win", () => {
 	it("turns null into 'null' for a required string (pass 3 alone would give '')", () => {
 		expect(coerceValue({ type: "string" }, null)).toBe("null");

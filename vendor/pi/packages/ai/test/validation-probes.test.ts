@@ -530,7 +530,7 @@ const expected: Record<string, string> = {
 	'mcp-type-integer-float-0 {"n":1.5}': 'ok {"n":1}',
 	'mcp-format-unknown {"s":"xx"}': 'ok {"s":"xx"}',
 	'mcp-required-null-string {"q":null}': 'ok {"q":"null"}',
-	'mcp-array-json-string {"p":"[\\"a\\",\\"b\\"]"}': 'ok {"p":["[\\"a\\",\\"b\\"]"]}',
+	'mcp-array-json-string {"p":"[\\"a\\",\\"b\\"]"}': 'ok {"p":["a","b"]}',
 	'mcp-integer-float {"n":3.7}': 'ok {"n":3}',
 	'mcp-integer-float {"n":"3.7"}': 'ok {"n":3}',
 	'mcp-empty-schema {"a":1}': 'ok {"a":1}',
