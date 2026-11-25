@@ -231,7 +231,7 @@ describe("texts", () => {
 	test("the note on processes programs left names each one and how to stop it", () => {
 		assert.equal(
 			untrackedText([{ pid: 7, command: "git fsmonitor--daemon run --detach" }]),
-			"Left running by programs this command ran, not by its own `&` jobs, so not tracked (their end is not reported, and they outlive the session):\n- pid 7: `git fsmonitor--daemon run --detach`\nStop one with `kill <pid>` if it is not wanted.",
+			"Left running by programs this command ran, not by its own `&` jobs, so not tracked: nothing tells you when they end, so never end your turn waiting for one, and they outlive the session:\n- pid 7: `git fsmonitor--daemon run --detach`\nTo be told when a program's work ends, run that program itself with `&` (`program > log 2>&1 &`). Stop one with `kill <pid>` if it is not wanted.",
 		);
 	});
 });

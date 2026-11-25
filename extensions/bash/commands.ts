@@ -94,6 +94,30 @@ export function commandsIn(source: string, context: Context = {}): RunCommand[] 
 	return found;
 }
 
+/** Nodes whose commands run in a subshell of the shell that runs them. */
+const SUBSHELLS = new Set(["Subshell", "CommandExpansion", "ProcessSubstitution"]);
+
+/**
+ * Whether `source` starts `&` jobs (or a coproc) in a subshell of its own shell: in `( … & )`, a
+ * `$( … & )`, a `<( … & )` or an element of a pipeline. Such a job is the subshell's, so the shell's
+ * job table (`jobs -l`) never lists it, although the command as written started it. A literal
+ * `bash -c '… &'` is another shell, a program like a script, and does not count.
+ */
+export function startsSubshellJobs(source: string): boolean {
+	let found = false;
+	const visit = (node: SyntaxNode, nested: boolean) => {
+		if (found) return;
+		if (nested && ((node.type === "Statement" && node.background) || node.type === "Coproc")) {
+			found = true;
+			return;
+		}
+		const inner = nested || SUBSHELLS.has(node.type) || (node.type === "Pipeline" && node.commands.length > 1);
+		forEachChild(node, (child) => visit(child, inner));
+	};
+	visit(parse(source), false);
+	return found;
+}
+
 /** A `git` command: the directories its `-C` options name (each relative to the one before), its subcommand and that one's arguments. */
 export interface GitCommand {
 	dirs: string[];

@@ -21,6 +21,12 @@
 // background work forever (a thread "waiting" 2 h 20 min on git's fsmonitor). They are named once
 // in the call's result, not tracked, and not stopped with the session. Without a record of the
 // shell's jobs (the command replaced the shell with `exec`), every process left counts as a job.
+// So does every process a command left that starts jobs in its subshells (`( cmd & )`,
+// commands.ts `startsSubshellJobs`): a subshell's jobs are not in the shell's job table, and
+// once the subshell exited they look the same as a program's. Named as untracked, such a job
+// (`(ci.sh > log 2>&1 &)`, 2026-11-24) woke no one: a delegated child ended its turn "Waiting on
+// the probe run (pid 75477)", its run was delivered to the parent with that as its result, and
+// the work stood still until the parent sent it a message.
 // A process outside the group (`setsid`, a daemon that forks into its own session) is not seen:
 // `setsid` is refused (detach.ts).
 //
@@ -124,9 +130,9 @@ type Skipped = Pick<ReadonlySet<string>, "has">;
 /** The note a call's result gets when programs it ran left processes running. */
 export function untrackedText(processes: readonly Untracked[]): string {
 	return [
-		`Left running by programs this command ran, not by its own \`&\` jobs, so not tracked (their end is not reported, and they outlive the session):`,
+		`Left running by programs this command ran, not by its own \`&\` jobs, so not tracked: nothing tells you when they end, so never end your turn waiting for one, and they outlive the session:`,
 		...list(processes),
-		"Stop one with `kill <pid>` if it is not wanted.",
+		"To be told when a program's work ends, run that program itself with `&` (`program > log 2>&1 &`). Stop one with `kill <pid>` if it is not wanted.",
 	].join("\n");
 }
 

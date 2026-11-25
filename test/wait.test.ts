@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { commandsIn } from "../extensions/bash/commands.ts";
+import { commandsIn, startsSubshellJobs } from "../extensions/bash/commands.ts";
 import { fastGhPolls, foregroundWaits, sleepSeconds, waitRefusal } from "../extensions/bash/wait.ts";
 
 describe("refused: a foreground wait", () => {
@@ -142,6 +142,13 @@ describe("where commands run", () => {
 			i: [true, undefined],
 			j: [false, "For"],
 		});
+	});
+
+	test("jobs started in a subshell of the command's shell, which its job table does not list", () => {
+		const subshell = ["(ci.sh > log 2>&1 &)", "( a & ) ; echo started", "x=$(sleep 1 & echo $!)", "cat <(sleep 1 &)", "{ sleep 1 & } | cat", "(a && b &)", "if true; then (a &); fi", "( ( a & ) )", "(coproc x)", "cd d && (bun run e2e > e2e.log 2>&1; echo $? > done) &\n(sleep 9 &)"];
+		const shell = ["sleep 1 &", "( sleep 1 ) &", "a | b &", "{ sleep 1 & }", "f() { a & }; f", "bash -c 'sleep 1 &'", 'echo "(a &)"', "echo $( (a) )", "( a; b ) & wait", "(a; b)", "a | b", "", "(((", "echo 'unterminated"];
+		for (const command of subshell) assert.equal(startsSubshellJobs(command), true, command);
+		for (const command of shell) assert.equal(startsSubshellJobs(command), false, command);
 	});
 });
 

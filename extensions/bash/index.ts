@@ -47,6 +47,7 @@ import { sessionJobs, setProcessGroupOf } from "../background/jobs.ts";
 import { shellQuote as quote } from "../lib/process.ts";
 import { clientCommand, openBridge, TOOL_GUIDELINE, toolBinDir, withImages } from "./bridge.ts";
 import { ungatedRefusal } from "./checks.ts";
+import { startsSubshellJobs } from "./commands.ts";
 import { changeEnds, changeStarts, commitRefusal, dropSessionFiles, sessionFiles, toolPath } from "./commit.ts";
 import { refusal, setsidCommands, systemGuideline } from "./detach.ts";
 import { gateRefusal } from "./gate.ts";
@@ -181,7 +182,9 @@ export default function bash(pi: ExtensionAPI, options: BashOptions = {}) {
 
 	/**
 	 * The call has ended: adopt the jobs it left running in its process group, its shell's and
-	 * `tool` commands (and forget the group's files). The other processes left are `untracked`.
+	 * `tool` commands (and forget the group's files). The other processes left are `untracked`. A
+	 * command that starts jobs in its subshells (`( cmd & )`) leaves no complete record of its jobs,
+	 * so, as after an `exec`, every process it left counts as a job.
 	 */
 	const leave = async (sessionId: string, callId: string, command: string) => {
 		const file = groupFile(sessionId, callId);
@@ -189,7 +192,8 @@ export default function bash(pi: ExtensionAPI, options: BashOptions = {}) {
 		const shellJobs = readJobs(jobsFile(file));
 		rmSync(file, { force: true });
 		rmSync(jobsFile(file), { force: true });
-		const isJob = (pid: number, line: string) => shellJobs === undefined || shellJobs.has(pid) || clientCommand(line) !== undefined;
+		const recorded = shellJobs !== undefined && !startsSubshellJobs(command);
+		const isJob = (pid: number, line: string) => !recorded || shellJobs.has(pid) || clientCommand(line) !== undefined;
 		const none = { left: [], untracked: [] as Untracked[] };
 		const adopted = pgid === undefined ? none : await adoptLeftovers(sessionJobs(sessionId), pgid, { startedBy: command, callId }, ps, pollMs, isJob).catch(() => none);
 		return { pgid, ...adopted };
@@ -203,7 +207,7 @@ export default function bash(pi: ExtensionAPI, options: BashOptions = {}) {
 			systemGuideline(),
 			TOOL_GUIDELINE,
 			BACKGROUND_GUIDELINE(options.detachAfterMs ?? DETACH_AFTER_MS),
-			"Jobs a command starts with `&` (a server for a test, parallel jobs) may keep running after it: the tool tracks each one and its end reaches you as a new message. Redirect their output to a file (`./server > server.log 2>&1 &`): output to the tool's pipe is lost once the command returns. Processes that programs start on their own (a daemon such as git's fsmonitor, the `&` jobs of a script or `bash -c`) are named in the result but not tracked: to be told when a script's job ends, run the script itself with `&`. `setsid` is refused.",
+			"Jobs a command starts with `&` (a server for a test, parallel jobs) may keep running after it: the tool tracks each one and its end reaches you as a new message. Redirect their output to a file (`./server > server.log 2>&1 &`): output to the tool's pipe is lost once the command returns. Jobs started in a subshell (`( cmd & )`) are tracked too. Processes that programs start on their own (a daemon such as git's fsmonitor, the `&` jobs of a script or `bash -c`) are named in the result but not tracked: nothing tells you when they end, so never end your turn waiting for one; to be told when a script's job ends, run the script itself with `&`. `setsid` is refused.",
 			SHARED_CHECKOUT_GUIDELINE,
 		],
 		// Run the built-in call after the record line, with `tool` on its PATH, and adopt what it left; the result (or error) names the leftovers.

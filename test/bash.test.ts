@@ -309,7 +309,9 @@ describe("processes programs leave running", () => {
 		await s.prompt("go");
 		const [text] = toolTexts(s);
 		assert.match(text!, /^started\n\n\nStill running in the background, left by this command \(1 process\):\n- pid \d+: `sleep 0\.4`\n/);
-		const daemon = Number(/\n\nLeft running by programs this command ran, not by its own `&` jobs, so not tracked \(their end is not reported, and they outlive the session\):\n- pid (\d+): `sleep 30`\nStop one with `kill <pid>` if it is not wanted\.$/.exec(text!)?.[1]);
+		const daemon = Number(
+			/\n\nLeft running by programs this command ran, not by its own `&` jobs, so not tracked: nothing tells you when they end, so never end your turn waiting for one, and they outlive the session:\n- pid (\d+): `sleep 30`\nTo be told when a program's work ends, run that program itself with `&` \(`program > log 2>&1 &`\)\. Stop one with `kill <pid>` if it is not wanted\.$/.exec(text!)?.[1],
+		);
 		assert.ok(daemon > 0, text);
 		try {
 			assert.deepEqual([...leftoversOf(s).values()].map((l) => l.command), ["sleep 0.4"]);
@@ -323,6 +325,57 @@ describe("processes programs leave running", () => {
 			assert.ok(alive(daemon), "not stopped with the session");
 		} finally {
 			kill(daemon);
+		}
+	});
+
+	test("a job started in a subshell (`( cmd & )`) is tracked and its end wakes the session; a delegated child's run waits for it (2026-11-24: untracked, the child's run ended with 'Waiting on the probe run (pid 75477)')", async () => {
+		const delegations = join(dir, "delegations");
+		const spec = { id: "d-subshell" };
+		writeSpec(delegations, spec);
+		const s = await newSession(DETACH_MS, [(pi) => void delegatedChild(pi, delegations)]);
+		const work = workEvents(s);
+		let ran = false;
+		respond(
+			bash("(sleep 0.6 > /dev/null 2>&1 &); echo started"),
+			() => {
+				ran = true;
+				return fauxAssistantMessage("Waiting on the probe run.");
+			},
+			fauxAssistantMessage("The probe ended: done."),
+		);
+		await s.prompt(delegationMessage(spec, 1, "probe"));
+		const [text] = toolTexts(s);
+		assert.match(text!, /^started\n\n\nStill running in the background, left by this command \(1 process\):\n- pid \d+: `sleep 0\.6`\n/);
+		assert.doesNotMatch(text!, /not tracked/);
+		assert.ok(ran);
+		assert.deepEqual(readState(delegations, spec.id), { ...readState(delegations, spec.id), run: 1, done: false, waiting: ["process: sleep 0.6"], text: "Waiting on the probe run." }, "the run waits for the job");
+		await until("the job's end", () => jobMessages(s).length === 1 && settled(s, "The probe ended: done.")());
+		assert.match(jobMessages(s)[0]!, /`sleep 0\.6` ended/);
+		await until("the woken turn's report", () => readState(delegations, spec.id)?.done === true);
+		const state = readState(delegations, spec.id)!;
+		assert.deepEqual([state.run, state.text, state.waiting], [1, "The probe ended: done.", undefined], "the run ends with the woken turn");
+		assert.deepEqual(work, [1, 0]);
+	});
+
+	test("a command that starts a subshell job counts every process it left as a job, but never a helper daemon", async () => {
+		const repo = join(dir, "repo", "fsmonitor-subshell");
+		mkdirSync(repo);
+		execFileSync("git", ["-C", repo, "init", "-q"]);
+		const s = await newSession();
+		respond(
+			bash("cd fsmonitor-subshell && git -c core.fsmonitor=true status --short; bash -c 'sleep 0.4 > /dev/null 2>&1 &'; (sleep 0.3 > /dev/null 2>&1 &); echo started"),
+			fauxAssistantMessage("Started."),
+			fauxAssistantMessage("One ended."),
+			fauxAssistantMessage("Both ended."),
+		);
+		try {
+			await s.prompt("go");
+			const [text] = toolTexts(s);
+			assert.match(text!, /^started\n\n\nStill running in the background, left by this command \(2 processes\):\n- pid \d+: `sleep 0\.\d`\n- pid \d+: `sleep 0\.\d`\n/);
+			assert.match(text!, /\n\nLeft running by programs this command ran, not by its own `&` jobs, so not tracked[^\n]*\n- pid \d+: `[^`]*git fsmonitor--daemon run --detach[^`]*`\n/);
+			await until("both ends", () => jobMessages(s).length === 2 && leftoversOf(s).size === 0 && !s.isStreaming);
+		} finally {
+			spawnSync("git", ["-C", repo, "fsmonitor--daemon", "stop"]);
 		}
 	});
 
