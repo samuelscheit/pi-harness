@@ -135,3 +135,17 @@ export class T3Mcp {
 		await this.fetchImpl(this.endpoint, { method: "DELETE", headers: this.headers() }).catch(() => undefined);
 	}
 }
+
+/**
+ * Queue `message` to the agent's own T3 thread: it runs as the thread's next turn (at once when the
+ * thread is idle). `what` names the message in the error T3's refusal is reported with.
+ */
+export async function queueToThread(message: string, what: string, mcp = T3Mcp.fromEnv(), threadId = process.env.T3CODE_THREAD_ID): Promise<void> {
+	if (!mcp || !threadId) return;
+	try {
+		const result = await mcp.callTool("t3_thread_send", { threadId, message, mode: "queue" });
+		if (result.isError) process.stderr.write(`pi-harness agy: T3 refused ${what}: ${JSON.stringify(result.content)}\n`);
+	} finally {
+		await mcp.close();
+	}
+}

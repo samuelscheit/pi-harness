@@ -10,8 +10,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { runGoalAction } from "../agy/goal-runtime.ts";
-import { handleHookEvent, queueContinuation } from "../agy/hooks/dispatch.ts";
-import type { T3Mcp } from "../agy/t3-mcp.ts";
+import { handleHookEvent } from "../agy/hooks/dispatch.ts";
+import { type T3Mcp, queueToThread } from "../agy/t3-mcp.ts";
 import type { AskStatus } from "../extensions/goal/wait.ts";
 import { loadGoalState, loadOwnWrites, loadRulesSeen, readAgySessionRecords } from "../agy/state.ts";
 
@@ -169,7 +169,7 @@ describe("agy lifecycle hooks", () => {
 		const sent: unknown[] = [];
 		let closed = false;
 		const mcp = { callTool: async (name: string, args: unknown) => (sent.push({ name, args }), { content: [] }), close: async () => void (closed = true) };
-		await queueContinuation("Keep going.", mcp as unknown as T3Mcp, "thread-g");
+		await queueToThread("Keep going.", "the goal's continuation", mcp as unknown as T3Mcp, "thread-g");
 		assert.deepEqual(sent, [{ name: "t3_thread_send", args: { threadId: "thread-g", message: "Keep going.", mode: "queue" } }]);
 		assert.ok(closed, "its MCP session ends");
 	});

@@ -11,6 +11,8 @@
 // - `submit_result`    in a t3 thread a harness delegation runs in (extensions/workflow/delegation.ts):
 //                      the child's result, checked against the delegation's schema, for its parent
 // - saved workflows    (workflows/*.ts + <repo>/.pi/workflows/*.ts, e.g. fix_loop)
+//
+// A call that outlasts 2 minutes moves to the background (./detach.ts): Antigravity aborts calls at 3.
 
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -34,7 +36,9 @@ import { INLINE_FILE, type ResumeRequest, type RunEnv, resumeWorkflow, runWorkfl
 import { steerRun } from "../../extensions/workflow/steer.ts";
 import { lockHeld, stopRun } from "../../extensions/workflow/stop.ts";
 import { applyEditBlocks } from "../edit-runtime.ts";
-import { type GoalActionInput, runGoalAction } from "../goal-runtime.ts";
+import { type GoalActionInput, runGoalAction, underT3 } from "../goal-runtime.ts";
+import { queueToThread } from "../t3-mcp.ts";
+import { detachLongCalls } from "./detach.ts";
 import { isEntry } from "../entry.ts";
 import { agyArms, sharedConversationId, withheldTools } from "../experiments.ts";
 import { agyConversationId, pluginDataDir } from "../state.ts";
@@ -55,6 +59,10 @@ export interface HarnessMcpOptions {
 	threadId?: string;
 	/** How long submit_result waits for the parent to mark its delegation with the thread (tests). */
 	submitWaitMs?: number;
+	/** How long a call stays in the foreground before it moves to the background (tests). */
+	detachAfterMs?: number;
+	/** Hands a background call's result to the agent; default: queued to its T3 thread, inside T3. */
+	deliver?: (message: string) => Promise<void>;
 }
 
 const SUBMIT_WAIT_MS = 30_000;
@@ -424,7 +432,11 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 		name: "pi-harness",
 		version: "1.0.0",
 		listTools,
-		callTool,
+		callTool: detachLongCalls(callTool, {
+			dir: join(dataDir, "background-calls"),
+			...(options.detachAfterMs === undefined ? {} : { afterMs: options.detachAfterMs }),
+			deliver: options.deliver ?? (underT3() ? (message) => queueToThread(message, "a background call's result", undefined, thread) : undefined),
+		}),
 	};
 }
 

@@ -12,6 +12,7 @@ import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@earen
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { disposeExplorers } from "../extensions/explore/explorer.ts";
 import { hashArm } from "../extensions/lib/experiments.ts";
+import { detachLongCalls } from "../agy/mcp/detach.ts";
 import { handleJsonRpc } from "../agy/mcp/protocol.ts";
 import { createHarnessMcpConfig } from "../agy/mcp/server.ts";
 import { loadOwnWrites } from "../agy/state.ts";
@@ -237,6 +238,82 @@ describe("explore over MCP", () => {
 			disposeExplorers("mcp-explore");
 			faux.unregister();
 		}
+	});
+});
+
+describe("calls that outlast the detach time move to the background", () => {
+	/** Resolves with the next message `deliver` gets. */
+	const inbox = () => {
+		const messages: string[] = [];
+		let wake: (() => void) | undefined;
+		return {
+			messages,
+			deliver: async (message: string) => {
+				messages.push(message);
+				wake?.();
+			},
+			next: () => new Promise<void>((resolve) => (messages.length ? resolve() : (wake = resolve))),
+		};
+	};
+	const call = (config: ReturnType<typeof createHarnessMcpConfig>, id: number, name: string, args: Record<string, unknown>) =>
+		handleJsonRpc(config, { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }) as Promise<{ result: { content: { text: string }[]; isError?: boolean } }>;
+
+	test("a goal check longer than the detach time answers at once; its result is delivered and written when it ends", async () => {
+		const box = inbox();
+		const config = createHarnessMcpConfig({ cwd: repoDir, dataDir, harnessRoot: dir, conversationId: "mcp-bg", detachAfterMs: 100, deliver: box.deliver });
+		await call(config, 1, "goal", { action: "set", objective: "Slow check passes", check: "sleep 0.6" });
+		const started = Date.now();
+		const res = await call(config, 2, "goal", { action: "achieved" });
+		assert.ok(Date.now() - started < 500, "the call answers before its check ends");
+		assert.ok(!res.result.isError);
+		const text = res.result.content[0]!.text;
+		const id = /\(call (goal-[0-9a-f]{8})\)/.exec(text)?.[1];
+		assert.ok(id, text);
+		assert.match(text, /moved to the background/);
+		assert.match(text, /arrives as a new message in this thread/);
+		const file = join(dataDir, "background-calls", `${id}.md`);
+		assert.equal(existsSync(file), false, "no result before the call ends");
+
+		await box.next();
+		assert.equal(box.messages.length, 1);
+		assert.match(box.messages[0]!, new RegExp(`^Background call ${id} \\(\`goal\`\\) finished:\\n\\n`));
+		assert.match(readFileSync(file, "utf8"), new RegExp(`^# goal \\(${id}\\) finished\\n`));
+		const shown = await call(config, 3, "goal", { action: "show" });
+		assert.match(shown.result.content[0]!.text, /^Goal \(achieved/, "the background check finished the goal");
+	});
+
+	test("a failing background call is delivered as failed; without a thread its notice names the result file", async () => {
+		const config = createHarnessMcpConfig({ cwd: repoDir, dataDir, harnessRoot: dir, conversationId: "mcp-bg-fail", detachAfterMs: 100 });
+		await call(config, 1, "goal", { action: "set", objective: "Never passes", check: "sleep 0.4; echo broken; exit 3" });
+		const res = await call(config, 2, "goal", { action: "achieved" });
+		const text = res.result.content[0]!.text;
+		const id = /\(call (goal-[0-9a-f]{8})\)/.exec(text)?.[1];
+		assert.ok(id, text);
+		const file = join(dataDir, "background-calls", `${id}.md`);
+		assert.match(text, new RegExp(`written to ${file.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} when it ends`));
+		assert.doesNotMatch(text, /new message/);
+		while (!existsSync(file)) await new Promise((resolve) => setTimeout(resolve, 50));
+		const written = readFileSync(file, "utf8");
+		assert.match(written, new RegExp(`^# goal \\(${id}\\) failed\\n`));
+		assert.match(written, /broken/);
+	});
+
+	test("a fast call answers itself; a slow call that throws is delivered as failed", async () => {
+		const box = inbox();
+		const wrapped = detachLongCalls(
+			async (name) => {
+				if (name === "fast") return { content: [{ type: "text", text: "quick" }] };
+				await new Promise((resolve) => setTimeout(resolve, 150));
+				throw new Error("exploded late");
+			},
+			{ dir: join(dir, "calls"), afterMs: 50, deliver: box.deliver },
+		);
+		assert.deepEqual(await wrapped("fast", {}), { content: [{ type: "text", text: "quick" }] });
+		const slow = await wrapped("slow", {});
+		assert.match(slow.content[0]!.text, /^`slow` still runs after 0 s, so it moved to the background \(call slow-[0-9a-f]{8}\)/);
+		await box.next();
+		assert.match(box.messages[0]!, /^Background call slow-[0-9a-f]{8} \(`slow`\) failed:\n\nexploded late$/);
+		assert.equal(box.messages.length, 1, "the fast call delivers nothing");
 	});
 });
 

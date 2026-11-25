@@ -19,7 +19,7 @@ import { HARNESS_ROOT, RELEASE } from "../../extensions/lib/repository.ts";
 import { ago, parseObject, str } from "../../extensions/lib/t3-result.ts";
 import { isEntry } from "../entry.ts";
 import { evaluateGoalStop, goalSectionHash } from "../goal-runtime.ts";
-import { T3Mcp } from "../t3-mcp.ts";
+import { queueToThread } from "../t3-mcp.ts";
 import { compileAgyRules, diffRuleSections } from "../rules.ts";
 import {
 	agyConversationId,
@@ -442,23 +442,12 @@ function handleStop(payload: HookPayload, dataDir: string, now: number): Record<
 /**
  * The end of a turn under T3's `agy acp`, whose Stop hook runs only when the session closes and
  * whose `continue` is ignored: an active goal is held by queueing its continuation to the thread
- * (main, `queueContinuation`). The agy CLI holds it with Stop.
+ * (main, `queueToThread`). The agy CLI holds it with Stop.
  */
 function handlePostInvocation(payload: HookPayload, dataDir: string, now: number): Record<string, unknown> {
 	if (!process.env.T3CODE_THREAD_ID || !process.env.T3_ACP_MCP_ENDPOINT) return {};
 	const decision = evaluateGoalStop(agyConversationId(payload.conversationId), {}, dataDir, now);
 	return decision.decision === "continue" && decision.reason ? { continueWith: decision.reason } : {};
-}
-
-/** Queue `message` to the agent's own T3 thread: it runs as the thread's next turn. */
-export async function queueContinuation(message: string, mcp = T3Mcp.fromEnv(), threadId = process.env.T3CODE_THREAD_ID): Promise<void> {
-	if (!mcp || !threadId) return;
-	try {
-		const result = await mcp.callTool("t3_thread_send", { threadId, message, mode: "queue" });
-		if (result.isError) process.stderr.write(`pi-harness agy hook: T3 refused the goal's continuation: ${JSON.stringify(result.content)}\n`);
-	} finally {
-		await mcp.close();
-	}
 }
 
 /**
@@ -504,7 +493,7 @@ async function main(): Promise<void> {
 		payload.hookEventName = process.argv[eventFlagIdx + 1];
 	}
 	const { continueWith, ...result } = handleHookEvent(payload);
-	if (typeof continueWith === "string") await queueContinuation(continueWith);
+	if (typeof continueWith === "string") await queueToThread(continueWith, "the goal's continuation");
 	process.stdout.write(`${JSON.stringify(result)}\n`);
 }
 
