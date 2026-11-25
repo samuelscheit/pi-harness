@@ -270,6 +270,20 @@
 //   after `notifications/tools/list_changed` but declares the new tools only from its next turn
 //   (checked against agy 1.5.16 with a stub MCP server), so the ACP fallback instructions say to call
 //   a tool loaded this turn through `acp-mcp-call`, which t3 never gates.
+// - acp-steer-declined-while-agent-asks, antigravity-question-blocked-backstop (a message for a turn
+//   whose agent waits on a question is queued, not steered): agy 1.5.16 refuses every `session/prompt`
+//   while its running prompt waits for a permission or question answer (-32603 "Can't add this prompt
+//   to session …: the running prompt is waiting for a permission or question answer; answer it or send
+//   session/cancel", checked against agy 1.5.16 with an ACP client). T3 steers agy with a second
+//   prompt, so a delegated task's completion that arrived while the agent's `ask_question` was open
+//   was refused, the refusal failed the turn ("Provider turn failed."), the question's card closed
+//   without answering agy, and agy's prompt kept waiting: every later message failed the same way
+//   (2026-11-25 orchestrator thread 54cfa081, runs 217, 220, 221). The ACP adapter now counts the
+//   agent's open permission and question requests of the current agy process and declines a steer
+//   while one is open (`ProviderAdapterSteerDeclinedError`): the orchestrator queues the message after
+//   the run, which goes on once the question is answered. A steer that still crosses a question on
+//   the wire fails the turn, and that refusal now replaces agy like a lost session, so the next turn
+//   runs on a fresh process that loaded the session instead of the blocked prompt.
 //
 // Usage: node scripts/patch-t3.ts [path/to/T3 Code.app]   (default: T3 Code (Nightly))
 // Idempotent per patch: one already applied (its marker present) is skipped. The original archive
@@ -1923,6 +1937,65 @@ export const PATCHES: Patch[] = [
 			[
 				"if (!settledSoftInterrupt && (yield* promptStillRunsAfterHold(context))) yield* runtime.cancel;",
 				"if (!settledSoftInterrupt && !awaitingRetry && (yield* promptStillRunsAfterHold(context))) yield* runtime.cancel;",
+			],
+		],
+	},
+	{
+		name: "acp-steer-declined-while-agent-asks",
+		file: ACP_ADAPTER_FILE,
+		marker: "openAgentQuestions",
+		edits: [
+			// Every permission and question request of the agent, unlike `agentRequests` whatever the negotiated flags.
+			[
+				"\t\t\tconst holdingAgentRequest = (generation) => (effect) => suspend(() =>",
+				[
+					"\t\t\tconst openAgentQuestions = /* @__PURE__ */ new Set();",
+					"\t\t\tconst holdingAgentRequest = (generation) => (effect) => acquireUseRelease(sync(() => {",
+					"\t\t\t\tconst token = { generation };",
+					"\t\t\t\topenAgentQuestions.add(token);",
+					"\t\t\t\treturn token;",
+					"\t\t\t}), () => holdingAgentRequestTracked(generation)(effect), (token) => sync(() => {",
+					"\t\t\t\topenAgentQuestions.delete(token);",
+					"\t\t\t}));",
+					"\t\t\tconst holdingAgentRequestTracked = (generation) => (effect) => suspend(() =>",
+				].join("\n"),
+			],
+			// agy refuses a prompt while one waits on an answer; the orchestrator queues a declined steer after the run.
+			[
+				"\t\t\t\t\tconst generation = yield* get$3(runtimeCallbackGeneration);\n\t\t\t\t\tconst checkPromptOutcome = flavor.watchPromptOutcome === void 0 ? void 0 : yield* flavor.watchPromptOutcome(context.nativeThreadId);",
+				[
+					"\t\t\t\t\tconst generation = yield* get$3(runtimeCallbackGeneration);",
+					"\t\t\t\t\tif ([...openAgentQuestions].some((token) => token.generation === generation)) return yield* new ProviderAdapterSteerDeclinedError({",
+					"\t\t\t\t\t\tdriver,",
+					"\t\t\t\t\t\tproviderThreadId: turnInput.providerThread.id,",
+					"\t\t\t\t\t\tproviderTurnId: turnInput.providerTurnId",
+					"\t\t\t\t\t});",
+					"\t\t\t\t\tconst checkPromptOutcome = flavor.watchPromptOutcome === void 0 ? void 0 : yield* flavor.watchPromptOutcome(context.nativeThreadId);",
+				].join("\n"),
+			],
+			[
+				'effect.pipe(mapError((cause) => cause._tag === "ProviderAdapterSteerRunUnsupportedError" ? cause : new ProviderAdapterSteerRunError({',
+				'effect.pipe(mapError((cause) => cause._tag === "ProviderAdapterSteerRunUnsupportedError" || cause._tag === "ProviderAdapterSteerDeclinedError" ? cause : new ProviderAdapterSteerRunError({',
+			],
+		],
+	},
+	{
+		name: "antigravity-question-blocked-backstop",
+		file: ANTIGRAVITY_FLAVOR_FILE,
+		marker: "function isAntigravityPromptBlockedByQuestion(",
+		edits: [
+			[
+				ANTIGRAVITY_FLAVOR,
+				[
+					"function isAntigravityPromptBlockedByQuestion(error) {",
+					'\treturn is(AcpRequestError)(error) && error.method === "session/prompt" && error.code === -32603 && typeof error.errorMessage === "string" && error.errorMessage.includes("the running prompt is waiting for a permission or question answer");',
+					"}",
+					ANTIGRAVITY_FLAVOR,
+				].join("\n"),
+			],
+			[
+				"restartRuntimeAfterPromptError: isAntigravityLostSessionError,",
+				"restartRuntimeAfterPromptError: (error) => isAntigravityLostSessionError(error) || isAntigravityPromptBlockedByQuestion(error),",
 			],
 		],
 	},

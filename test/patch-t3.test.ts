@@ -12,7 +12,7 @@ import { afterEach, before, beforeEach, describe, test } from "node:test";
 import { Agent, getGlobalDispatcher, setGlobalDispatcher, fetch as undiciFetch } from "undici";
 import { integrity, packedFiles, readFile, readHeader, replaceFiles } from "../scripts/lib/asar.ts";
 import { withHugePs } from "./fixtures/huge-ps.ts";
-import { type AcpHarness, type AcpHarnessFactory, type FakeAgy, loadAcpHarness, type TurnEvent } from "./fixtures/t3-acp-harness.ts";
+import { type AcpHarness, type AcpHarnessFactory, type AgyPromptAnswer, type FakeAgy, loadAcpHarness, type TurnEvent } from "./fixtures/t3-acp-harness.ts";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -193,6 +193,8 @@ const ALL = [
 	"antigravity-lost-session-backstop",
 	"antigravity-session-lost-update",
 	"acp-session-lost-retry",
+	"acp-steer-declined-while-agent-asks",
+	"antigravity-question-blocked-backstop",
 	"antigravity-deferred-mcp-tools",
 	"mcp-core-tools-listed",
 	"acp-mcp-exposure-headers",
@@ -370,7 +372,7 @@ describe("patchBundle", () => {
 	// The installed server's own ACP adapter and Antigravity flavor, unpatched and patched, run with a
 	// scripted agy (test/fixtures/t3-acp-harness.ts). agy answers a prompt after its failed agent rebuild
 	// with LOST alone and end_turn; every later prompt to that process fails with `Session not found`.
-	describe("antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry: the installed adapter with agy", { skip: !existsSync(original) && "t3 not installed", timeout: 60_000 }, () => {
+	describe("antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry, acp-steer-declined-while-agent-asks, antigravity-question-blocked-backstop: the installed adapter with agy", { skip: !existsSync(original) && "t3 not installed", timeout: 60_000 }, () => {
 		const LOST = "Agent connection was lost and could not be re-established: Failed to rebuild agent: received 1000 (OK); then sent 1000 (OK)";
 		let unpatched: AcpHarnessFactory;
 		let patched: AcpHarnessFactory;
@@ -543,6 +545,86 @@ describe("patchBundle", () => {
 				assert.equal(terminal(await harness.turnEvents()).status, "interrupted");
 				assert.equal(terminal(await turn(harness, 2)).status, "completed");
 				assert.deepEqual(harness.log.prompts, expected);
+			}
+		});
+
+		const NOTIFICATION = 'Delegated task "Windows 11 MSVC Re-Verification" finished';
+		/** agy whose first prompt waits on an `ask_question` answer; every later prompt answers. */
+		const asksFirst = (asks: "question" | "unseen") => {
+			const answered = Promise.withResolvers<AgyPromptAnswer>();
+			const asked = Promise.withResolvers<void>();
+			let prompts = 0;
+			const agent: FakeAgy = {
+				prompt: () => {
+					if (++prompts > 1) return { texts: ["the real answer"] };
+					asked.resolve();
+					return { asks, answered: answered.promise };
+				},
+				cancel: () => answered.resolve({ stopReason: "cancelled" }),
+			};
+			return { agent, answered, asked: asked.promise };
+		};
+		/** The question card t3 shows for agy's `elicitation/create`. */
+		const questionRequest = async (harness: AcpHarness) => {
+			const shown = (event: Record<string, unknown>) => event.type === "turn_item.updated" && (event.turnItem as { type?: string }).type === "user_input_request";
+			await harness.waitForEvent(shown);
+			const { turnItem } = harness.events().find(shown) as { turnItem: { requestId: string; questions: { id: string; header: string }[] } };
+			assert.equal(turnItem.questions[0]!.header, "Pick a color");
+			return { request: { id: turnItem.requestId, questions: turnItem.questions } };
+		};
+
+		test("unpatched: a notification steered while agy asks fails the turn, and agy refuses every later prompt (2026-11-25 thread 54cfa081)", async () => {
+			const { agent } = asksFirst("question");
+			const harness = await open(unpatched, agent);
+			await harness.startTurn(1);
+			await questionRequest(harness);
+			assert.equal(await harness.steer(1, NOTIFICATION), "steered");
+			assert.equal(terminal(await harness.turnEvents()).status, "failed");
+			assert.equal(terminal(await turn(harness, 2)).status, "failed", "agy's first prompt still waits on the question");
+			assert.deepEqual(harness.log.prompts, [1, 1, 1]);
+		});
+
+		test("a steer while agy asks is declined and never reaches agy; the answered question lets the turn finish", async () => {
+			const { agent, answered } = asksFirst("question");
+			const harness = await open(patched, agent);
+			await harness.startTurn(1);
+			const { request } = await questionRequest(harness);
+			assert.equal(await harness.steer(1, NOTIFICATION), "ProviderAdapterSteerDeclinedError", "the orchestrator queues a declined steer after the run");
+			assert.deepEqual(harness.log.prompts, [1], "no prompt crossed the open question");
+			await harness.respond(request.id, { [request.questions[0]!.id]: "1" });
+			answered.resolve({ texts: ["picked Red"] });
+			const first = await harness.turnEvents();
+			assert.equal(terminal(first).status, "completed");
+			assert.deepEqual([...new Set(answers(first))], ["picked Red"]);
+			assert.equal(terminal(await turn(harness, 2)).status, "completed", "the queued message runs as the next turn on the same agy");
+			assert.deepEqual(harness.log, { prompts: [1, 1], loads: [], cancels: [] });
+		});
+
+		test("a steer after the question was answered goes to agy again", async () => {
+			const { agent, answered } = asksFirst("question");
+			const harness = await open(patched, agent);
+			await harness.startTurn(1);
+			const { request } = await questionRequest(harness);
+			await harness.respond(request.id, { [request.questions[0]!.id]: "2" });
+			assert.equal(await harness.steer(1, NOTIFICATION), "steered");
+			answered.resolve({ texts: ["picked Blue"] });
+			assert.equal(terminal(await harness.turnEvents()).status, "completed");
+			assert.deepEqual(harness.log.prompts, [1, 1]);
+		});
+
+		test("a steer that crosses an unseen question fails the turn, and the next turn runs on a fresh agy", async () => {
+			for (const [factory, status, expected] of [
+				[unpatched, "failed", { prompts: [1, 1, 1], loads: [] }],
+				[patched, "completed", { prompts: [1, 1, 2], loads: [2] }],
+			] as const) {
+				const { agent, asked } = asksFirst("unseen");
+				const harness = await open(factory, agent);
+				await harness.startTurn(1);
+				await asked;
+				assert.equal(await harness.steer(1, NOTIFICATION), "steered", "t3 has not seen the question yet");
+				assert.equal(terminal(await harness.turnEvents()).status, "failed");
+				assert.equal(terminal(await turn(harness, 2)).status, status);
+				assert.deepEqual({ prompts: harness.log.prompts, loads: harness.log.loads }, expected);
 			}
 		});
 	});
@@ -1913,7 +1995,7 @@ describe("keeping t3 patched", () => {
 			const earlier = patchBundle(chunks[adapterChunk]!, chunkPatches[adapterChunk]!.filter((patch) => !fork(patch))).text;
 			writeArchive(archive, { ...chunks, [adapterChunk]: earlier });
 			const original = readFileSync(archive);
-			assert.match(await keepPatched(app, tell), /\(questions-capability, delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, handoff-waits-for-run, thread-identity-search, background-released, background-released-contract, background-released-holds, effect-slot-handback, keyed-lock-contended, background-tasks-from-pi, followup-after-disposed-delivery, task-id-resolution, promoted-task-delivered, promoted-run-wait, thread-wait-description, thread-wait-report-contract, thread-wait-report, bridge-long-calls, antigravity-plugins, antigravity-no-native-subagents, followup-held-for-child-work, followup-held-for-child-work-status, antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry, antigravity-deferred-mcp-tools, mcp-core-tools-listed, acp-mcp-exposure-headers, acp-mcp-bridge-headers;/);
+			assert.match(await keepPatched(app, tell), /\(questions-capability, delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, handoff-waits-for-run, thread-identity-search, background-released, background-released-contract, background-released-holds, effect-slot-handback, keyed-lock-contended, background-tasks-from-pi, followup-after-disposed-delivery, task-id-resolution, promoted-task-delivered, promoted-run-wait, thread-wait-description, thread-wait-report-contract, thread-wait-report, bridge-long-calls, antigravity-plugins, antigravity-no-native-subagents, followup-held-for-child-work, followup-held-for-child-work-status, antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry, acp-steer-declined-while-agent-asks, antigravity-question-blocked-backstop, antigravity-deferred-mcp-tools, mcp-core-tools-listed, acp-mcp-exposure-headers, acp-mcp-bridge-headers;/);
 			assert.ok(!existsSync(`${archive}.pre-pi-harness`), "an already patched archive is not t3's own");
 			for (const path of Object.keys(chunks)) assert.equal(readFile(archive, path).toString(), patchedChunk(path), path);
 
