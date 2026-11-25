@@ -20,7 +20,7 @@ import { Type } from "typebox";
 import { callKind } from "../lib/call-kind.ts";
 import { shellEffect } from "../metrics/shell.ts";
 import { delegationsDir, parseMarker, readSpec } from "../workflow/delegation.ts";
-import { contextT3 } from "../workflow/t3.ts";
+import { contextT3, type T3 } from "../workflow/t3.ts";
 import { ask, disposeExplorers, EXPLORER_MODEL, type Report } from "./explorer.ts";
 import { renderSelection, type Selection, type Shown, selectRanges } from "./ranges.ts";
 import { askT3, disposeT3Explorers } from "./t3-explorer.ts";
@@ -80,10 +80,51 @@ export interface ExploreDetails {
 }
 
 /** What a selection showed, for the dedupe of later calls. */
+export interface ExplorerCall {
+	/** The calling session (Pi) or conversation (agy): the key of its explorer pool. */
+	sessionId: string;
+	cwd: string;
+	agentDir: string;
+	/** The caller's level: 0 for the agent, n inside an explorer at level n. */
+	depth: number;
+	/** Inside t3 the explorer is a t3 child thread the user can watch; else (undefined) an in-process session. */
+	t3: T3 | undefined;
+	/** The extension options of in-process explorers (their runtime, model and turn limit), passed on to nested ones. */
+	options: ExploreOptions;
+	/** The in-process explorer's session is stored next to the caller's, when it has one. */
+	session?: { sessionDir: string; parentSessionFile: string };
+}
+
+/** Ask one question of the caller's explorer: a t3 child thread inside t3, an in-process session elsewhere. Pi's tool and agy's MCP server both call this. */
+export async function askExplorer(call: ExplorerCall, question: string, signal?: AbortSignal): Promise<{ report: Report; sessionId: string; explorer: string; link: boolean; turns: number }> {
+	const { sessionId, cwd, agentDir, depth, options } = call;
+	const nestedAllowed = depth + 1 < MAX_DEPTH;
+	if (call.t3) return askT3(sessionId, { t3: call.t3, cwd, agentDir, depth, nested: nestedAllowed, ...(options.model ? { model: options.model } : {}) }, question, signal);
+	const runtime = await (options.modelRuntime ?? defaultRuntime)();
+	signal?.throwIfAborted();
+	const nested = nestedAllowed ? (child: ExtensionAPI) => explore(child, { ...options, agentDir, depth: depth + 1 }) : undefined;
+	const result = await ask(
+		sessionId,
+		{
+			cwd,
+			agentDir,
+			runtime,
+			model: options.model ?? EXPLORER_MODEL,
+			...(options.maxTurns ? { maxTurns: options.maxTurns } : {}),
+			...(nested ? { nested } : {}),
+			...(call.session ?? {}),
+		},
+		question,
+		signal,
+	);
+	return { ...result, explorer: result.sessionId };
+}
+
 export const shownOf = (selection: Selection): Shown[] => selection.shown.map(({ path, start, end, hash }) => ({ path, start, end, hash }));
 
 // Process state, so a reload (which evaluates the extension anew) keeps the runtime.
 const processState = globalThis as { __harnessExploreRuntime?: Promise<ModelRuntime> };
+const defaultRuntime = () => (processState.__harnessExploreRuntime ??= ModelRuntime.create());
 
 /** Ranges earlier explore calls returned that are still in the caller's context (after its last compaction). */
 function seenRanges(ctx: ExtensionContext): Shown[] {
@@ -110,9 +151,7 @@ const readingCode = (name: string, input: Record<string, unknown>, cwd: string) 
 };
 
 export default function explore(pi: ExtensionAPI, options: ExploreOptions = {}) {
-	const runtime = options.modelRuntime ?? (() => (processState.__harnessExploreRuntime ??= ModelRuntime.create()));
 	const agentDir = options.agentDir ?? getAgentDir();
-	const model = options.model ?? EXPLORER_MODEL;
 	/** The session's level: the option (in-process explorers), else the delegation spec of a t3 explorer child (its first-run marker). */
 	const depths = new Map<string, number>();
 	const depthOf = (ctx: ExtensionContext): number => {
@@ -146,33 +185,19 @@ export default function explore(pi: ExtensionAPI, options: ExploreOptions = {}) 
 		async execute(_callId, params, signal, _onUpdate, ctx) {
 			const session = ctx.sessionManager;
 			const parentSessionFile = session.getSessionFile();
-			const question = exploreQuestion(params.question, params.paths);
-			const depth = depthOf(ctx);
-			const nestedAllowed = depth + 1 < MAX_DEPTH;
-			// Inside t3 the explorer is a t3 child thread the user can watch; else an in-process session.
-			const t3 = contextT3(ctx, agentDir);
-			const asked = t3
-				? await askT3(session.getSessionId(), { t3, cwd: ctx.cwd, agentDir, depth, nested: nestedAllowed, ...(options.model ? { model } : {}) }, question, signal)
-				: await (async () => {
-						const modelRuntime = await runtime();
-						signal?.throwIfAborted();
-						const nested = nestedAllowed ? (child: ExtensionAPI) => explore(child, { ...options, depth: depth + 1 }) : undefined;
-						const result = await ask(
-							session.getSessionId(),
-							{
-								cwd: ctx.cwd,
-								agentDir,
-								runtime: modelRuntime,
-								model,
-								...(options.maxTurns ? { maxTurns: options.maxTurns } : {}),
-								...(nested ? { nested } : {}),
-								...(parentSessionFile ? { sessionDir: session.getSessionDir(), parentSessionFile } : {}),
-							},
-							question,
-							signal,
-						);
-						return { ...result, explorer: result.sessionId };
-					})();
+			const asked = await askExplorer(
+				{
+					sessionId: session.getSessionId(),
+					cwd: ctx.cwd,
+					agentDir,
+					depth: depthOf(ctx),
+					t3: contextT3(ctx, agentDir),
+					options,
+					...(parentSessionFile ? { session: { sessionDir: session.getSessionDir(), parentSessionFile } } : {}),
+				},
+				exploreQuestion(params.question, params.paths),
+				signal,
+			);
 			const { report, sessionId, link, turns } = asked;
 			const selection = selectRanges(ctx.cwd, report.ranges, params.budget_tokens ?? DEFAULT_BUDGET, seenRanges(ctx));
 			const details: ExploreDetails = { shown: shownOf(selection), childSessions: link ? [sessionId] : [], explorer: asked.explorer, turns, changed: report.changed };

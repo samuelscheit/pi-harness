@@ -11,6 +11,8 @@ import type { JsonObject } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@earendil-works/pi-ai/compat";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { disposeExplorers } from "../extensions/explore/explorer.ts";
+import { disposeT3Explorers } from "../extensions/explore/t3-explorer.ts";
+import { fakeT3 } from "./fixtures/fake-t3.ts";
 import { hashArm } from "../extensions/lib/experiments.ts";
 import { detachLongCalls } from "../agy/mcp/detach.ts";
 import { handleJsonRpc } from "../agy/mcp/protocol.ts";
@@ -218,7 +220,7 @@ describe("explore over MCP", () => {
 			const worktree = join(dir, "worktree");
 			mkdirSync(join(worktree, "src"), { recursive: true });
 			writeFileSync(join(worktree, "src", "b.ts"), "export function cost() {\n\treturn 1;\n}\n");
-			const config = createHarnessMcpConfig({ cwd: repoDir, dataDir, agentDir: join(dir, "agent"), harnessRoot: dir, conversationId: "mcp-explore", modelRuntime: async () => runtime, exploreModel: "faux/faux-1" });
+			const config = createHarnessMcpConfig({ cwd: repoDir, dataDir, agentDir: join(dir, "agent"), harnessRoot: dir, conversationId: "mcp-explore", modelRuntime: async () => runtime, exploreModel: "faux/faux-1", t3Mcp: null });
 			const call = (name: string, args: JsonObject) => fauxAssistantMessage([fauxToolCall(name, args)], { stopReason: "toolUse" });
 			faux.setResponses([call("grep", { pattern: "cost", path: "src" }), call("report", { answer: "cost() is in src/b.ts:1.", ranges: "src/b.ts:1-3 definition" })]);
 
@@ -237,6 +239,30 @@ describe("explore over MCP", () => {
 		} finally {
 			disposeExplorers("mcp-explore");
 			faux.unregister();
+		}
+	});
+
+	test("inside T3 the explorer is a t3 child thread, as in Pi; a follow-up goes to the same thread", async () => {
+		const agentDir = join(dir, "agent");
+		mkdirSync(join(repoDir, "src"), { recursive: true });
+		writeFileSync(join(repoDir, "src", "b.ts"), "export function cost() {\n\treturn 1;\n}\n");
+		const t3 = fakeT3(agentDir, [{ result: { answer: "cost() is in src/b.ts:1.", ranges: "src/b.ts:1-3 definition" } }, { result: { answer: "It returns 1.", ranges: "" } }]);
+		const config = createHarnessMcpConfig({ cwd: repoDir, dataDir, agentDir, harnessRoot: dir, conversationId: "mcp-explore-t3", t3Mcp: t3, modelRuntime: async () => assert.fail("no in-process explorer inside T3") });
+		const ask = async (id: number, question: string) => {
+			const res = (await handleJsonRpc(config, { jsonrpc: "2.0", id, method: "tools/call", params: { name: "explore", arguments: { question } } })) as { result: { content: { text: string }[]; isError?: boolean } };
+			assert.ok(!res.result.isError, res.result.content[0]?.text);
+			return res.result.content[0]!.text;
+		};
+		try {
+			assert.equal(await ask(11, "Where is cost?"), "cost() is in src/b.ts:1.\n\nsrc/b.ts:1-3 (definition)\n```\nexport function cost() {\n\treturn 1;\n}\n```");
+			const [start] = t3.named("delegate_task");
+			assert.equal(start!.args.title, "explore: Where is cost?");
+			assert.deepEqual(start!.args.target, { providerInstanceId: "pi", model: "anthropic/claude-haiku-5-5", options: { thinking: "low" } });
+			assert.equal(await ask(12, "What does it return?"), "It returns 1.");
+			assert.equal(t3.named("delegate_task").length, 1, "the idle explorer is reused");
+			assert.equal(t3.named("t3_thread_send")[0]!.args.threadId, "thread-1");
+		} finally {
+			disposeT3Explorers("mcp-explore-t3", agentDir);
 		}
 	});
 });

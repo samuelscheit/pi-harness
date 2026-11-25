@@ -7,7 +7,7 @@
 // - `goal`             (agy/goal-runtime.ts -> extensions/goal/goal.ts)
 // - `edit_blocks`      (agy/edit-runtime.ts -> extensions/bash/edit-blocks.ts)
 // - `workflow`         (extensions/workflow/run.ts, stop.ts, steer.ts, render.ts)
-// - `explore`          (extensions/explore: the same in-process Haiku explorer Pi runs outside t3)
+// - `explore`          (extensions/explore `askExplorer`, as in Pi: inside T3 a t3 child thread, else the in-process Haiku explorer)
 // - `submit_result`    in a t3 thread a harness delegation runs in (extensions/workflow/delegation.ts):
 //                      the child's result, checked against the delegation's schema, for its parent
 // - saved workflows    (workflows/*.ts + <repo>/.pi/workflows/*.ts, e.g. fix_loop)
@@ -23,8 +23,7 @@ import { type JsonObject, validateToolArguments } from "@earendil-works/pi-ai";
 import { EDIT_BLOCKS_HELP } from "../../extensions/bash/edit-blocks.ts";
 import { RESULT_HEADING } from "../../extensions/workflow/child.ts";
 import { delegationsDir, readState, SUBMIT_TOOL, specOfThread, writeState } from "../../extensions/workflow/delegation.ts";
-import explore, { DEFAULT_BUDGET, EXPLORE_DESCRIPTION, EXPLORE_PARAMETERS, EXPLORE_TOOL, exploreQuestion, exploreText } from "../../extensions/explore/index.ts";
-import { ask, EXPLORER_MODEL } from "../../extensions/explore/explorer.ts";
+import { askExplorer, DEFAULT_BUDGET, EXPLORE_DESCRIPTION, EXPLORE_PARAMETERS, EXPLORE_TOOL, exploreQuestion, exploreText } from "../../extensions/explore/index.ts";
 import { selectRanges } from "../../extensions/explore/ranges.ts";
 import { MAX_OBJECTIVE } from "../../extensions/goal/goal.ts";
 import { appendNote, backlogPath, formatNote } from "../../extensions/improvements/index.ts";
@@ -37,7 +36,7 @@ import { steerRun } from "../../extensions/workflow/steer.ts";
 import { lockHeld, stopRun } from "../../extensions/workflow/stop.ts";
 import { applyEditBlocks } from "../edit-runtime.ts";
 import { type GoalActionInput, runGoalAction, underT3 } from "../goal-runtime.ts";
-import { queueToThread } from "../t3-mcp.ts";
+import { mcpT3, queueToThread, T3Mcp } from "../t3-mcp.ts";
 import { detachLongCalls } from "./detach.ts";
 import { isEntry } from "../entry.ts";
 import { agyArms, sharedConversationId, withheldTools } from "../experiments.ts";
@@ -63,6 +62,8 @@ export interface HarnessMcpOptions {
 	detachAfterMs?: number;
 	/** Hands a background call's result to the agent; default: queued to its T3 thread, inside T3. */
 	deliver?: (message: string) => Promise<void>;
+	/** T3's MCP endpoint, where `explore` starts its explorer as a t3 child thread; default inside T3 (`T3Mcp.fromEnv`); null or outside T3: in-process. */
+	t3Mcp?: Pick<T3Mcp, "callTool"> | null;
 }
 
 const SUBMIT_WAIT_MS = 30_000;
@@ -86,6 +87,8 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 	const harnessRoot = options.harnessRoot ?? SOURCE_ROOT;
 	const defaultConvId = () => options.conversationId ?? agyConversationId();
 
+	let sharedT3Mcp: T3Mcp | undefined;
+	const t3Mcp = () => (options.t3Mcp !== undefined ? (options.t3Mcp ?? undefined) : underT3() ? (sharedT3Mcp ??= T3Mcp.fromEnv()) : undefined);
 	let sharedRuntime: Promise<ModelRuntime> | undefined;
 	const getRuntime = options.modelRuntime ?? (() => (sharedRuntime ??= ModelRuntime.create()));
 	const llmCache = new Map<string, unknown>();
@@ -404,10 +407,12 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 			if (!question) return err("explore requires a non-empty `question`.");
 			const paths = Array.isArray(args.paths) ? args.paths.filter((p): p is string => typeof p === "string") : undefined;
 			const budget = typeof args.budget_tokens === "number" ? Math.min(60_000, Math.max(500, Math.round(args.budget_tokens))) : DEFAULT_BUDGET;
-			const runtime = await getRuntime();
-			// Explorers of explorers are Pi sessions (depth 1 and below), as in Pi.
-			const nested = (child: Parameters<typeof explore>[0]) => explore(child, { modelRuntime: getRuntime, agentDir, depth: 1, ...(options.exploreModel ? { model: options.exploreModel } : {}) });
-			const { report, turns } = await ask(convId, { cwd, agentDir, runtime, model: options.exploreModel ?? EXPLORER_MODEL, nested }, exploreQuestion(question, paths));
+			// As in Pi: inside t3 a t3 child thread the user can watch, else an in-process session.
+			const t3 = t3Mcp();
+			const { report, turns } = await askExplorer(
+				{ sessionId: convId, cwd, agentDir, depth: 0, t3: t3 && mcpT3(t3), options: { modelRuntime: getRuntime, ...(options.exploreModel ? { model: options.exploreModel } : {}) } },
+				exploreQuestion(question, paths),
+			);
 			// No dedupe of earlier ranges: the server cannot see when Antigravity compacts the conversation.
 			return ok(exploreText(report, turns, selectRanges(cwd, report.ranges, budget, [])));
 		}

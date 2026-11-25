@@ -5,6 +5,8 @@
 // (t3code apps/server/src/mcp/AcpMcpStdioBridge.ts), whose protocol this follows: streamable HTTP
 // MCP, a session opened by `initialize` and ended by DELETE, answers as JSON or as server-sent events.
 
+import { T3, T3_PREFIX, t3CallVia } from "../extensions/workflow/t3.ts";
+
 export interface McpTool {
 	name: string;
 	description?: string;
@@ -44,6 +46,20 @@ export function responseMessages(contentType: string | null, body: string): Enve
 		if (data) messages.push(JSON.parse(data) as Envelope);
 	}
 	return messages;
+}
+
+/**
+ * The harness's t3 caller (extensions/workflow/t3.ts `T3`) over this client, as Pi builds it from its
+ * session's `mcp__t3-code__*` tools: so agy's MCP server runs `explore` as the same t3 child thread.
+ */
+export function mcpT3(client: Pick<T3Mcp, "callTool">): T3 {
+	return new T3(
+		t3CallVia(async (name, args) => {
+			const value = await client.callTool(name.slice(T3_PREFIX.length), args);
+			const text = (value.content ?? []).flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
+			return { isError: value.isError === true, text, value };
+		}),
+	);
 }
 
 export class T3Mcp {

@@ -12,8 +12,9 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { EXPLORER_TOOLS } from "../extensions/explore/explorer.ts";
 import explore, { type ExploreDetails, MAX_DEPTH } from "../extensions/explore/index.ts";
 import { disposeT3Explorers, T3_SYSTEM } from "../extensions/explore/t3-explorer.ts";
-import { type DelegationSpec, delegationMessage, delegationsDir, parseMarker, readSpec, writeSpec, writeState } from "../extensions/workflow/delegation.ts";
-import { T3_DELEGATE, T3_PREFIX } from "../extensions/workflow/t3.ts";
+import { type DelegationSpec, delegationMessage, delegationsDir, parseMarker, readSpec, writeSpec } from "../extensions/workflow/delegation.ts";
+import { T3_DELEGATE } from "../extensions/workflow/t3.ts";
+import { type ChildRun, fakeT3 as fakeT3In } from "./fixtures/fake-t3.ts";
 
 let dir: string;
 let repo: string;
@@ -25,54 +26,7 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-/** What the child does for a run: its submitted result, files it wrote, or an error; `hang` never ends the run. */
-type ChildRun = { result?: Record<string, unknown>; wrote?: string[]; error?: string; hang?: boolean };
-
-interface Call {
-	name: string;
-	args: Record<string, unknown>;
-}
-
-/** A fake t3: records calls; each started or sent run takes the next scripted child run. */
-function fakeT3(runs: ChildRun[]) {
-	const calls: Call[] = [];
-	let threads = 0;
-	const hang = (signal?: AbortSignal) => new Promise<never>((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason), { once: true }));
-	let hanging = false;
-	const play = (message: string) => {
-		const marker = parseMarker(message)!;
-		const step = runs.shift() ?? { error: "unscripted run" };
-		hanging = step.hang === true;
-		if (hanging) return;
-		writeState(delegationsDir(dir), marker.id, { sessionId: "child-session", cost: 0, run: marker.run, done: true, ...(step.result ? { submitted: true, result: step.result } : {}), ...(step.wrote ? { wrote: step.wrote } : {}), ...(step.error ? { error: step.error } : {}) });
-	};
-	const executeTool = async (name: string, args: unknown, options?: { signal?: AbortSignal }) => {
-		const bare = name.slice(T3_PREFIX.length);
-		const a = args as Record<string, unknown>;
-		calls.push({ name: bare, args: a });
-		const data = (value: Record<string, unknown>) => ({ result: { content: [{ type: "text", text: JSON.stringify(value) }], structuredContent: value }, isError: false });
-		switch (bare) {
-			case "delegate_task": {
-				threads++;
-				play(String(a.task));
-				return data({ taskId: `task-${threads}`, childThreadId: `thread-${threads}`, link: `t3://thread-${threads}`, childRunId: "run-1", status: hanging ? "running" : "completed", waitTimedOut: hanging });
-			}
-			case "t3_thread_send":
-				play(String(a.message));
-				return data({ runId: `run-${calls.length}` });
-			case "t3_thread_wait":
-				if (hanging) await hang(options?.signal);
-				return data({ status: "idle" });
-			case "task_status":
-				return data({ summary: "done" });
-			case "task_cancel":
-				return data({ cancelled: true });
-			default:
-				throw new Error(`unexpected ${name}`);
-		}
-	};
-	return { calls, executeTool, named: (n: string) => calls.filter((c) => c.name === n) };
-}
+const fakeT3 = (runs: ChildRun[]) => fakeT3In(dir, runs);
 
 /** The explore tool as registered, and a context for it inside t3 (or outside, without delegate_task). */
 function exploreTool(depth?: number) {
