@@ -206,8 +206,12 @@ function limiter(max: number) {
 	};
 }
 
-/** Errors that end the whole run (or a phase's money), not one item's work: map stops starting items at once. */
-const RUN_ENDING = new Set(["BudgetExceeded", "PhaseBudgetExceeded", "WorkflowStopped", "DivergenceError"]);
+/**
+ * Errors that end the whole run, not one item's work: map stops starting items at once. A phase over
+ * its budget is not among them: inside an item it is that item's failure (its phase ended); a phase
+ * around the map going over its budget aborts the map's signal instead.
+ */
+const RUN_ENDING = new Set(["BudgetExceeded", "WorkflowStopped", "DivergenceError"]);
 const endsRun = (error: unknown) => RUN_ENDING.has((error as { name?: unknown } | null)?.name as string) || isInterruption(error);
 
 const messageOf = (error: unknown) => (error instanceof Error || (error && typeof error === "object" && "message" in error) ? String((error as { message: unknown }).message) : String(error));
@@ -240,10 +244,14 @@ export class MapError extends AggregateError {
 /**
  * map(): at most `concurrency` calls at once. An item that fails does not stop the others: every
  * item runs, then a MapError names every failed one (with `settle`, each item's `{ ok, value }` or
- * `{ ok: false, error }` comes back instead). An error that ends the run (a budget, a stop, an
- * interruption: `endsRun`, or the run's signal) stops starting items and is thrown once the running
- * ones settle. Fan-outs of independent agents were the rule (22 of 22 fan-out scripts used map, 1
- * handled errors per item), and stopping at the first failure lost the finished work (2026-11-16).
+ * `{ ok: false, error }` comes back instead). An error that ends the run (the run's budget, a stop,
+ * an interruption: `endsRun`) or `signal` (the run's, and the budgets of the phases around the map)
+ * stops starting items and is thrown once the running ones settle. Fan-outs of independent agents
+ * were the rule (22 of 22 fan-out scripts used map, 1 handled errors per item), and stopping at the
+ * first failure lost the finished work (2026-11-16). An item's own phase over its budget is that
+ * item's failure: a fan-out with a budget per item (`map(xs, (x) => phase(x.id, …, { budget }),
+ * { settle: true })`) lost every item after the first overrun, and a resume replayed the overrun
+ * and ended the map again (2026-11-24).
  */
 async function mapItems(items: unknown, fn: unknown, options: unknown, signal?: AbortSignal): Promise<unknown[]> {
 	if (!Array.isArray(items)) throw new TypeError("map(items, fn, options?): items must be an array");
@@ -330,12 +338,13 @@ export async function runWorkflow(entry: WorkflowEntry, budgetLimit: number, env
 /**
  * Resume a run from its journal: its script (or `code`) from its start, recorded calls answered from
  * the journal. Throws (nothing ran) when the run is unknown, running in a live process, finished
- * (without `code`), the code does not compile, or it has shell or tools.* calls in flight and no
- * `inFlight` decision.
+ * without failed agent or llm calls (and without `code`), the code does not compile, or it has
+ * shell or tools.* calls in flight and no `inFlight` decision.
  */
 export async function resumeWorkflow(request: ResumeRequest, env: RunEnv): Promise<WorkflowResult> {
 	const { entries, header, end } = runState(env.agentDir, request.id);
-	if (end && request.code === undefined && !RESUMABLE.has(end.status) && !(end.status === "failed" && retryableFailures(entries).length > 0)) {
+	// Also a run that completed: its failed agent and llm calls (a map with settle) run again.
+	if (end && request.code === undefined && !RESUMABLE.has(end.status) && retryableFailures(entries).length === 0) {
 		throw new Error(`workflow run ${request.id} ended (${end.status}); there is nothing to resume (pass code to continue it with changed code). Its result:\n\n${end.text}`);
 	}
 	if (request.code !== undefined) compile(header.entry.inline ? inlineModule(request.code) : request.code, header.entry.filename);
@@ -654,7 +663,10 @@ async function execute(header: RunHeader, recorded: readonly JournalEntry[], jou
 			}),
 		phase: (name: unknown, fn: unknown, options: unknown) => phases.run(name, fn, options),
 		plan: Object.freeze({ expect: (names: unknown) => phases.expect(names) }),
-		map: (items: unknown, fn: unknown, options: unknown) => mapItems(items, fn, options, controller.signal),
+		map: (items: unknown, fn: unknown, options: unknown) => {
+			const around = phases.signal();
+			return mapItems(items, fn, options, around ? AbortSignal.any([controller.signal, around]) : controller.signal);
+		},
 		sh,
 		log: (...values: unknown[]) => progress(values.map((v) => (typeof v === "string" ? v : show(v))).join(" ")),
 		changes: (paths?: unknown) => {
@@ -740,7 +752,7 @@ async function execute(header: RunHeader, recorded: readonly JournalEntry[], jou
 	if (failure !== undefined) details.error = interrupted ? `interrupted: ${(reason as Error).message}` : stopped ? (reason as Error).message : scriptStack(failure, entry.filename);
 	details.log = lines.slice(-PROGRESS_LINES);
 	const cutOff = stopped ? blockingCalls(readJournal(journal.path)).map((call) => `${call.kind} ${call.label}`) : [];
-	const retry = details.status === "failed" ? retryableFailures(readJournal(journal.path)).length : 0;
+	const retry = retryableFailures(readJournal(journal.path)).length;
 	const text = report(details, value, failure !== undefined, lines, env.cwd, { unused: durable.unused.map((call) => `${call.kind} ${call.label}`), cutOff, retry });
 	journal.append({ t: "end", at: Date.now(), status: details.status, ok: details.ok, cost: details.cost, text, ...(lingering.length ? { lingering } : {}) }, true);
 	// Delegation state stays for a resume (interrupted, stopped): reattaching agents need it.

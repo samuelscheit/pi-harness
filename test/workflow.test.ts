@@ -703,6 +703,72 @@ describe("phases", () => {
 		assert.equal(again.details.llmCalls, 2, "nothing asked again");
 	});
 
+	describe("map over phases with budgets", () => {
+		// Each llm() call costs $0.01; an item's phase allows $0.015, so item 'a' (two calls) goes over it.
+		const items = (settle: boolean) =>
+			[
+				"const out = await phase('wave', () => map(['a', 'b', 'c'], (x) => phase(x, async () => {",
+				"  await llm(`item ${x}`, { model: 'faux/faux-1' });",
+				"  if (x === 'a') await llm(`more ${x}`, { model: 'faux/faux-1' });",
+				"  return x;",
+				`}, { budget: 0.015 }), { concurrency: 1, settle: ${settle} }));`,
+				"return JSON.stringify(out.map((o) => (o.ok ? o.value : `${o.error.name}: ${o.error.message}`)));",
+			].join("\n");
+		const answers = () => respond(...Array.from({ length: 8 }, () => say("fine")));
+		const result = (text: string) => JSON.parse(text.split("\n\n").at(-1)!);
+
+		test("with settle, an item's own phase over its budget is that item's failure; the other items run, and a resume replays it the same way", async () => {
+			answers();
+			const first = await run(items(true), 1, { runtime: priced(runtime, 0.01) });
+			assert.equal(first.details.status, "completed", first.details.error);
+			assert.deepEqual(result(first.text), ["PhaseBudgetExceeded: phase a is over its budget of $0.01 ($0.0200 spent)", "b", "c"]);
+			assert.equal(first.details.llmCalls, 4);
+			const exits = readJournal(first.details.journal).flatMap((e) => (e.t === "phase" && e.ev === "exit" ? [`${e.id} ${e.status}`] : []));
+			assert.deepEqual(exits, ["wave#1/a#1 over budget", "wave#1/b#1 done", "wave#1/c#1 done", "wave#1 done"]);
+
+			// The recorded overrun of the ended phase replays as that item's failure again, not as the end of the map.
+			const again = await resumeWorkflow({ id: first.details.id, code: items(true) }, env({ runtime: priced(runtime, 0.01) }));
+			assert.equal(again.details.status, "completed", again.details.error);
+			assert.deepEqual(result(again.text), result(first.text));
+			assert.equal(again.details.replayedCalls, 4, "every call from the journal, none asked again");
+			assert.equal(again.details.cost.toFixed(2), first.details.cost.toFixed(2));
+		});
+
+		test("without settle, the overrun is one failed item of the MapError; the other items still run", async () => {
+			answers();
+			const { details } = await run(items(false), 1, { runtime: priced(runtime, 0.01) });
+			assert.equal(details.status, "failed");
+			assert.match(details.error!, /map: 1 of 3 items failed; the other 2 finished/);
+			assert.match(details.error!, /- items\[0\]: phase a is over its budget/);
+			assert.equal(details.llmCalls, 4);
+		});
+
+		test("a phase around the map over its budget ends the map: items not started yet never start", async () => {
+			answers();
+			const code = [
+				"try {",
+				"  await phase('wave', () => map(['a', 'b', 'c', 'd'], (x) => llm(`item ${x}`, { model: 'faux/faux-1' }), { concurrency: 1, settle: true }), { budget: 0.015 });",
+				"  return 'not thrown';",
+				"} catch (error) {",
+				"  return `${error.name}: ${error.message}`;",
+				"}",
+			].join("\n");
+			const { text, details } = await run(code, 1, { runtime: priced(runtime, 0.01) });
+			assert.equal(details.status, "completed", details.error);
+			assert.equal(text.split("\n\n").at(-1), "PhaseBudgetExceeded: phase wave is over its budget of $0.01 ($0.0200 spent)");
+			// Let a map that went on start its next item, if it would.
+			await new Promise((r) => setTimeout(r, 50));
+			assert.equal(readJournal(details.journal).filter((e) => e.t === "start" && e.kind === "llm").length, 2, "c and d never started");
+		});
+
+		test("the run's budget used up still ends a map with settle", async () => {
+			answers();
+			const { details } = await run(items(true).replace("{ budget: 0.015 }", "{ budget: 5 }"), 0.015, { runtime: priced(runtime, 0.01) });
+			assert.equal(details.status, "over budget");
+			assert.equal(readJournal(details.journal).filter((e) => e.t === "start" && e.kind === "llm").length, 2, "nothing started after the budget ran out");
+		});
+	});
+
 	test("a delegate's run inside a phase starts with the phase path and the plan, unless header: false; outside phases nothing", async () => {
 		const firsts: string[] = [];
 		const record = (context: Context) => {

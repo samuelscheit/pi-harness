@@ -602,6 +602,35 @@ describe("resume", () => {
 		await assert.rejects(resumeWorkflow({ id: broken.details.id }, env()), /ended \(failed\); there is nothing to resume/);
 	});
 
+	test("a completed run whose failed calls map settled resumes without code: only they run again, with the recorded code; then nothing is left", async () => {
+		let failing = true;
+		faux.setResponses(Array.from({ length: 20 }, () => (context: { messages: { role: string; content: unknown }[] }) => {
+			llmRequests++;
+			const asked = JSON.stringify(context.messages.at(-1)?.content);
+			if (failing && (asked.includes("item b") || asked.includes("item d"))) return fauxAssistantMessage("", { stopReason: "error", errorMessage: "insufficient_quota" });
+			return fauxAssistantMessage(`answer ${asked.match(/item (\w)/)?.[1]}`);
+		}));
+		const script = [
+			"const out = await map(['a', 'b', 'c', 'd'], (x) => llm(`item ${x}`, { model: 'faux/faux-1' }), { concurrency: 2, settle: true });",
+			"return out.map((o) => (o.ok ? o.value : 'failed')).join(' | ');",
+		].join("\n");
+		const first = await runWorkflow({ source: script, filename: INLINE_FILE, inline: true }, 1, env());
+		assert.equal(first.details.status, "completed", first.details.error);
+		assert.equal(resultOf(first.text), "answer a | failed | answer c | failed");
+		assert.match(first.text, new RegExp(`2 agent or llm calls failed\\. workflow \\{ resume: "${first.details.id}" \\} runs them again`));
+		const asked = llmRequests;
+		failing = false;
+		const resumed = await resumeWorkflow({ id: first.details.id }, env());
+		assert.equal(resumed.details.status, "completed", resumed.details.error);
+		assert.equal(resultOf(resumed.text), "answer a | answer b | answer c | answer d");
+		assert.equal(llmRequests - asked, 2, "only the two failed items asked again");
+		assert.equal(resumed.details.retriedCalls, 2);
+		assert.equal(resumed.details.replayedCalls, 2);
+		assert.doesNotMatch(resumed.text, /calls? failed\. workflow/);
+		assert.equal(readJournal(journalPath(join(dir, "agent"), first.details.id)).filter((e) => e.t === "edit").length, 0, "the recorded code ran, no edit");
+		await assert.rejects(resumeWorkflow({ id: first.details.id }, env()), /ended \(completed\); there is nothing to resume/);
+	});
+
 	test("an llm call in flight runs again", async () => {
 		const first = await runWorkflow({ source: SCRIPT, filename: INLINE_FILE, inline: true }, 1, env());
 		crashAt(first.details.id, (e) => e.t === "done" && e.key.startsWith("llm:") && e.value === JSON.parse(resultOf(first.text)).a);

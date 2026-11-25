@@ -115,7 +115,8 @@ type Thinking = "off" | "minimal" | "low" | "medium" | "high";
  * Map over items with at most `concurrency` (default 4) calls at once. A failing item does not stop
  * the others: all run, then a MapError lists the failed ones (`.failed` indexes, `.results`), and a
  * resume runs only those again. With `settle: true` it never throws for an item and returns each
- * one's outcome. A budget used up or a stop ends it at once.
+ * one's outcome. An item's own phase over its budget is that item's failure. The run's budget used
+ * up, a phase around the map over its budget, or a stop ends it at once.
  */
 declare function map<T, R>(items: readonly T[], fn: (item: T, index: number) => Promise<R>, options: { concurrency?: number; settle: true }): Promise<({ ok: true; value: R } | { ok: false; error: Error })[]>;
 declare function map<T, R>(items: readonly T[], fn: (item: T, index: number) => Promise<R>, options?: { concurrency?: number; settle?: false }): Promise<R[]>;
