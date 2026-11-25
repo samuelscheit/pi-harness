@@ -175,7 +175,9 @@ describe("scripts", () => {
 			1,
 			{ signal: controller.signal },
 		);
-		await new Promise((r) => setTimeout(r, 300));
+		// Stop once both first items run: a fixed delay raced the run's start on a loaded machine.
+		const startedCount = () => (existsSync(join(repo, "started")) ? readFileSync(join(repo, "started"), "utf8").split("\n").filter(Boolean).length : 0);
+		for (const deadline = Date.now() + 10_000; startedCount() < 2 && Date.now() < deadline; ) await new Promise((r) => setTimeout(r, 20));
 		controller.abort(new Error("stop now"));
 		const { details } = await pending;
 		assert.equal(details.status, "aborted");
