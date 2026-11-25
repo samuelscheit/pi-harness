@@ -10,8 +10,8 @@
 //   MAX_REMINDERS times, then the run fails. Each run needs its own result. A call that is the only
 //   one of its response ends the run (`terminate`): a closing summary would be one more paid turn
 //   re-reading the whole context, for text the parent does not read (2026-11-23: t3 explorers wrote
-//   one after every result). The message that submits ends with the result as JSON
-//   (RESULT_HEADING), and so does a final message after one, so the run's last message carries it
+//   one after every result). The text of the message that submits ends with the result as JSON
+//   (RESULT_HEADING, placed before its tool calls), and so does a final message after one, so the run's last message carries it
 //   to whoever reads the task's result (t3's summary, the parent's wake message); a submitted result releases the session's background
 //   jobs (../background/work.ts `releaseWork`), so t3 delivers it without waiting for them, and the
 //   next run (by the parent or the user) holds them again until it submits;
@@ -231,7 +231,12 @@ export function delegatedChild(pi: ExtensionAPI, dir: string): DelegatedChild {
 		const final = child.state.submitted && message.stopReason === "stop" && calls.length === 0;
 		if (!submit && !final) return;
 		const text = `${RESULT_HEADING}${JSON.stringify(submit ? submit.arguments : child.state.result, null, 2)}\n\`\`\``;
-		return { message: { ...message, content: [...message.content, { type: "text", text }] } };
+		// The result goes before the tool calls: the message is replayed in later requests, and a text
+		// block after a tool call is a shape no model writes and providers reject (Anthropic: 400 "does
+		// not support assistant message prefill" on the request after a submit that failed validation).
+		const at = message.content.findIndex((block) => block.type === "toolCall");
+		const content = at < 0 ? [...message.content, { type: "text" as const, text }] : message.content.toSpliced(at, 0, { type: "text" as const, text });
+		return { message: { ...message, content } };
 	});
 
 	// Compactions, for a parent's /compact (delegate's compact() checks that one happened).

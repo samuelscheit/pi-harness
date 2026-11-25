@@ -1746,6 +1746,10 @@ function convertMessages(
 			}
 		} else if (msg.role === "assistant") {
 			const blocks: ContentBlockParam[] = [];
+			// A turn that calls tools ends with its `tool_use` blocks, the shape Claude writes. A block
+			// after them (an extension's text, a reply from another provider) makes Anthropic reject the
+			// next request with "This model does not support assistant message prefill".
+			const toolUses: ContentBlockParam[] = [];
 
 			for (const block of msg.content) {
 				if (block.type === "text") {
@@ -1790,7 +1794,7 @@ function convertMessages(
 						});
 					}
 				} else if (block.type === "toolCall") {
-					blocks.push({
+					toolUses.push({
 						type: "tool_use",
 						id: block.id,
 						name: isOAuthToken ? toClaudeCodeName(block.name) : block.name,
@@ -1798,6 +1802,7 @@ function convertMessages(
 					});
 				}
 			}
+			blocks.push(...toolUses);
 			if (blocks.length === 0) continue;
 			flushPendingSystemMessages();
 			const messageIndex = params.length;

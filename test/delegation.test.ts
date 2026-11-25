@@ -622,7 +622,7 @@ describe("delegate() in t3", () => {
 			"const a = delegate({ target: { model: 'faux/faux-1' }, tools: ['read'], schema: { type: 'object', properties: { verdict: { type: 'string', enum: ['ok', 'bad'] }, score: { type: 'number' } }, required: ['verdict', 'score'], additionalProperties: false } });\nreturn JSON.stringify(await a.run('Judge it'));",
 			(context) => {
 				seen.push(context);
-				if (seen.length === 1) return call("submit_result", { verdict: "maybe", score: 1 });
+				if (seen.length === 1) return callSaying("Judging.", "submit_result", { verdict: "maybe", score: 1 });
 				return callSaying("Submitted.", "submit_result", { verdict: "ok", score: "0.5" });
 			},
 		);
@@ -636,6 +636,14 @@ describe("delegate() in t3", () => {
 		assert.equal(error.role, "toolResult");
 		assert.equal(error.role === "toolResult" && error.isError, true);
 		assert.match(textOf(error.content), /verdict/);
+		// The submitting message carries the result before its tool call: it is replayed in the next
+		// request, and a block after a tool call made Anthropic reject that request (2026-11-24).
+		const submitting = seen[1]!.messages.findLast((m) => m.role === "assistant")!;
+		assert.deepEqual(
+			submitting.role === "assistant" && submitting.content.map((block) => block.type),
+			["text", "text", "toolCall"],
+		);
+		assert.equal(textOf(submitting.content), `Judging.\n${RESULT_HEADING}{\n  "verdict": "maybe",\n  "score": 1\n}\n\`\`\``);
 	});
 
 	test("schema: a child that never submits is reminded twice, then the run fails", async () => {
