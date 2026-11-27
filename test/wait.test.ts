@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { commandsIn, startsSubshellJobs } from "../extensions/bash/commands.ts";
-import { fastGhPolls, filePolls, foregroundWaits, PI_WAIT_HINT, processPolls, sleepSeconds, type WaitHint, waitRefusal } from "../extensions/bash/wait.ts";
+import { fastGhPolls, filePolls, foregroundWaits, PI_WAIT_HINT, processPolls, sleepSeconds, sleptSeconds, type WaitHint, waitRefusal } from "../extensions/bash/wait.ts";
 
 describe("refused: a foreground wait", () => {
 	for (const [command, waits] of [
@@ -97,7 +97,6 @@ describe("allowed", () => {
 		"cat <<'EOF'\ngh run watch 1\nsleep 60\nEOF",
 		"git commit -m 'feat: refuse gh run watch and sleep 60' a.ts",
 		"# sleep 60\necho ok",
-		"python3 -c 'import time; time.sleep(60)'",
 		"",
 	]) {
 		test(JSON.stringify(command), () => {
@@ -155,7 +154,7 @@ describe("where commands run", () => {
 describe("message", () => {
 	test("names the waits, says why and what to do instead", () => {
 		const text = waitRefusal("timeout 3000 gh run watch 1 --exit-status; sleep 5; sleep 5")!;
-		assert.match(text, /^Not run: this command waits idly in the foreground \(CI watch, or 10s or more of `sleep`\):\n- `timeout 3000 gh run watch 1 --exit-status`\n- `sleep 5`\n/);
+		assert.match(text, /^Not run: this command waits idly in the foreground \(CI watch, or 10s or more of sleep: `sleep`, or a `python -c`\/`perl -e`\/`node -e` one-liner that sleeps\):\n- `timeout 3000 gh run watch 1 --exit-status`\n- `sleep 5`\n/);
 		assert.equal(text.match(/- `sleep 5`/g)?.length, 1, "the same command is listed once");
 		assert.match(text, /2026-11-17/);
 		assert.match(text, /`gh run watch <id> --exit-status > ci\.log 2>&1 &`/);
@@ -414,5 +413,56 @@ describe("allowed: file checks that do not wait, service probes", () => {
 		assert.match(text, /^Not run: [^\n]*:\n- `grep -q DONE build\.log`\n- `sleep 3`\nWhen the producer dies/);
 		assert.match(text, /Wait on the producer itself[^\n]*HINT\. Then read the file once\./);
 		assert.match(text, /until nc -z localhost 5432/);
+	});
+});
+
+describe("an interpreter one-liner that sleeps counts as sleep", () => {
+	// The incident of 2026-11-12: CI polled with a Python sleep, which no `sleep` rule saw.
+	const incident = `cd repo; until [ "$(gh run view 43268424420 --json status --jq .status 2>/dev/null)" = completed ]; do python3 -c 'import time; time.sleep(50)'; done; gh run view 43268424420 --json conclusion`;
+	test("the incident: a foreground wait and a fast gh poll", () => {
+		assert.deepEqual(foregroundWaits(incident), ["python3 -c 'import time; time.sleep(50)'"]);
+		assert.deepEqual(fastGhPolls(incident).map((p) => p.seconds), [50]);
+		assert.match(waitRefusal(incident)!, /one-liner that sleeps/);
+	});
+	for (const [command, seconds] of [
+		["python3 -c 'import time; time.sleep(50)'", 50],
+		["python -c 'from time import sleep; sleep(12.5)'", 12.5],
+		["python3.12 -Ic 'import time; time.sleep(10)'", 10],
+		["/usr/bin/python3 -c 'import time; time.sleep(5); time.sleep(5)'", 10],
+		["perl -e 'sleep 30'", 30],
+		["perl -E 'sleep(30); say 1'", 30],
+		["ruby -e 'sleep 15'", 15],
+		["node -e 'setTimeout(() => {}, 20000)'", 20],
+		["node --eval 'setTimeout(function () { process.exit(0) }, 60000)'", 60],
+		["bun -e 'await Bun.sleep(15000)'", 15],
+		["timeout 100 python3 -c 'import time; time.sleep(90)'", 90],
+	] as const) {
+		test(command, () => {
+			const [run] = commandsIn(command).filter((c) => c.name !== "timeout");
+			assert.equal(sleptSeconds(run!), seconds);
+			assert.deepEqual(foregroundWaits(command), [command]);
+		});
+	}
+	for (const command of [
+		// Short, not literal, not a one-liner, or not run in the foreground.
+		"python3 -c 'import time; time.sleep(0.5)'",
+		"python3 -c 'import time; time.sleep(n)'",
+		"node -e 'setTimeout(done, 500)'",
+		"python3 -c 'print(sum(range(10)))'",
+		"python3 sleep.py 50",
+		"python3 -m http.server 8000 &",
+		"python3 -c 'import time; time.sleep(50)' > out.log 2>&1 &",
+		"perl -ne 'print if /sleep 50/' log",
+		"echo 'time.sleep(50)'",
+		"node script.js --sleep 50000",
+		"rg -n 'time.sleep(50)' src",
+		"python3 - <<'PY'\nimport time; time.sleep(50)\nPY",
+	]) {
+		test(`allowed: ${command}`, () => assert.deepEqual(foregroundWaits(command), []));
+	}
+	test("a non-literal one-liner sleep still makes a loop a poll", () => {
+		assert.equal(filePolls("until [ -s out.json ]; do python3 -c 'import time; time.sleep(t)'; done").length, 2);
+		assert.equal(processPolls("while kill -0 $pid; do perl -e 'sleep 1'; done").length, 2);
+		assert.deepEqual(filePolls("until curl -s localhost:3000; do python3 -c 'import time; time.sleep(1)'; done"), []);
 	});
 });

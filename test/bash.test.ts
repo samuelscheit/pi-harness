@@ -468,7 +468,7 @@ describe("a foreground wait", () => {
 		await s.prompt("push and check CI");
 		const texts = toolTexts(s);
 		assert.ok(!existsSync(ran), "nothing of the refused command ran");
-		assert.match(texts[0]!, /^Not run: this command waits idly in the foreground \(CI watch, or 10s or more of `sleep`\):\n- `timeout 3000 gh run watch 1 --exit-status > \/dev\/null 2>&1`\n/);
+		assert.match(texts[0]!, /^Not run: this command waits idly in the foreground \(CI watch, or 10s or more of sleep: `sleep`, or a `python -c`\/`perl -e`\/`node -e` one-liner that sleeps\):\n- `timeout 3000 gh run watch 1 --exit-status > \/dev\/null 2>&1`\n/);
 		assert.match(texts[0]!, /`gh run watch <id> --exit-status > ci\.log 2>&1 &`/);
 		assert.match(texts[1]!, /^Not run: this command waits idly in the foreground [^\n]*\n- `sleep 20`\n/);
 		assert.match(texts[2]!, /^started\n/);

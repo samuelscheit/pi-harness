@@ -38,6 +38,12 @@
 // line, the loop never ends. Readiness probes of a service stay allowed: they check the service,
 // not a file (`until curl -s …`, `until nc -z …`, `until pg_isready`, `curl … | grep -q ok`), and so
 // does `-S`, the test for a socket a service opens.
+// A sleep counts in whatever program it runs: an interpreter one-liner that sleeps is a `sleep` (on
+// 2026-11-12 an agent polled CI with `until [ "$(gh run view <id> …)" = completed ]; do python3 -c
+// 'import time; time.sleep(50)'; done`, which no `sleep` rule saw, and the user broke in: "this is
+// taking way too long"). Counted: `python… -c`, `perl -e`/`-E` and `ruby -e` code calling `sleep`
+// (`time.sleep(50)`, `sleep 50`), and `node`/`bun` `-e`/`--eval`/`-p`/`--print` code calling
+// `setTimeout(…, ms)` or `Bun.sleep(ms)`. Scripts in files or heredocs are not read.
 // Not refused: `wait` for a job the command started (`job & wait`), which the 2-minute move to the
 // background (../background) bounds.
 //
@@ -63,6 +69,47 @@ export function sleepSeconds(args: readonly string[]): number | undefined {
 	return total;
 }
 
+/** An interpreter whose one-liner can sleep: the options that take its code, and its sleep calls with their duration argument, in `unit` seconds. */
+interface OneLiner {
+	readonly code: RegExp;
+	readonly calls: RegExp;
+	readonly unit: number;
+}
+
+/** A `sleep` statement of Perl or Ruby: at the start of a statement or block, not inside a pattern (`/sleep 50/`). */
+const SCRIPT_SLEEP = /(?:^|[;{}]|\b(?:do|then|else)\b)\s*sleep\b\s*\(?\s*([\w.$]*)/gm;
+const ONE_LINERS: readonly { name: RegExp; liner: OneLiner }[] = [
+	{ name: /^python[\d.]*$/, liner: { code: /^-[A-Za-z]*c$/, calls: /\bsleep\s*\(\s*([\w.$]*)/g, unit: 1 } },
+	{ name: /^perl[\d.]*$/, liner: { code: /^-[A-Za-z]*[eE]$/, calls: SCRIPT_SLEEP, unit: 1 } },
+	{ name: /^ruby[\d.]*$/, liner: { code: /^-[A-Za-z]*e$/, calls: SCRIPT_SLEEP, unit: 1 } },
+	{
+		name: /^(?:node|bun)$/,
+		liner: { code: /^(?:-e|--eval|-p|--print)$/, calls: /\b(?:setTimeout\s*\((?:[^(),]|\([^()]*\))*,\s*|Bun\.sleep(?:Sync)?\s*\(\s*)([\w.$]*)/g, unit: 0.001 },
+	},
+];
+
+/** The durations, in seconds, of the sleeps in an interpreter one-liner (NaN for one that is not literal); undefined when `command` is none or does not sleep. */
+function oneLinerSleeps({ name, args }: RunCommand): number[] | undefined {
+	const base = name.slice(name.lastIndexOf("/") + 1);
+	const liner = ONE_LINERS.find((entry) => entry.name.test(base))?.liner;
+	if (!liner) return undefined;
+	const code = args.filter((_, i) => i > 0 && liner.code.test(args[i - 1]!));
+	const seconds = code.flatMap((text) => [...text.matchAll(liner.calls)].map(([, value]) => (/^(\d+(?:\.\d*)?|\.\d+)$/.test(value!) ? Number(value) * liner.unit : Number.NaN)));
+	return seconds.length > 0 ? seconds : undefined;
+}
+
+/** Whether `command` sleeps, for however long: `sleep`, or an interpreter one-liner that sleeps. */
+function sleeps(command: RunCommand): boolean {
+	return command.name === "sleep" || oneLinerSleeps(command) !== undefined;
+}
+
+/** The seconds `command` sleeps: `sleep`'s, or an interpreter one-liner's (`python3 -c 'time.sleep(50)'`); undefined when it does not sleep or not for a literal duration. */
+export function sleptSeconds(command: RunCommand): number | undefined {
+	if (command.name === "sleep") return sleepSeconds(command.args);
+	const seconds = oneLinerSleeps(command);
+	return seconds?.every(Number.isFinite) ? seconds.reduce((sum, s) => sum + s, 0) : undefined;
+}
+
 /** Whether `command` watches CI until it ends: `gh run watch`, `gh pr checks --watch`. */
 function watchesCi({ name, args }: RunCommand): boolean {
 	if (name !== "gh") return false;
@@ -75,8 +122,7 @@ export function foregroundWaits(source: string): string[] {
 	const commands = commandsIn(source).filter((command) => !command.background);
 	const sleeps = new Map<RunCommand["loop"], { seconds: number; commands: RunCommand[] }>();
 	for (const command of commands) {
-		if (command.name !== "sleep") continue;
-		const seconds = sleepSeconds(command.args);
+		const seconds = sleptSeconds(command);
 		if (seconds === undefined) continue;
 		const scope = sleeps.get(command.loop) ?? { seconds: 0, commands: [] };
 		scope.seconds += seconds;
@@ -95,8 +141,8 @@ export function fastGhPolls(source: string): { gh: string[]; sleep: string; seco
 	const commands = commandsIn(source);
 	const polls = new Map<NonNullable<RunCommand["loop"]>, { seconds: number; sleeps: RunCommand[] }>();
 	for (const command of commands) {
-		if (command.name !== "sleep" || !command.loop) continue;
-		const seconds = sleepSeconds(command.args);
+		if (!command.loop) continue;
+		const seconds = sleptSeconds(command);
 		if (seconds === undefined) continue;
 		const poll = polls.get(command.loop) ?? { seconds: 0, sleeps: [] };
 		poll.seconds += seconds;
@@ -164,9 +210,9 @@ function foreground(source: string): RunCommand[] {
 
 /** Of `commands`, those that poll: in a loop that sleeps and runs a command `checks` accepts, those commands and the loop's sleeps. */
 function sleepingPolls(commands: readonly RunCommand[], checks: (command: RunCommand) => boolean): Set<RunCommand> {
-	const sleepingLoops = new Set(commands.flatMap((command) => (command.name === "sleep" && command.loop ? [command.loop] : [])));
+	const sleepingLoops = new Set(commands.flatMap((command) => (sleeps(command) && command.loop ? [command.loop] : [])));
 	const polling = new Set([...sleepingLoops].filter((loop) => commands.some((command) => checks(command) && command.loops?.includes(loop))));
-	return new Set(commands.filter((command) => command.loops?.some((loop) => polling.has(loop)) && (checks(command) || (command.name === "sleep" && polling.has(command.loop!)))));
+	return new Set(commands.filter((command) => command.loops?.some((loop) => polling.has(loop)) && (checks(command) || (sleeps(command) && polling.has(command.loop!)))));
 }
 
 /** The commands in `source` that watch a running process in the foreground: process checks in a loop that sleeps, with its sleeps; `tail -f`; `watch`. */
@@ -202,7 +248,7 @@ export function waitRefusal(source: string, hint: WaitHint = PI_WAIT_HINT): stri
 	if (waits.length > 0)
 		parts.push(
 			refusalText(
-				`waits idly in the foreground (CI watch, or ${SLEEP_LIMIT_S}s or more of \`sleep\`)`,
+				`waits idly in the foreground (CI watch, or ${SLEEP_LIMIT_S}s or more of sleep: \`sleep\`, or a \`python -c\`/\`perl -e\`/\`node -e\` one-liner that sleeps)`,
 				waits,
 				"The turn would idle until it ends; on 2026-11-17 the user corrected agents that waited on CI instead of continuing with the rest of the work.",
 				`Start the wait as a background job, its output in a file: \`gh run watch <id> --exit-status > ci.log 2>&1 &\`. ${hint.background} Continue with the next task right away; collect all CI failures and fix them in one pass at the end.`,
