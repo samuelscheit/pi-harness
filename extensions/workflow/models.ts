@@ -12,6 +12,7 @@
 
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { bannedModelRefusal, bannedModels } from "../lib/banned-models.ts";
 
 /**
  * Prompt cache retention of every workflow request (llm() and agent() children). Their requests come
@@ -40,8 +41,10 @@ export function thinkingOption(value: unknown, caller: string): Thinking {
 /** "provider/a, provider/b, …" for an error. */
 const listed = (provider: string, ids: Iterable<string>) => [...ids].map((id) => `${provider}/${id}`).join(", ") || "none";
 
-/** Resolve "provider/id" in the catalog; throws when malformed, unknown (naming the provider's models) or without credentials. */
+/** Resolve "provider/id" in the catalog; throws when banned for work (config/models.json), malformed, unknown (naming the provider's models) or without credentials. */
 export function resolveModel(runtime: ModelRuntime, spec: string) {
+	const banned = bannedModelRefusal(spec, bannedModels());
+	if (banned) throw new Error(banned);
 	const slash = spec.indexOf("/");
 	if (slash <= 0) throw new Error(`model must be "provider/id", got "${spec}"`);
 	const provider = spec.slice(0, slash);

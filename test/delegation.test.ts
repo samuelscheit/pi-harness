@@ -971,6 +971,22 @@ describe("t3's delegate_task as the harness extends it", () => {
 		assert.match(refused[3]!, /schema must be a JSON Schema of an object/);
 		assert.deepEqual(callsOf("delegate_task").map((c) => c.args), [{ task: "plain", mode: "wait" }], "only the plain call reached t3, unchanged");
 	});
+
+	test("a banned model (config/models.json) as target, also as t3's JSON string of a target or with a provider prefix, is refused before t3 is called", async () => {
+		const { results } = await parentCalls(
+			[
+				{ name: `${T3_PREFIX}delegate_task`, args: { task: "x", target: { providerInstanceId: "pi", model: "gateway/GPT-5.6" } } },
+				{ name: `${T3_PREFIX}delegate_task`, args: { task: "x", target: JSON.stringify({ model: "gpt-6-luna" }) } },
+				{ name: `${T3_PREFIX}delegate_task`, args: { task: "x", target: { model: "gpt-6-luna-high" }, schema: { type: "object", properties: {} } } },
+				{ name: `${T3_PREFIX}delegate_task`, args: { task: "allowed", target: { model: "gpt-5.60" } } },
+			],
+			() => say("child done"),
+		);
+		const refused = results.filter((r) => r.isError).map((r) => r.text);
+		assert.equal(refused.length, 3);
+		for (const text of refused) assert.match(text, /is banned for work .*gemini-4-neon.*anthropic\/claude-opus-5-5/);
+		assert.deepEqual(callsOf("delegate_task").map((c) => c.args), [{ task: "allowed", target: { model: "gpt-5.60" } }], "only the allowed model reached t3");
+	});
 });
 
 describe("the handle", () => {

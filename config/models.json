@@ -1,0 +1,7 @@
+{
+	"banned": {
+		"ids": ["gpt-6-luna", "gpt-5.6"],
+		"why": "the user considers their output unreliable (rule never-use-luna-model)",
+		"instead": "Gemini 4 Neon (T3 provider `antigravity`, model `gemini-4-neon`) or anthropic/claude-opus-5-5"
+	}
+}

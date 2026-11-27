@@ -284,6 +284,13 @@
 //   the run, which goes on once the question is answered. A steer that still crosses a question on
 //   the wire fails the turn, and that refusal now replaces agy like a lost session, so the next turn
 //   runs on a fresh process that loaded the session instead of the blocked prompt.
+// - delegate-banned-models (no delegated task on a model the user banned): the user banned
+//   gpt-6-luna and GPT 5.6 for any work ("NEVER EVER USE GPT 5.6"), and agents still delegated to
+//   them. Pi's own checks (extensions/lib/banned-models.ts) cover only Pi callers; t3's
+//   `delegate_task` now refuses, for every provider, a target model or a resolved one (inherited,
+//   forked, a template's) that config/models.json `banned` names, with what to use instead. The
+//   check is the harness's own function, bundled as source, reading the file of the current
+//   release (`<agent dir>/harness/current`) at each call; without one nothing is refused.
 //
 // Usage: node scripts/patch-t3.ts [path/to/T3 Code.app]   (default: T3 Code (Nightly))
 // Idempotent per patch: one already applied (its marker present) is skipped. The original archive
@@ -301,6 +308,7 @@ import { copyFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { AGY_PLUGINS_DIRNAME, registerAgyPlugin } from "../agy/build.ts";
+import { bannedModelId, bannedModelRefusal } from "../extensions/lib/banned-models.ts";
 import { currentLink } from "../extensions/lib/release.ts";
 import { packedFiles, readFile, readHeader, replaceFiles } from "./lib/asar.ts";
 
@@ -328,6 +336,21 @@ function followupHeldForChildWork(runs, progress, taskId) {
 	const over = ["completed", "failed", "cancelled", "interrupted", "rolled_back"];
 	return runs.every((run) => run.delegatedTaskId === taskId || over.includes(run.status) || run.status === "queued" && run.queueHeld === true);
 }`;
+
+/** delegate-banned-models: the harness's check, run as bundled on the current release's config/models.json (needs delegate-template-tool's piTemplatesDir). */
+export const BANNED_MODELS = String.raw`/** pi-harness (scripts/patch-t3.ts delegate-banned-models): models banned for work, config/models.json of the current pi-harness release. */
+${bannedModelId}
+${bannedModelRefusal}
+function piHarnessBannedModel(model, env = process.env) {
+	let banned;
+	try {
+		banned = JSON.parse(NodeFS.readFileSync(NodePath.join(NodePath.dirname(piTemplatesDir(env)), "harness", "current", "config", "models.json"), "utf8")).banned;
+	} catch {
+		return void 0;
+	}
+	return bannedModelRefusal(model, banned);
+}
+`;
 
 /** Identifies the bundled orchestrator (with ThreadManagementService), which t3 moved out of the Pi adapter's chunk. */
 const ORCHESTRATOR_FILE = 'fn("Orchestrator.finalizeAppOwnedSubagentTask")';
@@ -2060,6 +2083,31 @@ export const PATCHES: Patch[] = [
 			[
 				"\t\tawait runPromise(runAcpMcpStdioBridge({\n\t\t\tendpoint,\n\t\t\tauthorization,\n",
 				"\t\tawait runPromise(runAcpMcpStdioBridge({\n\t\t\tendpoint,\n\t\t\tauthorization,\n\t\t\theaders: piHarnessBridgeHeaders(),\n",
+			],
+		],
+	},
+	{
+		name: "delegate-banned-models",
+		file: 'fn("OrchestratorMcpService.delegateTask")',
+		// Uses delegate-template-tool's anchors and its piTemplatesDir.
+		marker: "piHarnessBannedModel(",
+		edits: [
+			["function taskPrompt(input, forkedFrom) {", `${BANNED_MODELS}function taskPrompt(input, forkedFrom) {`],
+			[
+				"\t\t\tconst environmentId = input.target === void 0 ? void 0 : remoteTarget(callerScope, input.target.environmentId);",
+				[
+					"\t\t\tconst bannedTarget = input.target === void 0 ? void 0 : piHarnessBannedModel(input.target.model);",
+					'\t\t\tif (bannedTarget !== void 0) return yield* failure$2("invalid_request", bannedTarget);',
+					"\t\t\tconst environmentId = input.target === void 0 ? void 0 : remoteTarget(callerScope, input.target.environmentId);",
+				].join("\n"),
+			],
+			[
+				"\t\t\tconst targetDriver = providers.find((provider) => provider.instanceId === target.modelSelection.instanceId)?.driver;",
+				[
+					"\t\t\tconst targetDriver = providers.find((provider) => provider.instanceId === target.modelSelection.instanceId)?.driver;",
+					"\t\t\tconst bannedModel = piHarnessBannedModel(target.modelSelection.model);",
+					'\t\t\tif (bannedModel !== void 0) return yield* failure$2("invalid_request", bannedModel);',
+				].join("\n"),
 			],
 		],
 	},

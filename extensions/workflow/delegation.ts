@@ -26,6 +26,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { bannedTargetRefusal } from "../lib/banned-models.ts";
 
 export const MARKER = "harness-delegation";
 export const SUBMIT_TOOL = "submit_result";
@@ -89,7 +90,9 @@ export const HARNESS_KEYS = Object.keys(DELEGATE_EXTENSION) as (keyof typeof DEL
 
 /** Why delegate_task arguments are invalid for the harness's part, or undefined. */
 export function delegateProblem(input: Record<string, unknown>): string | undefined {
-	const { schema, system, tools, fork, forkThreadId, template } = input;
+	const { schema, system, tools, fork, forkThreadId, template, target } = input;
+	const banned = bannedTargetRefusal(target);
+	if (banned) return banned;
 	if (schema !== undefined && (typeof schema !== "object" || schema === null || (schema as { type?: unknown }).type !== "object")) {
 		return 'schema must be a JSON Schema of an object ({ type: "object", properties: … })';
 	}
