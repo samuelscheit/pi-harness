@@ -13,13 +13,14 @@ import {
 	MAX_OBJECTIVE,
 	overBudget,
 	type PendingJob,
-	pendingText,
+	pendingNote,
 	sectionText,
 	type Spend,
 } from "../extensions/goal/goal.ts";
 import { CHECK_TIMEOUT_MS, MAX_IDLE_CONTINUES, WAIT_NUDGE_MS } from "../extensions/goal/index.ts";
 import { type AskStatus, planWait, statusAnswer } from "../extensions/goal/wait.ts";
 import { runShell } from "../extensions/lib/process.ts";
+import { runningWork } from "./running-work.ts";
 import { T3Mcp } from "./t3-mcp.ts";
 import { type AgyGoalState, loadGoalState, pluginDataDir, saveGoalState } from "./state.ts";
 
@@ -278,12 +279,18 @@ export function evaluateGoalStop(
 	const state = loadGoalState(conversationId, dataDir);
 	const goal = state.goal;
 	if (!goal || goal.status !== "active") {
-		// Without a goal the turn may end, but not silently while agy's own background work runs: once
-		// per user message the agent is told to go on with what does not depend on it (Pi's pendingText).
-		if (payload.fullyIdle !== false || state.pendingTold) return { decision: "allow" };
-		state.pendingTold = true;
-		saveGoalState(conversationId, state, dataDir);
-		return { decision: "continue", reason: pendingText([AGY_BACKGROUND], now) };
+		// Without a goal the turn may end, but not silently while work runs the agent was not told about
+		// since the user's last message: its background commands and delegated tasks (the transcript),
+		// else agy's own background work as its Stop hook reports it (Pi's pendingNote).
+		const jobs = runningWork(payload.transcriptPath);
+		if (payload.fullyIdle === false && !jobs.some((job) => job.key.startsWith("background "))) jobs.push(AGY_BACKGROUND);
+		const told = state.told ?? [];
+		const pending = pendingNote(jobs, told, now);
+		if (pending.told.join("\n") !== told.join("\n")) {
+			state.told = pending.told;
+			saveGoalState(conversationId, state, dataDir);
+		}
+		return pending.note ? { decision: "continue", reason: pending.note } : { decision: "allow" };
 	}
 
 	const spent = goalSpend(state, payload.transcriptPath);

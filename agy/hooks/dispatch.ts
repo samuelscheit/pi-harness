@@ -14,7 +14,8 @@ import { refusalText } from "../../extensions/bash/commands.ts";
 import { gitRefusal } from "../../extensions/bash/git.ts";
 import { messageFileRefusal } from "../../extensions/bash/message.ts";
 import { type WaitHint, waitRefusal } from "../../extensions/bash/wait.ts";
-import { sectionText } from "../../extensions/goal/goal.ts";
+import { PENDING_HEAD, sectionText } from "../../extensions/goal/goal.ts";
+import { isT3Notification } from "../../extensions/lib/user-input.ts";
 import { agyArms, armBodies, sharedConversationId } from "../experiments.ts";
 import { HARNESS_ROOT, RELEASE } from "../../extensions/lib/repository.ts";
 import { ago, parseObject, str } from "../../extensions/lib/t3-result.ts";
@@ -379,7 +380,8 @@ function handlePreInvocation(payload: HookPayload, dataDir: string, harnessRoot:
 	const userInput = payload.lastUserInput?.trim();
 	if (userInput && userInput !== goalState.lastUserInput) {
 		goalState.lastUserInput = userInput;
-		goalState.pendingTold = false;
+		// The user's words start a new stretch; T3's wakes and the harness's own queued note do not.
+		if (!isT3Notification(userInput) && !userInput.startsWith(PENDING_HEAD)) goalState.told = [];
 		goalChanged = true;
 		if (goalState.goal?.status === "blocked") {
 			goalState.goal = { ...goalState.goal, status: "active", reason: undefined };
@@ -446,11 +448,13 @@ function handleStop(payload: HookPayload, dataDir: string, now: number): Record<
 /**
  * The end of a turn under T3's `agy acp`, whose Stop hook runs only when the session closes and
  * whose `continue` is ignored: an active goal is held by queueing its continuation to the thread
- * (main, `queueToThread`). The agy CLI holds it with Stop.
+ * (main, `queueToThread`), and without one so is a turn that ends while background commands or
+ * delegated tasks run that the agent was not told about (the transcript's `runningWork`). The agy
+ * CLI holds both with Stop.
  */
 function handlePostInvocation(payload: HookPayload, dataDir: string, now: number): Record<string, unknown> {
 	if (!process.env.T3CODE_THREAD_ID || !process.env.T3_ACP_MCP_ENDPOINT) return {};
-	const decision = evaluateGoalStop(agyConversationId(payload.conversationId), {}, dataDir, now);
+	const decision = evaluateGoalStop(agyConversationId(payload.conversationId), { transcriptPath: payload.transcriptPath }, dataDir, now);
 	return decision.decision === "continue" && decision.reason ? { continueWith: decision.reason } : {};
 }
 
@@ -497,7 +501,7 @@ async function main(): Promise<void> {
 		payload.hookEventName = process.argv[eventFlagIdx + 1];
 	}
 	const { continueWith, ...result } = handleHookEvent(payload);
-	if (typeof continueWith === "string") await queueToThread(continueWith, "the goal's continuation");
+	if (typeof continueWith === "string") await queueToThread(continueWith, "the turn's continuation");
 	process.stdout.write(`${JSON.stringify(result)}\n`);
 }
 

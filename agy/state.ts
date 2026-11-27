@@ -118,8 +118,8 @@ export interface AgyGoalState {
 	work: number;
 	/** The jobs waited on, by key: since when it waits on each without other work. */
 	waits: Record<string, WaitRecord>;
-	/** Without a goal, the agent was told once since the user's last message that its turn ends while agy's background work runs. */
-	pendingTold?: boolean;
+	/** Without a goal, the keys of the running jobs and tasks the agent was told about since the user's last message when its turn ended. */
+	told?: string[];
 	/** Hash of the last goal prompt section injected by PreInvocation. */
 	injectedHash?: string;
 	/** Last `lastUserInput` seen, to detect when the user replied to a blocked goal. */
