@@ -271,7 +271,7 @@ export function continueText(goal: Goal, spent: Spend, jobs: readonly PendingJob
 }
 
 /** The first line of {@link pendingText}: a harness that gets the note back as input (agy under T3 queues it to the thread) tells it from the user's words by it. */
-export const PENDING_HEAD = "Your turn is about to end while background work runs; its end wakes you with its result:";
+const PENDING_HEAD = "Your turn is about to end while background work runs; its end wakes you with its result:";
 
 /**
  * The message that continues a run once when it would settle without a goal while background jobs

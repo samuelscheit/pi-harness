@@ -14,8 +14,7 @@ import { refusalText } from "../../extensions/bash/commands.ts";
 import { gitRefusal } from "../../extensions/bash/git.ts";
 import { messageFileRefusal } from "../../extensions/bash/message.ts";
 import { type WaitHint, waitRefusal } from "../../extensions/bash/wait.ts";
-import { PENDING_HEAD, sectionText } from "../../extensions/goal/goal.ts";
-import { isT3Notification } from "../../extensions/lib/user-input.ts";
+import { sectionText } from "../../extensions/goal/goal.ts";
 import { agyArms, armBodies, sharedConversationId } from "../experiments.ts";
 import { HARNESS_ROOT, RELEASE } from "../../extensions/lib/repository.ts";
 import { ago, parseObject, str } from "../../extensions/lib/t3-result.ts";
@@ -380,8 +379,6 @@ function handlePreInvocation(payload: HookPayload, dataDir: string, harnessRoot:
 	const userInput = payload.lastUserInput?.trim();
 	if (userInput && userInput !== goalState.lastUserInput) {
 		goalState.lastUserInput = userInput;
-		// The user's words start a new stretch; T3's wakes and the harness's own queued note do not.
-		if (!isT3Notification(userInput) && !userInput.startsWith(PENDING_HEAD)) goalState.told = [];
 		goalChanged = true;
 		if (goalState.goal?.status === "blocked") {
 			goalState.goal = { ...goalState.goal, status: "active", reason: undefined };
@@ -448,9 +445,9 @@ function handleStop(payload: HookPayload, dataDir: string, now: number): Record<
 /**
  * The end of a turn under T3's `agy acp`, whose Stop hook runs only when the session closes and
  * whose `continue` is ignored: an active goal is held by queueing its continuation to the thread
- * (main, `queueToThread`), and without one so is a turn that ends while background commands or
- * delegated tasks run that the agent was not told about (the transcript's `runningWork`). The agy
- * CLI holds both with Stop.
+ * (main, `queueToThread`). The agy CLI holds it with Stop. Without a goal the turn ends: the
+ * "turn about to end while background work runs" note Pi gives was removed for agy, whose
+ * transcript-based job detection was unreliable.
  */
 function handlePostInvocation(payload: HookPayload, dataDir: string, now: number): Record<string, unknown> {
 	if (!process.env.T3CODE_THREAD_ID || !process.env.T3_ACP_MCP_ENDPOINT) return {};

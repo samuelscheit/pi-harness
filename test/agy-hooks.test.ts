@@ -198,53 +198,15 @@ describe("agy lifecycle hooks", () => {
 		);
 	});
 
-	test("under T3 without a goal, a turn ending while background commands or delegated tasks run is continued once per user message", () => {
+	test("under T3 without a goal, a turn ends even while background commands run", () => {
 		const opts = { dataDir, harnessRoot: harnessDir, now: Date.parse("2026-11-27T00:00:00Z") };
 		const transcript = join(dir, "pending-transcript.jsonl");
-		let index = 0;
-		const step = (type: string, content: string, extra: Record<string, unknown> = {}) => JSON.stringify({ step_index: index++, type, created_at: "2026-11-26T23:50:00Z", content, ...extra });
-		const write = (...lines: string[]) => writeFileSync(transcript, lines.join("\n"));
-		const conversationId = "acp-pending";
-		const turnEnd = { hookEventName: "PostInvocation", invocationNum: 1, conversationId, transcriptPath: transcript };
-		const input = (lastUserInput: string) => handleHookEvent({ hookEventName: "PreInvocation", conversationId, lastUserInput }, opts);
+		writeFileSync(transcript, JSON.stringify({ step_index: 0, type: "GENERIC", created_at: "2026-11-26T23:50:00Z", content: "Tool is running as a background task with task id: c/task-7148\nTask Description: python3 land.py" }));
 		const saved = { thread: process.env.T3CODE_THREAD_ID, endpoint: process.env.T3_ACP_MCP_ENDPOINT };
 		process.env.T3CODE_THREAD_ID = "thread-pending";
 		process.env.T3_ACP_MCP_ENDPOINT = "http://127.0.0.1:1/mcp";
 		try {
-			write(step("PLANNER_RESPONSE", "Reading the plan."));
-			assert.deepEqual(handleHookEvent(turnEnd, opts), {}, "nothing runs: the turn ends");
-			// The incident of 2026-11-27: "Waiting for Wave A2 landing (…/task-7148) to finish before pushing, cleaning up Wave A2, and launching Wave B4."
-			const landing = step("GENERIC", "Created At: 2026-11-27T00:53:52+01:00\nTool is running as a background task with task id: c/task-7148\nTask Description: python3 -I tools/kernel/landing/land.py --budget 900");
-			write(landing);
-			const told = handleHookEvent(turnEnd, opts);
-			assert.match(String(told.continueWith), /^Your turn is about to end while background work runs; its end wakes you with its result:\n- background c\/task-7148: `python3 -I tools\/kernel\/landing\/land\.py --budget 900` \(running 10 min\)\n/);
-			assert.match(String(told.continueWith), /- land, merge or push work that is already finished/);
-			assert.deepEqual(handleHookEvent(turnEnd, opts), {}, "told once");
-			input(String(told.continueWith));
-			assert.deepEqual(handleHookEvent(turnEnd, opts), {}, "the note coming back as the thread's input is not the user's");
-			input("Delegated task node:delegated-task:x (Other) [completed]:\nDone.");
-			assert.deepEqual(handleHookEvent(turnEnd, opts), {}, "nor is T3's wake");
-			input("this wait time is unacceptable");
-			assert.match(String(handleHookEvent(turnEnd, opts).continueWith), /c\/task-7148/, "the user's words re-arm it");
-
-			// A delegated task added: told once more, with both.
-			const delegation = step("PLANNER_RESPONSE", "Launching Wave B4.", { tool_calls: [{ name: "mcp_t3-code_delegate_task", args: { title: '"Wave B4"' } }] });
-			const started = step("MCP_TOOL", '{"taskId":"node:delegated-task:b4","childThreadId":"thread:b4","link":"[Implement Wave B4](t3-thread://v2/x/thread:b4)"}');
-			write(landing, delegation, started);
-			assert.match(String(handleHookEvent(turnEnd, opts).continueWith), /- background c\/task-7148: [^\n]*\n- task node:delegated-task:b4: `delegated task: Implement Wave B4` \(running 10 min\)\n/);
-			assert.deepEqual(handleHookEvent(turnEnd, opts), {});
-
-			// Both ended: nothing runs.
-			write(
-				landing,
-				delegation,
-				started,
-				step("SYSTEM_MESSAGE", 'sender=c/task-7148 priority=MESSAGE_PRIORITY_HIGH content=Task id "c/task-7148" finished with result: Command exited with code 0.'),
-				step("USER_INPUT", "<USER_REQUEST>\nDelegated task node:delegated-task:b4 (Implement Wave B4) in child thread thread:b4 [completed]: landed\n</USER_REQUEST>"),
-			);
-			input("next");
-			assert.deepEqual(handleHookEvent(turnEnd, opts), {});
-			assert.deepEqual(loadGoalState("thread-pending", dataDir).told, []);
+			assert.deepEqual(handleHookEvent({ hookEventName: "PostInvocation", invocationNum: 1, conversationId: "acp-pending", transcriptPath: transcript }, opts), {});
 		} finally {
 			for (const [name, value] of [["T3CODE_THREAD_ID", saved.thread], ["T3_ACP_MCP_ENDPOINT", saved.endpoint]] as const) {
 				if (value === undefined) delete process.env[name];
@@ -380,18 +342,12 @@ describe("agy lifecycle hooks", () => {
 			assert.match(unknown.text, /These steps name no running job[\s\S]*- background task:[\s\S]*`background task`/);
 		});
 
-		test("without a goal, a turn ending while agy's background work runs is continued once per user message", () => {
+		test("without a goal, a turn ends even while agy's background work runs", () => {
 			const conv = "conv-pending";
 			const opts = { dataDir, harnessRoot: harnessDir };
 			const stop = (fullyIdle: boolean) => handleHookEvent({ hookEventName: "Stop", conversationId: conv, terminationReason: "NO_TOOL_CALL", fullyIdle }, opts);
 			assert.equal(stop(true).decision, "allow");
-			const told = stop(false);
-			assert.equal(told.decision, "continue");
-			assert.match(String(told.reason), /Your turn is about to end while background work runs[\s\S]*Do not end your turn to wait for it/);
-			assert.equal(stop(false).decision, "allow", "told once");
-			handleHookEvent({ hookEventName: "PreInvocation", conversationId: conv, lastUserInput: "next task" }, opts);
-			assert.equal(stop(false).decision, "continue", "a new user message re-arms it");
-			assert.equal(handleHookEvent({ hookEventName: "Stop", conversationId: conv, terminationReason: "USER_CANCELLED", fullyIdle: false }, opts).decision, "allow");
+			assert.equal(stop(false).decision, "allow");
 		});
 	});
 
