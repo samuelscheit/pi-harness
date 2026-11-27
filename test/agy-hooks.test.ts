@@ -371,6 +371,13 @@ describe("agy lifecycle hooks", () => {
 		);
 		assert.equal(setsid.decision, "deny");
 		assert.match(String(setsid.reason), /setsid/i);
+
+		const chain = (CommandLine: string, id: string) =>
+			handleHookEvent({ hookEventName: "PreToolUse", conversationId: conv, toolCall: { id, name: "run_command", args: { CommandLine, Cwd: repoDir } } }, { dataDir, harnessRoot: harnessDir });
+		const backgrounded = chain("cd sub && make > log 2>&1 &", "c4");
+		assert.equal(backgrounded.decision, "deny");
+		assert.match(String(backgrounded.reason), /`&&`\/`\|\|` chain with `&`[^]*`cd sub && \{ make > log 2>&1 & \}`/);
+		assert.equal(chain("cd sub && { make > log 2>&1 & }", "c5").decision, "allow");
 	});
 
 	test("PreToolUse refuses idle waits and polls with Pi's rules and agy's background wording", () => {

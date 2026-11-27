@@ -432,6 +432,29 @@ describe("setsid", () => {
 	});
 });
 
+describe("a trailing & on an && chain", () => {
+	test("is refused before any of it runs; grouping only the last command, or the whole chain explicitly, runs", async () => {
+		const s = await newSession();
+		const ran = marker();
+		const grouped = marker();
+		const whole = marker();
+		respond(
+			bash(`touch '${ran}' && sleep 0.1 > /dev/null 2>&1 &`),
+			bash(`touch '${grouped}' && { sleep 0.1 > /dev/null 2>&1 & }`),
+			bash(`( true && touch '${whole}' ) > /dev/null 2>&1 & wait`),
+			fauxAssistantMessage("ok"),
+		);
+		await s.prompt("start the job");
+		const results = s.messages.filter((m) => m.role === "toolResult");
+		assert.ok(!existsSync(ran), "nothing of the refused command ran");
+		assert.ok(results[0]?.isError, "the refusal is an error result");
+		assert.match(textOf(results[0]!.content), /^Not run: this command ends an `&&`\/`\|\|` chain with `&`[^\n]*:\n- `touch '[^']*' && sleep 0\.1 > \/dev\/null 2>&1 &`\n/);
+		assert.match(textOf(results[0]!.content), /\(here `touch '[^']*' && \{ sleep 0\.1 > \/dev\/null 2>&1 & \}`\)/);
+		assert.ok(existsSync(grouped), "the setup ran in the foreground");
+		assert.ok(existsSync(whole), "an explicit subshell runs");
+	});
+});
+
 describe("a foreground wait", () => {
 	test("on CI or a long sleep is refused before anything of the command runs; in a background job it runs", async () => {
 		const s = await newSession();

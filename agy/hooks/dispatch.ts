@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { changeEnds, changeStarts, commitRefusal, toolPath } from "../../extensions/bash/commit.ts";
 import { setsidCommands } from "../../extensions/bash/detach.ts";
+import { chainRefusal } from "../../extensions/bash/chain.ts";
 import { refusalText } from "../../extensions/bash/commands.ts";
 import { gitRefusal } from "../../extensions/bash/git.ts";
 import { messageFileRefusal } from "../../extensions/bash/message.ts";
@@ -209,7 +210,7 @@ function handlePreToolUse(payload: HookPayload, dataDir: string, now: number): R
 		return { decision: "allow" };
 	}
 
-	// 2. Shell command safety guards (git destructive commands, -F message files, setsid, idle waits and polls, own-writes commit guard).
+	// 2. Shell command safety guards (git destructive commands, -F message files, setsid, backgrounded `&&` chains, idle waits and polls, own-writes commit guard).
 	if (rawName === "run_command") {
 		const command = str(rawArgs.CommandLine) ?? str(rawArgs.command) ?? "";
 		const commandCwd = str(rawArgs.Cwd) ? resolve(cwd, str(rawArgs.Cwd)!) : cwd;
@@ -232,6 +233,9 @@ function handlePreToolUse(payload: HookPayload, dataDir: string, now: number): R
 					),
 				};
 			}
+
+			const chainDenied = chainRefusal(command);
+			if (chainDenied) return { decision: "deny", reason: chainDenied };
 
 			const waitDenied = waitRefusal(command, AGY_WAIT_HINT);
 			if (waitDenied) return { decision: "deny", reason: waitDenied };
