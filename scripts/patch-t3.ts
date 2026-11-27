@@ -302,6 +302,11 @@
 //   (rule resume-subagents, broken in three sessions; the dream report's "resuming an idle earlier
 //   subagent would have been cheaper"). `delegate_task` now lists the thread's idle children
 //   (`idleChildren`: every task of the child ended; the newest five, with links) and a `resumeHint`.
+// - isolation-guidance-schema, isolation-guidance-tool, isolation-guidance-prompt (one editing child
+//   works in the parent's checkout): t3's texts sent every child wanting "a separate checkout" to
+//   `isolation:"worktree"`, so a single editing child got a worktree whose work then had to be
+//   merged back. The schema, the tool description and the orchestration instructions now say:
+//   worktree only for children editing in parallel or a separate PR per child.
 //
 // Usage: node scripts/patch-t3.ts [path/to/T3 Code.app]   (default: T3 Code (Nightly))
 // Idempotent per patch: one already applied (its marker present) is skipped. The original archive
@@ -2210,6 +2215,39 @@ export const PATCHES: Patch[] = [
 					"\t\t\t\t\t...idle",
 					"\t\t\t\t};",
 				].join("\n"),
+			],
+		],
+	},
+	{
+		name: "isolation-guidance-schema",
+		file: "const ORCHESTRATOR_MCP_RUNNING_TASK_NEXT = ",
+		marker: "a single editing child works there.",
+		edits: [
+			[
+				"'shared' (default): parent checkout. 'worktree': new prepared checkout from the parent commit, for a separate checkout or PR per child. Uncommitted edits stay out.",
+				"'shared' (default): parent checkout; a single editing child works there. 'worktree': new prepared checkout from the parent commit, only for children editing in parallel or a separate PR per child. Uncommitted edits stay out.",
+			],
+		],
+	},
+	{
+		name: "isolation-guidance-tool",
+		file: 'fn("OrchestratorMcpService.delegateTask")',
+		marker: "a single editing child works in this checkout",
+		edits: [
+			[
+				"Separate checkout or PR per child: `isolation:'worktree'`.",
+				"`isolation:'worktree'` only for children editing in parallel or a separate PR per child; a single editing child works in this checkout ('shared').",
+			],
+		],
+	},
+	{
+		name: "isolation-guidance-prompt",
+		file: ORCHESTRATOR_FILE,
+		marker: "a single editing child works in your checkout",
+		edits: [
+			[
+				'a separate checkout (\\`isolation:"worktree"\\`)',
+				'children editing in parallel or a separate PR per child (\\`isolation:"worktree"\\`; a single editing child works in your checkout, \\`shared\\`)',
 			],
 		],
 	},

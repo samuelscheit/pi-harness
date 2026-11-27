@@ -204,6 +204,9 @@ const ALL = [
 	"task-failed-recovery",
 	"delegate-idle-children-contract",
 	"delegate-idle-children",
+	"isolation-guidance-schema",
+	"isolation-guidance-tool",
+	"isolation-guidance-prompt",
 ];
 
 describe("patchBundle", () => {
@@ -1002,6 +1005,14 @@ describe("patchBundle", () => {
 
 		// The result's contract carries them, so encoding the result keeps them.
 		for (const field of ["\tidleChildren: optional(ArraySchema(Struct({", "\tresumeHint: optional(String$1),", "\tnext: optional(OrchestratorMcpRunningTaskNext)\n});"]) assert.ok(resultContract(contract).includes(field), field);
+	});
+
+	test("isolation-guidance: one editing child works in the parent's checkout; a worktree only for parallel editors or a PR each", { skip: !existsSync(original) && "t3 not installed" }, () => {
+		const { server, contract, runtime } = delegateTaskPatched([]);
+		assert.ok(contract.includes("'shared' (default): parent checkout; a single editing child works there. 'worktree': new prepared checkout from the parent commit, only for children editing in parallel or a separate PR per child."));
+		assert.ok(server.includes("`isolation:'worktree'` only for children editing in parallel or a separate PR per child; a single editing child works in this checkout ('shared')."));
+		assert.ok(runtime.includes('Use \\`delegate_task\\` for another provider\'s model, user-asked settings, children editing in parallel or a separate PR per child (\\`isolation:"worktree"\\`; a single editing child works in your checkout, \\`shared\\`), or'));
+		for (const text of [contract, server, runtime]) assert.ok(!/for a separate checkout or PR per child|Separate checkout or PR per child|a separate checkout \(\\`isolation/.test(text));
 	});
 
 	test("patches t3's installed server bundle into valid JavaScript", { skip: !existsSync(original) && "t3 not installed" }, () => {
@@ -2077,7 +2088,7 @@ describe("keeping t3 patched", () => {
 			const earlier = patchBundle(chunks[adapterChunk]!, chunkPatches[adapterChunk]!.filter((patch) => !fork(patch))).text;
 			writeArchive(archive, { ...chunks, [adapterChunk]: earlier });
 			const original = readFileSync(archive);
-			assert.match(await keepPatched(app, tell), /\(questions-capability, delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, handoff-waits-for-run, thread-identity-search, background-released, background-released-contract, background-released-holds, effect-slot-handback, keyed-lock-contended, background-tasks-from-pi, followup-after-disposed-delivery, task-id-resolution, promoted-task-delivered, promoted-run-wait, thread-wait-description, thread-wait-report-contract, thread-wait-report, bridge-long-calls, antigravity-plugins, antigravity-no-native-subagents, followup-held-for-child-work, followup-held-for-child-work-status, antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry, acp-steer-declined-while-agent-asks, antigravity-question-blocked-backstop, antigravity-deferred-mcp-tools, mcp-core-tools-listed, acp-mcp-exposure-headers, acp-mcp-bridge-headers, delegate-banned-models, task-failed-recovery-contract, task-failed-recovery, delegate-idle-children-contract, delegate-idle-children;/);
+			assert.match(await keepPatched(app, tell), /\(questions-capability, delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, handoff-waits-for-run, thread-identity-search, background-released, background-released-contract, background-released-holds, effect-slot-handback, keyed-lock-contended, background-tasks-from-pi, followup-after-disposed-delivery, task-id-resolution, promoted-task-delivered, promoted-run-wait, thread-wait-description, thread-wait-report-contract, thread-wait-report, bridge-long-calls, antigravity-plugins, antigravity-no-native-subagents, followup-held-for-child-work, followup-held-for-child-work-status, antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry, acp-steer-declined-while-agent-asks, antigravity-question-blocked-backstop, antigravity-deferred-mcp-tools, mcp-core-tools-listed, acp-mcp-exposure-headers, acp-mcp-bridge-headers, delegate-banned-models, task-failed-recovery-contract, task-failed-recovery, delegate-idle-children-contract, delegate-idle-children, isolation-guidance-schema, isolation-guidance-tool, isolation-guidance-prompt;/);
 			assert.ok(!existsSync(`${archive}.pre-pi-harness`), "an already patched archive is not t3's own");
 			for (const path of Object.keys(chunks)) assert.equal(readFile(archive, path).toString(), patchedChunk(path), path);
 
