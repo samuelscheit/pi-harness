@@ -202,6 +202,8 @@ const ALL = [
 	"delegate-banned-models",
 	"task-failed-recovery-contract",
 	"task-failed-recovery",
+	"delegate-idle-children-contract",
+	"delegate-idle-children",
 ];
 
 describe("patchBundle", () => {
@@ -958,6 +960,48 @@ describe("patchBundle", () => {
 		assert.deepEqual(reported("interrupted", "run:9"), {}, "interrupted by the parent's task_cancel: no recovery");
 		// The result's contract carries it, so encoding the result keeps it.
 		assert.ok(resultContract(contract).includes("\trecovery: optional(String$1"));
+	});
+
+	test("delegate-idle-children: delegate_task lists the thread's idle children with a hint to resume one", { skip: !existsSync(original) && "t3 not installed" }, () => {
+		const { server, contract, fns } = delegateTaskPatched(["newestDelegatedTasks", "isTerminalTaskStatus", "piHarnessIdleChildren"]);
+		const { piHarnessIdleChildren } = fns;
+		// The idle children: every task of the child ended; the new task's child, other threads', remote and native tasks are not listed.
+		const parent = "thread:parent";
+		const task = (id: string, childThreadId: string | null, status: string, startedAt: string, extra: Record<string, unknown> = {}) => ({ id, origin: "app_owned", threadId: parent, childThreadId, status, startedAt, title: `title ${id}`, prompt: `prompt ${id}`, ...extra });
+		const link = (t: { childThreadId: string; title: string }) => `[${t.title}](t3-thread://${t.childThreadId})`;
+		const tasks = [
+			task("new", "c0", "starting", "2026-11-26T10:00:00Z"),
+			task("c0-earlier", "c0", "completed", "2026-11-26T09:00:00Z"),
+			task("a", "c1", "completed", "2026-11-26T08:00:00Z"),
+			task("b", "c2", "failed", "2026-11-26T08:30:00Z"),
+			task("c-original", "c3", "completed", "2026-11-26T07:00:00Z"),
+			task("c-followup", "c3", "running", "2026-11-26T09:30:00Z"),
+			task("d-original", "c4", "completed", "2026-11-26T06:00:00Z"),
+			task("d-followup", "c4", "cancelled", "2026-11-26T09:45:00Z"),
+			task("remote", null, "completed", "2026-11-26T09:50:00Z", { remoteChild: { threadId: "r" } }),
+			task("other-thread", "c5", "completed", "2026-11-26T09:51:00Z", { threadId: "thread:other" }),
+			task("native", "c6", "completed", "2026-11-26T09:52:00Z", { origin: "provider_native" }),
+		];
+		const idle = piHarnessIdleChildren(tasks, parent, "new", link);
+		assert.deepEqual(idle.idleChildren, [
+			{ taskId: "d-followup", childThreadId: "c4", link: "[title d-followup](t3-thread://c4)", status: "cancelled" },
+			{ taskId: "b", childThreadId: "c2", link: "[title b](t3-thread://c2)", status: "failed" },
+			{ taskId: "a", childThreadId: "c1", link: "[title a](t3-thread://c1)", status: "completed" },
+		]);
+		assert.match(idle.resumeHint, /^3 idle children of this thread keep their context\. If this task continues, fixes or extends one's work, resume that child with t3_thread_send and task_cancel this task/);
+		assert.match(piHarnessIdleChildren(tasks.filter((t) => t.id !== "a" && t.id !== "b"), parent, "new", link).resumeHint, /^An idle child of this thread keeps its context\./);
+		assert.equal(piHarnessIdleChildren([tasks[0], tasks[1], tasks[5], tasks[8]], parent, "new", link), undefined, "only the new task's own child, a busy child and a remote task: no hint");
+		assert.equal(piHarnessIdleChildren([], parent, "new", link), undefined, "the first delegate: no hint");
+		const many = Array.from({ length: 7 }, (_, i) => task(`t${i}`, `k${i}`, "completed", `2026-11-26T0${i}:00:00Z`));
+		const listed = piHarnessIdleChildren(many, parent, "unknown", link);
+		assert.deepEqual(listed.idleChildren.map((t: { taskId: string }) => t.taskId), ["t6", "t5", "t4", "t3", "t2"], "the newest five");
+		assert.match(listed.resumeHint, /^7 idle children of this thread keep their context \(the newest 5 listed\)\./);
+		// delegate_task adds them to its report, also in wait mode; a failed read of the tasks adds nothing.
+		assert.ok(server.includes("const idle = piHarnessIdleChildren(yield* loadTasks(scope.thread.threadId, void 0).pipe(orElseSucceed(() => [])), scope.thread.threadId, taskId, (task) => formatThreadLink({"));
+		assert.ok(!server.includes('return yield* input.mode === "wait" ? awaitTask(scope, taskId, key, input.timeoutMs, restore)'));
+
+		// The result's contract carries them, so encoding the result keeps them.
+		for (const field of ["\tidleChildren: optional(ArraySchema(Struct({", "\tresumeHint: optional(String$1),", "\tnext: optional(OrchestratorMcpRunningTaskNext)\n});"]) assert.ok(resultContract(contract).includes(field), field);
 	});
 
 	test("patches t3's installed server bundle into valid JavaScript", { skip: !existsSync(original) && "t3 not installed" }, () => {
@@ -2033,7 +2077,7 @@ describe("keeping t3 patched", () => {
 			const earlier = patchBundle(chunks[adapterChunk]!, chunkPatches[adapterChunk]!.filter((patch) => !fork(patch))).text;
 			writeArchive(archive, { ...chunks, [adapterChunk]: earlier });
 			const original = readFileSync(archive);
-			assert.match(await keepPatched(app, tell), /\(questions-capability, delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, handoff-waits-for-run, thread-identity-search, background-released, background-released-contract, background-released-holds, effect-slot-handback, keyed-lock-contended, background-tasks-from-pi, followup-after-disposed-delivery, task-id-resolution, promoted-task-delivered, promoted-run-wait, thread-wait-description, thread-wait-report-contract, thread-wait-report, bridge-long-calls, antigravity-plugins, antigravity-no-native-subagents, followup-held-for-child-work, followup-held-for-child-work-status, antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry, acp-steer-declined-while-agent-asks, antigravity-question-blocked-backstop, antigravity-deferred-mcp-tools, mcp-core-tools-listed, acp-mcp-exposure-headers, acp-mcp-bridge-headers, delegate-banned-models, task-failed-recovery-contract, task-failed-recovery;/);
+			assert.match(await keepPatched(app, tell), /\(questions-capability, delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, handoff-waits-for-run, thread-identity-search, background-released, background-released-contract, background-released-holds, effect-slot-handback, keyed-lock-contended, background-tasks-from-pi, followup-after-disposed-delivery, task-id-resolution, promoted-task-delivered, promoted-run-wait, thread-wait-description, thread-wait-report-contract, thread-wait-report, bridge-long-calls, antigravity-plugins, antigravity-no-native-subagents, followup-held-for-child-work, followup-held-for-child-work-status, antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry, acp-steer-declined-while-agent-asks, antigravity-question-blocked-backstop, antigravity-deferred-mcp-tools, mcp-core-tools-listed, acp-mcp-exposure-headers, acp-mcp-bridge-headers, delegate-banned-models, task-failed-recovery-contract, task-failed-recovery, delegate-idle-children-contract, delegate-idle-children;/);
 			assert.ok(!existsSync(`${archive}.pre-pi-harness`), "an already patched archive is not t3's own");
 			for (const path of Object.keys(chunks)) assert.equal(readFile(archive, path).toString(), patchedChunk(path), path);
 

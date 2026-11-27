@@ -297,6 +297,11 @@
 //   `delegate_task` in wait mode) now adds `recovery`: resume the child first (`t3_thread_send`; it
 //   keeps its conversation, checkout and work), and only when that fails start a replacement on
 //   another allowed model with a handoff (branch and commits, worktree path, findings, steps left).
+// - delegate-idle-children-contract, delegate-idle-children (resume a child that has the context):
+//   agents started new delegates while an idle child of the same thread already held the context
+//   (rule resume-subagents, broken in three sessions; the dream report's "resuming an idle earlier
+//   subagent would have been cheaper"). `delegate_task` now lists the thread's idle children
+//   (`idleChildren`: every task of the child ended; the newest five, with links) and a `resumeHint`.
 //
 // Usage: node scripts/patch-t3.ts [path/to/T3 Code.app]   (default: T3 Code (Nightly))
 // Idempotent per patch: one already applied (its marker present) is skipped. The original archive
@@ -362,6 +367,24 @@ function piHarnessBannedModel(model, env = process.env) {
 export const FAILED_TASK_RECOVERY = String.raw`/** pi-harness (scripts/patch-t3.ts task-failed-recovery): a failed child is resumed first, replaced with a handoff only when that fails. */
 function piHarnessFailedTaskRecovery(childThreadId) {
 	return "The child stopped before finishing. Resume it first: t3_thread_send to thread " + childThreadId + " with what failed and to continue; it keeps its conversation, checkout and finished work. Only if that fails (the send is refused or the child fails again), start a replacement with delegate_task on another allowed model and hand over what it needs to continue, not redo: branch and commits, worktree path, the child's findings (its summary; t3_thread_read the child for more) and the steps left.";
+}
+`;
+
+/** delegate-idle-children: the calling thread's idle children (every task of the child ended), newest first, as delegate_task reports them. */
+export const IDLE_CHILDREN = String.raw`/** pi-harness (scripts/patch-t3.ts delegate-idle-children): idle children that keep their context, to resume instead of starting a new one. */
+function piHarnessIdleChildren(tasks, parentThreadId, taskId, linkOf, limit = 5) {
+	const own = tasks.find((task) => task.id === taskId);
+	const children = new Map();
+	for (const task of tasks) {
+		if (task.origin !== "app_owned" || task.threadId !== parentThreadId || task.childThreadId == null || task.childThreadId === own?.childThreadId) continue;
+		children.set(task.childThreadId, [...children.get(task.childThreadId) ?? [], task]);
+	}
+	const idle = newestDelegatedTasks([...children.values()].filter((group) => group.every((task) => isTerminalTaskStatus(task.status))).map((group) => newestDelegatedTasks(group)[0]));
+	if (idle.length === 0) return void 0;
+	return {
+		idleChildren: idle.slice(0, limit).map((task) => ({ taskId: task.id, childThreadId: task.childThreadId, link: linkOf(task), status: task.status })),
+		resumeHint: (idle.length === 1 ? "An idle child of this thread keeps its context" : idle.length + " idle children of this thread keep their context") + (idle.length > limit ? " (the newest " + limit + " listed)" : "") + ". If this task continues, fixes or extends one's work, resume that child with t3_thread_send and task_cancel this task: a new child reads everything again. A review or re-check wants a fresh child."
+	};
 }
 `;
 
@@ -2144,6 +2167,49 @@ export const PATCHES: Patch[] = [
 			[
 				"\t\t\twaitTimedOut\n\t\t};\n\t\tconst response = endsTaskWait(result)",
 				'\t\t\twaitTimedOut,\n\t\t\t...(status === "failed" || status === "interrupted") && task.cancelledRunId === void 0 ? { recovery: piHarnessFailedTaskRecovery(task.childThreadId) } : {}\n\t\t};\n\t\tconst response = endsTaskWait(result)',
+			],
+		],
+	},
+	{
+		name: "delegate-idle-children-contract",
+		file: "const ORCHESTRATOR_MCP_RUNNING_TASK_NEXT = ",
+		marker: "\tidleChildren: optional(",
+		edits: [
+			[
+				"\tnext: optional(OrchestratorMcpRunningTaskNext)\n});\nconst OrchestratorMcpTaskStatusInput",
+				[
+					"\tidleChildren: optional(ArraySchema(Struct({",
+					"\t\ttaskId: NodeId,",
+					"\t\tchildThreadId: ThreadId,",
+					"\t\tlink: String$1,",
+					"\t\tstatus: OrchestratorMcpTerminalDelegatedTaskStatus",
+					'\t})).annotate({ description: "delegate_task: this thread\'s idle children, which keep their context. Resume one instead of a new child for related work." })),',
+					"\tresumeHint: optional(String$1),",
+					"\tnext: optional(OrchestratorMcpRunningTaskNext)\n});\nconst OrchestratorMcpTaskStatusInput",
+				].join("\n"),
+			],
+		],
+	},
+	{
+		name: "delegate-idle-children",
+		file: 'fn("OrchestratorMcpService.delegateTask")',
+		// Uses task-failed-recovery's anchor; needs task-id-resolution's newestDelegatedTasks.
+		marker: "piHarnessIdleChildren(",
+		edits: [
+			["function isTerminalTaskStatus(status) {", `${IDLE_CHILDREN}function isTerminalTaskStatus(status) {`],
+			[
+				'\t\t\t\treturn yield* input.mode === "wait" ? awaitTask(scope, taskId, key, input.timeoutMs, restore) : restore(readTask(scope, taskId, false, true));',
+				[
+					'\t\t\t\tconst report = yield* input.mode === "wait" ? awaitTask(scope, taskId, key, input.timeoutMs, restore) : restore(readTask(scope, taskId, false, true));',
+					"\t\t\t\tconst idle = piHarnessIdleChildren(yield* loadTasks(scope.thread.threadId, void 0).pipe(orElseSucceed(() => [])), scope.thread.threadId, taskId, (task) => formatThreadLink({",
+					"\t\t\t\t\tenvironmentId: scope.environmentId,",
+					"\t\t\t\t\tthreadId: task.childThreadId",
+					"\t\t\t\t}, task.title?.trim() || task.prompt));",
+					"\t\t\t\treturn idle === void 0 ? report : {",
+					"\t\t\t\t\t...report,",
+					"\t\t\t\t\t...idle",
+					"\t\t\t\t};",
+				].join("\n"),
 			],
 		],
 	},
