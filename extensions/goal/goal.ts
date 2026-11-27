@@ -270,19 +270,40 @@ export function continueText(goal: Goal, spent: Spend, jobs: readonly PendingJob
 	].join("\n");
 }
 
+/** The first line of {@link pendingText}: a harness that gets the note back as input (agy under T3 queues it to the thread) tells it from the user's words by it. */
+export const PENDING_HEAD = "Your turn is about to end while background work runs; its end wakes you with its result:";
+
 /**
  * The message that continues a run once when it would settle without a goal while background jobs
- * the agent was not yet told about run: ending the turn to wait for them is right only when every
- * remaining step depends on them.
+ * or delegated tasks the agent was not yet told about run: ending the turn to wait for them is
+ * right only when every remaining step depends on them. Its list is what the user asked for when
+ * agents ended turns "waiting" with finished work held back (2026-11-25/27: "why don't you merge
+ * directly when something is done", "land now, and let it work in the background", "can you
+ * optimize it already without waiting").
  */
 export function pendingText(jobs: readonly PendingJob[], now: number): string {
 	return [
-		"Your turn is about to end while background work runs; its end wakes you with its result:",
+		PENDING_HEAD,
 		...jobLines(jobs, now),
 		"",
-		"Do not end your turn to wait for it. Continue now with the remaining steps that do not depend on these jobs; where it is safe, assume they succeed and let their result correct you.",
+		"Do not end your turn to wait for it. Continue now with the remaining steps that do not depend on these jobs; where it is safe, assume they succeed and let their result correct you:",
+		"- land, merge or push work that is already finished instead of holding it for these jobs;",
+		"- start the next independent step now, yourself or delegated;",
+		"- prepare what you will report (plan, findings) from what you already know.",
 		"Only if every remaining step depends on them, or a job is a server you keep running on purpose, end your turn with one line naming what you wait for.",
 	].join("\n");
+}
+
+/**
+ * The note for a turn that ends without an active goal while `jobs` run: {@link pendingText} when a
+ * job is not in `told` (the keys the agent was told about since the user's last message), else
+ * none. `told` becomes the running keys: ended jobs drop out, and a job kept running on purpose
+ * costs one request per user message, not one per turn.
+ */
+export function pendingNote(jobs: readonly PendingJob[], told: readonly string[], now: number): { note: string | undefined; told: string[] } {
+	const keys = jobs.map((job) => job.key);
+	const known = new Set(told);
+	return { note: keys.every((key) => known.has(key)) ? undefined : pendingText(jobs, now), told: keys };
 }
 
 /**

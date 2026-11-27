@@ -24,10 +24,15 @@
 // Without an active goal the turn may end, but not silently while background jobs run: the same
 // coordinator ended its turns "waiting" for builds although independent work remained, also with no
 // goal set (2026-11-14, the user had to ask "can't you work in parallel assuming they are green").
-// A run that would settle with jobs pending the agent was not yet told about continues once with
-// `pendingText`: continue with the independent steps, or end with one line naming what it waits for.
-// The jobs it was told about (`memory.told`, also by the goal's strict continue and `wait`) never
-// trigger it again, so a server started on purpose costs one request, not one per turn.
+// A run that would settle with jobs or delegated tasks pending the agent was not yet told about
+// continues once with `pendingText`: continue with the independent steps, or end with one line
+// naming what it waits for. The jobs it was told about (`memory.told`, also by the goal's strict
+// continue and `wait`) do not trigger it again until the user's next message, so a server started on
+// purpose costs one request per user message, not one per turn. Re-armed per user message because
+// the once-per-session form let a coordinator end "Ich warte auf die Stichprobe (pid 18020)" right
+// after the user's go-ahead, told about that job two turns earlier (2026-11-21: "Can you optimize it
+// already without waiting"); delegated tasks count because coordinators idled on them most
+// (Antigravity, 2026-11-25/27: "you are unnecessarily delaying work, land now").
 //
 // A goal may also wait on a task delegated through t3 (`delegate_task` in async mode): its
 // completion wakes the session as t3's message, like a job's end. Without it (2026-11-19) `wait`
@@ -68,7 +73,7 @@ import {
 	overBudget,
 	type PendingJob,
 	parseFlags,
-	pendingText,
+	pendingNote,
 	sectionText,
 	spendText,
 	statusLine,
@@ -241,6 +246,8 @@ export default function goal(pi: ExtensionAPI, options: GoalOptions = {}) {
 		// Only the user's words unblock a goal: a t3 notification (a delegated task ended) is not the
 		// answer a blocked goal waits for.
 		if (!isUserInput(event)) return;
+		// The user's words start a new stretch: jobs told about before are told about again when the turn ends.
+		memory.told = [];
 		const { goal } = state(ctx);
 		if (goal?.status === "blocked") save(ctx, { ...goal, status: "active", reason: undefined });
 	});
@@ -284,14 +291,10 @@ export default function goal(pi: ExtensionAPI, options: GoalOptions = {}) {
 		}
 		const { goal, spent } = state(ctx);
 		if (goal?.status !== "active") {
-			// Delegated tasks are not named here: t3 tells the agent their completion wakes it.
-			const jobs = pendingJobs(ctx.sessionManager.getSessionId());
-			const keys = jobs.map((job) => job.key);
-			const told = new Set(memory.told);
-			// Ended jobs drop out, so the memory holds only what still runs.
-			memory.told = keys;
-			if (keys.every((key) => told.has(key))) return;
-			return { entries: [...event.entries, message(pendingText(jobs, Date.now()))], continue: true };
+			const { note, told } = pendingNote(waitable(ctx), memory.told, Date.now());
+			memory.told = told;
+			if (!note) return;
+			return { entries: [...event.entries, message(note)], continue: true };
 		}
 		const jobs = waitable(ctx);
 		const keys = jobs.map((job) => job.key);

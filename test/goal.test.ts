@@ -214,7 +214,10 @@ describe("goal state", () => {
 				"- call c1: `npm run build` (running 1 min)",
 				"- pid 7: `npm test`",
 				"",
-				"Do not end your turn to wait for it. Continue now with the remaining steps that do not depend on these jobs; where it is safe, assume they succeed and let their result correct you.",
+				"Do not end your turn to wait for it. Continue now with the remaining steps that do not depend on these jobs; where it is safe, assume they succeed and let their result correct you:",
+				"- land, merge or push work that is already finished instead of holding it for these jobs;",
+				"- start the next independent step now, yourself or delegated;",
+				"- prepare what you will report (plan, findings) from what you already know.",
 				"Only if every remaining step depends on them, or a job is a server you keep running on purpose, end your turn with one line naming what you wait for.",
 			].join("\n"),
 		);
@@ -953,7 +956,7 @@ describe("without a goal", () => {
 		assert.equal(faux.getPendingResponseCount(), 0);
 	});
 
-	test("a new job continues the run once; the same jobs never again, across runs and wakes; a job added continues it once more", async () => {
+	test("a new job continues the run once; the same jobs again only after the user's next message, never on wakes; a job added continues it once more", async () => {
 		const { s } = await newSession();
 		const seen: string[] = [];
 		respond(bash("sleep 2.5 > /dev/null 2>&1 &"), say("Started the long job."), (context) => {
@@ -967,11 +970,12 @@ describe("without a goal", () => {
 		assert.equal(continues(s).length, 0, "not the goal's message");
 		assert.equal(faux.getPendingResponseCount(), 0, "the reply naming what it waits for ends the turn");
 
-		// The same job in a new run (a server kept on purpose): no request is spent on it again.
-		respond(say("It still runs."));
+		// The same job after the user's next message: told once more (2026-11-21, the agent ended "I wait
+		// for the sample (pid 18020)" right after the user's go-ahead, told about it two turns before).
+		respond(say("It still runs."), say("Still every step needs it."));
 		await s.prompt("status?");
-		assert.ok(settled(s, "It still runs.")());
-		assert.equal(nudges(s).length, 1);
+		await until("the status run", settled(s, "Still every step needs it."));
+		assert.equal(nudges(s).length, 2);
 
 		// A job added: told once more, with every job that runs.
 		respond(bash("sleep 1 > /dev/null 2>&1 &"), say("Started the short job."), (context) => {
@@ -980,11 +984,46 @@ describe("without a goal", () => {
 		}, say("The short one ended."), say("The long one ended."));
 		await s.prompt("start another");
 		await until("the second run", settled(s, "Both run; I wait for them."));
-		assert.equal(nudges(s).length, 2);
+		assert.equal(nudges(s).length, 3);
 		assert.match(seen[1]!, /- pid \d+: `sleep 2\.5` \(running \d+ s\)\\n- pid \d+: `sleep 1` \(running \d+ s\)/);
 
 		// Wakes by the jobs' ends: fewer jobs, or none, is nothing new.
 		await until("both ends wake the session", settled(s, "The long one ended."));
+		assert.equal(nudges(s).length, 3);
+		assert.equal(faux.getPendingResponseCount(), 0);
+	});
+
+	test("a delegated task is running work: told once per user message, not again on t3's wakes, and no more once it ended", async () => {
+		const { s } = await newSession(undefined, { extensions: [(pi) => void fakeT3(pi)] });
+		const seen: string[] = [];
+		respond(t3Call("delegate_task", { task: "Review the diff.", title: "Review the diff" }), say("The review runs."), (context) => {
+			seen.push(lastText(context));
+			return say("Nothing else to do; I wait for the review.");
+		});
+		await s.prompt("review it");
+		await until("the first run", settled(s, "Nothing else to do; I wait for the review."));
+		assert.equal(nudges(s).length, 1);
+		assert.match(seen[0]!, /- task node:delegated-task:t1: `delegated task: Review the diff`/);
+
+		// Another task's wake is t3's message, not the user's: nothing new to tell.
+		respond(say("Noted."));
+		await s.prompt("Delegated task node:delegated-task:t9 (Other) [completed]:\nDone.", { source: "notification" });
+		await until("the wake", settled(s, "Noted."));
+		assert.equal(nudges(s).length, 1);
+
+		// The user's message: told once more.
+		respond(say("It still runs."), say("Still nothing else; I wait for the review."));
+		await s.prompt("status?");
+		await until("the status run", settled(s, "Still nothing else; I wait for the review."));
+		assert.equal(nudges(s).length, 2);
+
+		// Its completion ends it: nothing runs, nothing to tell.
+		respond(say("Applied."));
+		await s.prompt(`Delegated task ${TASK1} (Review the diff) [completed]:\nLGTM.`, { source: "notification" });
+		await until("the completion", settled(s, "Applied."));
+		respond(say("Done."));
+		await s.prompt("anything left?");
+		await until("the last run", settled(s, "Done."));
 		assert.equal(nudges(s).length, 2);
 		assert.equal(faux.getPendingResponseCount(), 0);
 	});
