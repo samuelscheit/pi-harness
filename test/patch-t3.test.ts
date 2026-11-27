@@ -195,10 +195,7 @@ const ALL = [
 	"acp-session-lost-retry",
 	"acp-steer-declined-while-agent-asks",
 	"antigravity-question-blocked-backstop",
-	"antigravity-deferred-mcp-tools",
 	"mcp-core-tools-listed",
-	"acp-mcp-exposure-headers",
-	"acp-mcp-bridge-headers",
 	"delegate-banned-models",
 	"task-failed-recovery-contract",
 	"task-failed-recovery",
@@ -253,7 +250,7 @@ describe("patchBundle", () => {
 		assert.ok(text.includes("\tsessionFile: optional(String$1)\n});\nconst OrchestrationV2ThreadForkSourcePoint"), "a source point can name a file");
 		assert.ok(text.includes("const templateFile = input.forkSessionFile === void 0 ? void 0 : resolveTemplateSessionFile(input.forkSessionFile);"));
 		assert.ok(text.includes("...templateFile === void 0 ? {} : { forkSessionFile: templateFile.file },\n\t\t\t\t\tcompletionWake:"), "the checked real path is dispatched");
-		assert.ok(text.includes('status: forkSource === void 0 && forkSessionFile === void 0 ? "consumed" : "pending",'), "a fork's or a template's spawn waits for its turn start");
+		assert.ok(text.includes('if (forkSource !== void 0 || forkSessionFile !== void 0) Object.assign(spawnTransfer, { status: "pending", consumedAt: null });'), "a fork's or a template's spawn waits for its turn start");
 		assert.ok(text.includes("const templateFile = nativeForkTransfer?.sourcePoint.sessionFile;\n\t\t\tif (templateFile !== void 0) return yield* loadFromProvider(session.forkThread({"));
 		assert.ok(text.includes("No parent history, unless `fork:true` starts it from a copy of this conversation, or `forkSessionFile` from a Pi session template (Pi only)."));
 		// A worktree handoff: the move leaves a running turn's session, the next turn start restarts it there.
@@ -576,8 +573,8 @@ describe("patchBundle", () => {
 		const questionRequest = async (harness: AcpHarness) => {
 			const shown = (event: Record<string, unknown>) => event.type === "turn_item.updated" && (event.turnItem as { type?: string }).type === "user_input_request";
 			await harness.waitForEvent(shown);
-			const { turnItem } = harness.events().find(shown) as { turnItem: { requestId: string; questions: { id: string; header: string }[] } };
-			assert.equal(turnItem.questions[0]!.header, "Pick a color");
+			const { turnItem } = harness.events().find(shown) as { turnItem: { requestId: string; questions: { id: string; question: string }[] } };
+			assert.equal(turnItem.questions[0]!.question, "Pick a color");
 			return { request: { id: turnItem.requestId, questions: turnItem.questions } };
 		};
 
@@ -660,121 +657,36 @@ describe("patchBundle", () => {
 		assert.deepEqual(after(appends)?.antigravity, { disabledTools: ["invoke_subagent", "run_workflow"] }, "no prompt, no append");
 	});
 	// The incident (2026-11-25, orchestrator thread 54cfa081): agy 1.5.16 declared 86 of t3's 89 tools, dropping the
-	// largest (delegate_task among them), and refused call_mcp_tool for them: "tool delegate_task is not enabled for
-	// server t3-code". agy now lists t3's direct tools, its core set and what tool_search loaded.
-	test("antigravity-deferred-mcp-tools, mcp-core-tools-listed, acp-mcp-exposure-headers, acp-mcp-bridge-headers: agy's bridge asks t3 for deferred tools plus its core set, and t3 lists them", { skip: !existsSync(original) && "t3 not installed" }, async () => {
+	// largest (delegate_task among them). t3 0.1.14 gives agy the deferred-proxy exposure (direct tools plus tool_call);
+	// the patch lists the tools agy's threads call most besides them.
+	test("mcp-core-tools-listed: an agy session (deferred-proxy) lists its core set besides t3's proxy tools", { skip: !existsSync(original) && "t3 not installed" }, () => {
 		const { texts, fileOf, patched } = patchInstalled();
-		const fileNamed = (name: string) => fileOf(PATCHES.find((patch) => patch.name === name)!);
 		const between = (text: string, start: string, end: string) => text.slice(text.indexOf(start), text.indexOf(end, text.indexOf(start)));
 
-		// The Antigravity flavor defers its tools and names its core set.
-		const flavor = between(patched.get(fileNamed("antigravity-deferred-mcp-tools"))!, "function makeAntigravityAcpAdapterFlavor(options) {", "buildAttachmentPrompt:");
-		assert.ok(flavor.includes("\t\tmcpOverHttp: true,\n\t\tdeferMcpTools: ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS,"));
-		assert.ok(patched.get(fileNamed("antigravity-deferred-mcp-tools"))!.includes(`const ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS = ${JSON.stringify(ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS)};`));
+		// Only Antigravity's flavors (native and the ACP-registry agy CLI) defer as a proxy, so only agy lists the core set.
+		const proxied = [...texts.values()].flatMap((text) => text.split('deferMcpTools: "proxy"').slice(0, -1).map((before) => before.slice(-400)));
+		assert.equal(proxied.length, 2);
+		for (const before of proxied) assert.match(before, /driver: ANTIGRAVITY_PROVIDER,|\.\.\.isAntigravityCli \? \{/);
 
-		// acpMcpContext: the stdio bridge's environment and the HTTP server's headers.
-		type Context = { servers: { env: { name: string; value: string }[] }[]; httpServers: { headers: { name: string; value: string }[] }[] };
-		const contextOf = (text: string, start: string) =>
-			new Function("MCP_TOOL_EXPOSURE_HEADER", "selfInvocationArgs", `${between(text, start, "function acpMcpActivation(")}\nreturn acpMcpContext;`)("t3-tool-exposure", (_self: unknown, args: string[]) => args) as (
-				session: object,
-				self: object,
-				mcpOverHttp: boolean,
-				defer: unknown,
-			) => Context;
-		const runtimeFile = fileNamed("acp-mcp-exposure-headers");
-		const before = contextOf(texts.get(runtimeFile)!, "function acpMcpContext(");
-		const after = contextOf(patched.get(runtimeFile)!, "/** pi-harness (scripts/patch-t3.ts acp-mcp-exposure-headers)");
-		const session = { endpoint: "http://127.0.0.1:1/mcp", authorizationHeader: "Bearer secret", threadId: "thread-1" };
-		const self = { command: "/t3" };
-		const bridgeHeaders = (context: Context) => context.servers[0]!.env.find((entry) => entry.name === "T3_ACP_MCP_HEADERS")?.value;
-		const httpHeaders = (context: Context) => Object.fromEntries(context.httpServers[0]!.headers.map((header) => [header.name, header.value]));
-		const core = ["task_cancel", "t3_thread_read"];
-		assert.equal(bridgeHeaders(before(session, self, true, core)), undefined, "unpatched, agy's bridge asks for every tool");
-		assert.equal(bridgeHeaders(after(session, self, true, core)), JSON.stringify({ "t3-tool-exposure": "deferred", "t3-tool-exposure-core": "task_cancel,t3_thread_read" }));
-		assert.deepEqual(httpHeaders(after(session, self, true, core)), { Authorization: "Bearer secret", "t3-tool-exposure": "deferred", "t3-tool-exposure-core": "task_cancel,t3_thread_read" });
-		// Copilot (deferMcpTools: true) keeps its headers and now has them over stdio too; others stay undeferred.
-		assert.deepEqual(httpHeaders(before(session, self, true, true)), httpHeaders(after(session, self, true, true)));
-		assert.equal(bridgeHeaders(after(session, self, true, true)), JSON.stringify({ "t3-tool-exposure": "deferred" }));
-		for (const defer of [undefined, false]) {
-			assert.equal(bridgeHeaders(after(session, self, true, defer)), undefined);
-			assert.deepEqual(httpHeaders(after(session, self, true, defer)), { Authorization: "Bearer secret" });
-		}
-		assert.ok(patched.get(runtimeFile)!.includes("ACP fallback: if the T3 tools are absent, or \\`tool_search\\` loaded them this turn (you may see them only from your next turn), and \\`T3_ACP_MCP_NODE\\` is present"));
-
-		// t3's listing: what a session that sent those headers sees in tools/list.
-		const listingFile = fileNamed("mcp-core-tools-listed");
-		const listing = (text: string) => {
-			const directTools = new Function(`${between(text, "const TOOL_SEARCH = ", "const MAX_RESULTS")}\nreturn DIRECT_TOOLS;`)() as Set<string>;
-			const predicate = between(text, "return fnUntraced(function* ({ method, target, headers }) {", "\n\t});\n}), { global: true });").slice("return fnUntraced(".length);
-			const loaded = new Set(["schedule_task"]);
-			const exposure = { isListed: (providerSessionId: string, tool: string) => directTools.has(tool) || (providerSessionId === "agy-session" && loaded.has(tool)) };
-			const make = new Function("TOOL_SEARCH", "serviceOption", "McpInvocationContext", "getOrUndefined$2", "exposure", `return ${predicate}\n\t};`);
-			return (headers: Record<string, string>, providerSessionId: string | undefined, target: string) => {
-				const generator = make("tool_search", () => (function* () { return { thread: { providerSessionId } }; })(), {}, (scope: unknown) => scope, exposure)({ method: "tools/list", target, headers });
-				let step = generator.next();
-				while (!step.done) step = generator.next(step.value);
-				return step.value as boolean;
-			};
+		const file = fileOf(PATCHES.find((patch) => patch.name === "mcp-core-tools-listed")!);
+		const isListed = (text: string) => {
+			const sets = new Function(`${between(text, "const TOOL_SEARCH = ", "const MAX_RESULTS")}\nreturn { DIRECT_TOOLS, PROXY_DIRECT_TOOLS };`)();
+			const arrow = between(text, "isListed: (providerSessionId, tool, mode", "\n").slice("isListed: ".length);
+			return new Function("DIRECT_TOOLS", "PROXY_DIRECT_TOOLS", "loaded", `return ${arrow};`)(sets.DIRECT_TOOLS, sets.PROXY_DIRECT_TOOLS, new Map([["session", new Set(["schedule_task"])]])) as (
+				providerSessionId: string,
+				tool: string,
+				mode?: string,
+			) => boolean;
 		};
-		const listsBefore = listing(texts.get(listingFile)!);
-		const listsAfter = listing(patched.get(listingFile)!);
-		const agy = { "t3-tool-exposure": "deferred", "t3-tool-exposure-core": ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS.join(",") };
-		const tools = ["delegate_task", "task_status", "orchestrator_capabilities", "tool_search", ...ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS, "schedule_task", "t3_thread_launch", "preview_act"];
-		const listedBy = (lists: typeof listsAfter, headers: Record<string, string>, providerSessionId?: string) => tools.filter((tool) => lists(headers, providerSessionId, tool));
-		assert.deepEqual(listedBy(listsAfter, agy, "agy-session"), ["delegate_task", "task_status", "orchestrator_capabilities", "tool_search", ...ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS, "schedule_task"]);
-		assert.deepEqual(listedBy(listsBefore, agy, "agy-session"), ["delegate_task", "task_status", "orchestrator_capabilities", "tool_search", "schedule_task"], "unpatched, the core set is not listed");
-		assert.deepEqual(listedBy(listsAfter, { "t3-tool-exposure": "deferred" }, "other-session"), ["delegate_task", "task_status", "orchestrator_capabilities", "tool_search"], "a deferring client without a core set lists the direct tools");
-		assert.deepEqual(listedBy(listsAfter, {}, "agy-session"), tools.filter((tool) => tool !== "tool_search"), "a client that does not defer lists everything but tool_search");
-		assert.deepEqual(listedBy(listsAfter, agy, undefined), tools.filter((tool) => tool !== "tool_search"), "without a provider session nothing is deferred");
-
-		// The bridge itself (t3's real chunk, run as agy runs it) sends t3's headers with every request.
-		const dist = mkdtempSync(join(tmpdir(), "t3-dist-"));
-		try {
-			for (const [path, text] of new Map([...texts, ...patched])) writeFileSync(join(dist, path.split("/").pop()!), text);
-			const bridgeChunk = fileNamed("acp-mcp-bridge-headers").split("/").pop()!;
-			const seen: Record<string, string | undefined>[] = [];
-			const server = createServer((req, res) => {
-				let body = "";
-				req.on("data", (chunk) => (body += chunk));
-				req.on("end", () => {
-					seen.push({ authorization: req.headers.authorization, exposure: req.headers["t3-tool-exposure"] as string, core: req.headers["t3-tool-exposure-core"] as string });
-					const { id } = JSON.parse(body);
-					res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, result: { tools: [] } }));
-				});
-			});
-			await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-			try {
-				const runBridge = (headers: string | undefined) =>
-					new Promise<string>((resolve, reject) => {
-						const child = spawn(process.execPath, ["--input-type=module", "-e", `const { r } = await import(${JSON.stringify(join(dist, bridgeChunk))}); await r("acp-mcp-bridge", []);`], {
-							env: {
-								...process.env,
-								T3_ACP_MCP_ENDPOINT: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`,
-								T3_ACP_MCP_AUTHORIZATION: "Bearer secret",
-								...(headers === undefined ? {} : { T3_ACP_MCP_HEADERS: headers }),
-							},
-						});
-						let out = "";
-						child.stdout.on("data", (chunk) => (out += chunk));
-						child.stderr.on("data", (chunk) => (out += chunk));
-						child.on("error", reject);
-						child.on("close", () => resolve(out));
-						child.stdin.end(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\n`);
-					});
-				assert.match(await runBridge(JSON.stringify(agy)), /"tools":\[\]/);
-				assert.match(await runBridge(undefined), /"tools":\[\]/);
-				for (const broken of ["not json", "[1]", JSON.stringify({ "t3-tool-exposure": 1 })]) assert.match(await runBridge(broken), /"tools":\[\]/);
-				assert.deepEqual(seen, [
-					{ authorization: "Bearer secret", exposure: "deferred", core: agy["t3-tool-exposure-core"] },
-					...Array.from({ length: 4 }, () => ({ authorization: "Bearer secret", exposure: undefined, core: undefined })),
-				]);
-			} finally {
-				server.closeAllConnections();
-				await new Promise((resolve) => server.close(resolve));
-			}
-		} finally {
-			rmSync(dist, { recursive: true, force: true });
-		}
+		const direct = ["delegate_task", "task_status", "orchestrator_capabilities", "tool_search"];
+		const tools = [...direct, "tool_call", ...ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS, "schedule_task", "t3_thread_launch", "preview_act"];
+		const listed = (lists: ReturnType<typeof isListed>, mode?: string) => tools.filter((tool) => lists("session", tool, mode));
+		const after = isListed(patched.get(file)!);
+		const before = isListed(texts.get(file)!);
+		assert.deepEqual(listed(after, "deferred-proxy"), [...direct, "tool_call", ...ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS]);
+		assert.deepEqual(listed(before, "deferred-proxy"), [...direct, "tool_call"], "unpatched, agy lists only t3's proxy tools");
+		assert.deepEqual(listed(after, "deferred"), [...direct, "schedule_task"], "Copilot (deferred) keeps the direct tools plus what tool_search loaded");
+		assert.deepEqual(listed(after), listed(after, "deferred"));
 	});
 	// The incident (2026-11-23, phishing_reporter, 01:05:18): the parent's follow-up task F (a t3_thread_send to
 	// its finished child) ran as child run 6, which ended "waiting on the suite and the review" while the
@@ -797,9 +709,9 @@ describe("patchBundle", () => {
 			},
 		});
 		// t3's progress and the patch's rule, run as bundled; t3's predicates from other chunks as t3code defines them.
-		const { delegatedTaskProgress, followupHeldForChildWork } = new Function(
+		const { delegatedTaskProgress, followupHeldForChildWork, cancelCoversRun } = new Function(
 			"deps",
-			`with (deps) { ${["monitorUpdateRunIds", "subagentHoldsCompletion", "delegatedTaskProgress", "followupHeldForChildWork"].map((name) => fnSource(text, name)).join("\n")}\nreturn { delegatedTaskProgress, followupHeldForChildWork }; }`,
+			`with (deps) { ${["monitorUpdateRunIds", "subagentHoldsCompletion", "delegatedTaskProgress", "followupHeldForChildWork", "cancelCoversRun"].map((name) => fnSource(text, name)).join("\n")}\nreturn { delegatedTaskProgress, followupHeldForChildWork, cancelCoversRun }; }`,
 		)({
 			isOrchestrationV2WorkActive: (status: string) => ["pending", "running", "waiting"].includes(status),
 			backgroundWorkHoldsCompletion: (tasks: { kind: string; awaited?: boolean }[]) => tasks.some((task) => task.awaited ?? (task.kind === "subagent" || task.kind === "background_task")),
@@ -841,6 +753,7 @@ describe("patchBundle", () => {
 			const finalize = new Function("deps", `with (deps) { return ${finalizeSource}; }`)({
 				fn: () => (body: unknown) => body,
 				followupHeldForChildWork,
+				cancelCoversRun,
 				projectionStore: {
 					getThreadRecords: (threadId: string) =>
 						effect(threadId === childId ? { thread: { id: childId, lineage: { relationshipToParent: "subagent", parentThreadId: parentId }, forkedFrom: { type: "node", nodeId: originalId } }, contextTransfers: [{ type: "subagent_result", sourceThreadId: childId, targetThreadId: parentId }] } : { subagents: tasks }),
@@ -1018,8 +931,8 @@ describe("patchBundle", () => {
 	test("patches t3's installed server bundle into valid JavaScript", { skip: !existsSync(original) && "t3 not installed" }, () => {
 		const { texts, fileOf, patched, applied } = patchInstalled();
 		assert.deepEqual(applied, ALL);
-		// Five chunks: contracts, the MCP service with the Pi adapter and the Antigravity flavor, the orchestrator, the ACP adapter, and the ACP MCP bridge.
-		assert.equal(patched.size, 5);
+		// Four chunks: contracts, the MCP service with the Pi adapter and the Antigravity flavor, the runtime layer (orchestrator and ACP adapter), and the workflow store.
+		assert.equal(patched.size, 4);
 		const text = patched.get(fileOf(PATCHES[0]!))!;
 		const server = patched.get(fileOf(PATCHES.find((patch) => patch.name === "delegate-fork-tool")!))!;
 
@@ -1207,6 +1120,8 @@ describe("patchBundle", () => {
 				fnUntraced: (body: unknown) => body,
 				now: done("now"),
 				PI_PROVIDER: "pi",
+				closed: false,
+				piAsyncRuns: new Map(),
 				piConnectionFailure,
 				completeOpenStreamItems: step(() => {}),
 				emitCompaction: step(() => {}),
@@ -1284,11 +1199,11 @@ describe("patchBundle", () => {
 		assert.match(orchestrator, /const workspaceMoveWaitsForRun = [^\n]+\n\t\tconst detachSessionIds = new Set\([^\n]*thread\.worktreePath \? \(providerContext\?\.providerSessions \?\? \[\]\)\.filter\(\(session\) => !workspaceMoveWaitsForRun/);
 
 		// t3_thread_search's identity matches: its query run as bundled on SQLite with t3's tables.
-		const identity = new Function("findAll", "Struct", "NullOr", "String$1", "ThreadId", "ProjectId", "sql", `${between(server, "\tconst threadIdentityQuery = ", "\tconst titleCandidates = findAll({")}\nreturn { threadIdentityQuery, threadIdentityMatches };`)(
+		const identity = new Function("findAll", "Struct", "NullOr", "TitleCandidateRow", "ThreadId", "ProjectId", "sql", `${between(server, "\tconst threadIdentityQuery = ", "\tconst titleCandidates = findAll({")}\nreturn { threadIdentityQuery, threadIdentityMatches };`)(
 			(spec: { execute: (request: unknown) => unknown }) => (request: unknown) => spec.execute(request),
 			(fields: unknown) => fields,
 			(schema: unknown) => schema,
-			"String",
+			{ fields: { projectTitle: "String" } },
 			"ThreadId",
 			"ProjectId",
 			(strings: TemplateStringsArray, ...values: unknown[]) => ({ text: strings.join("?"), values }),
@@ -1531,7 +1446,7 @@ describe("patchBundle", () => {
 		const isAwaitedWork = /\.some\(([\w$]+)\)/.exec(orchestratorFn("runOutcome"))![1]!;
 		const runHelpers = new Function(
 			"deps",
-			`with (deps) { ${["runOutcome", "delegatedTaskTerminalStatus", "monitorUpdateRunIds", "delegatedTaskReportRuns", "reportRunsRead", "resultOfRun", "subagentResultForRun"].map((name) => orchestratorFn(name)).join("\n")}\nreturn { runOutcome, delegatedTaskTerminalStatus, delegatedTaskReportRuns, reportRunsRead, subagentResultForRun }; }`,
+			`with (deps) { ${["runOutcome", "delegatedTaskTerminalStatus", "monitorUpdateRunIds", "delegatedTaskReportRuns", "reportRunsRead", "resultOfRun", "subagentResultForRun", "cancelCoversRun"].map((name) => orchestratorFn(name)).join("\n")}\nreturn { runOutcome, delegatedTaskTerminalStatus, delegatedTaskReportRuns, reportRunsRead, subagentResultForRun, cancelCoversRun }; }`,
 		)({
 			[isAwaitedWork]: () => true,
 			latestProviderTurnForAttempt: () => undefined,
@@ -2088,7 +2003,7 @@ describe("keeping t3 patched", () => {
 			const earlier = patchBundle(chunks[adapterChunk]!, chunkPatches[adapterChunk]!.filter((patch) => !fork(patch))).text;
 			writeArchive(archive, { ...chunks, [adapterChunk]: earlier });
 			const original = readFileSync(archive);
-			assert.match(await keepPatched(app, tell), /\(questions-capability, delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, handoff-waits-for-run, thread-identity-search, background-released, background-released-contract, background-released-holds, effect-slot-handback, keyed-lock-contended, background-tasks-from-pi, followup-after-disposed-delivery, task-id-resolution, promoted-task-delivered, promoted-run-wait, thread-wait-description, thread-wait-report-contract, thread-wait-report, bridge-long-calls, antigravity-plugins, antigravity-no-native-subagents, followup-held-for-child-work, followup-held-for-child-work-status, antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry, acp-steer-declined-while-agent-asks, antigravity-question-blocked-backstop, antigravity-deferred-mcp-tools, mcp-core-tools-listed, acp-mcp-exposure-headers, acp-mcp-bridge-headers, delegate-banned-models, task-failed-recovery-contract, task-failed-recovery, delegate-idle-children-contract, delegate-idle-children, isolation-guidance-schema, isolation-guidance-tool, isolation-guidance-prompt;/);
+			assert.match(await keepPatched(app, tell), /\(questions-capability, delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, handoff-waits-for-run, thread-identity-search, background-released, background-released-contract, background-released-holds, effect-slot-handback, keyed-lock-contended, background-tasks-from-pi, followup-after-disposed-delivery, task-id-resolution, promoted-task-delivered, promoted-run-wait, thread-wait-description, thread-wait-report-contract, thread-wait-report, bridge-long-calls, antigravity-plugins, antigravity-no-native-subagents, followup-held-for-child-work, followup-held-for-child-work-status, antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry, acp-steer-declined-while-agent-asks, antigravity-question-blocked-backstop, mcp-core-tools-listed, delegate-banned-models, task-failed-recovery-contract, task-failed-recovery, delegate-idle-children-contract, delegate-idle-children, isolation-guidance-schema, isolation-guidance-tool, isolation-guidance-prompt;/);
 			assert.ok(!existsSync(`${archive}.pre-pi-harness`), "an already patched archive is not t3's own");
 			for (const path of Object.keys(chunks)) assert.equal(readFile(archive, path).toString(), patchedChunk(path), path);
 

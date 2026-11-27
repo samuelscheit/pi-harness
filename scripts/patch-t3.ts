@@ -254,22 +254,18 @@
 //   (`delegatedTaskAwaitsWork`) and joins only a notification's run to the open follow-up, so work an
 //   earlier run started (the incident's review) and the parent's next message still need this.
 //   Spans the orchestrator (runtime layer chunk) and the MCP service.
-// - antigravity-deferred-mcp-tools, mcp-core-tools-listed, acp-mcp-exposure-headers,
-//   acp-mcp-bridge-headers (agy lists the T3 tools it needs, not all of them): T3 Nightly
+// - mcp-core-tools-listed (agy lists the T3 tools it needs, not all of them): T3 Nightly
 //   0.1.12-nightly.20261124 runs its own agy 1.5.16, which declares every t3-code tool to the model up
 //   front (`mcp_t3-code_<tool>`) within a per-session declaration limit and silently drops the largest
 //   schemas once the server's 89 tools (58.6 KB) exceed it: `delegate_task`, `schedule_task`,
 //   `t3_thread_launch`, `t3_project_update` and `html_render` vanished, and `call_mcp_tool` refuses a
 //   tool of that server it did not declare ("declaring permissions: … tool delegate_task is not
 //   enabled for server t3-code", 2026-11-25 orchestrator thread 54cfa081, 11 of 11 delegations since
-//   the update; 106 of 106 before). The Antigravity flavor now defers its MCP tools as Copilot's does
-//   (`t3-tool-exposure: deferred`: the direct tools plus what `tool_search` loaded) and names the
-//   tools agy always lists (`ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS`, sent as `t3-tool-exposure-core`).
-//   agy reaches t3 through the stdio `acp-mcp-bridge`, which sent only the authorization, so the
-//   bridge now forwards the headers t3 gives it in `T3_ACP_MCP_HEADERS`. agy re-reads `tools/list`
-//   after `notifications/tools/list_changed` but declares the new tools only from its next turn
-//   (checked against agy 1.5.16 with a stub MCP server), so the ACP fallback instructions say to call
-//   a tool loaded this turn through `acp-mcp-call`, which t3 never gates.
+//   the update; 106 of 106 before). t3 0.1.14-nightly.20261127 fixed this natively: Antigravity's
+//   flavors set `deferMcpTools: "proxy"` (`t3-tool-exposure: deferred-proxy`, also given to the stdio
+//   bridge), which lists only the direct tools plus `tool_call`; `tool_search` returns schemas and
+//   `tool_call` calls them in the same turn. The patch adds the tools agy's threads call most
+//   (`ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS`) to that proxy set, so they need no search and proxy call.
 // - acp-steer-declined-while-agent-asks, antigravity-question-blocked-backstop (a message for a turn
 //   whose agent waits on a question is queued, not steered): agy 1.5.16 refuses every `session/prompt`
 //   while its running prompt waits for a permission or question answer (-32603 "Can't add this prompt
@@ -523,7 +519,7 @@ const ANTIGRAVITY_FLAVOR_FILE = "function makeAntigravityAcpAdapterFlavor(";
 /** Identifies the bundled file that holds t3's ACP adapter (`makeAcpAdapterV2`), patched or not. */
 const ACP_ADAPTER_FILE = 'fn("AcpAdapterV2.startTurn")';
 
-/** The t3-code tools agy always lists besides t3's direct ones (orchestrator_capabilities, delegate_task, task_status, tool_search): what its threads call most (2026-11-22..25 transcripts). */
+/** The t3-code tools agy always lists besides t3's deferred-proxy ones (orchestrator_capabilities, delegate_task, task_status, tool_search, tool_call): what its threads call most (2026-11-22..25 transcripts). */
 export const ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS = [
 	"task_cancel",
 	"t3_thread_read",
@@ -541,31 +537,6 @@ export const ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS = [
 	"link_pull_request",
 	"pull_request_read",
 ];
-
-/** The request headers that make t3's MCP server defer a client's tools: `deferMcpTools` is true, or the tools that client always lists. */
-export const MCP_EXPOSURE_HEADERS = String.raw`/** pi-harness (scripts/patch-t3.ts acp-mcp-exposure-headers): deferMcpTools is true, or the tools a deferring client always lists. */
-function piHarnessMcpExposureHeaders(deferMcpTools) {
-	if (deferMcpTools !== true && !Array.isArray(deferMcpTools)) return {};
-	return {
-		[MCP_TOOL_EXPOSURE_HEADER]: "deferred",
-		...Array.isArray(deferMcpTools) ? { "t3-tool-exposure-core": deferMcpTools.join(",") } : {}
-	};
-}
-`;
-
-/** The headers t3 gives its stdio MCP bridge (`T3_ACP_MCP_HEADERS`, a JSON object of strings); anything else is ignored. */
-export const BRIDGE_HEADERS = String.raw`/** pi-harness (scripts/patch-t3.ts acp-mcp-bridge-headers): the MCP request headers t3 gives this bridge, e.g. its tool exposure. */
-function piHarnessBridgeHeaders(value = process.env.T3_ACP_MCP_HEADERS) {
-	let headers;
-	try {
-		headers = JSON.parse(value ?? "{}");
-	} catch {
-		return {};
-	}
-	if (typeof headers !== "object" || headers === null || Array.isArray(headers)) return {};
-	return Object.fromEntries(Object.entries(headers).filter(([, header]) => typeof header === "string"));
-}
-`;
 
 /** In order: a later patch's anchors may contain an earlier one's result. */
 export const PATCHES: Patch[] = [
@@ -741,8 +712,11 @@ export const PATCHES: Patch[] = [
 				"\t\t\tsourcePoint: {\n\t\t\t\t...contextSourcePointForRun(parentProjection, parentRun),\n\t\t\t\tturnItemId: taskTurnItemId\n\t\t\t},",
 				"\t\t\tsourcePoint: forkRun !== void 0 && forkProjection !== parentProjection ? contextSourcePointForRun(forkProjection, forkRun) : {\n\t\t\t\t...contextSourcePointForRun(parentProjection, parentRun),\n\t\t\t\tturnItemId: taskTurnItemId\n\t\t\t},",
 			],
-			['\t\t\ttargetRunId: childRun.id,\n\t\t\tstatus: "consumed",', '\t\t\ttargetRunId: childRun.id,\n\t\t\tstatus: forkSource === void 0 ? "consumed" : "pending",'],
-			["\t\t\tconsumedAt: now$42\n\t\t};", "\t\t\tconsumedAt: forkSource === void 0 ? now$42 : null\n\t\t};"],
+			// Set after the literal, which names the bundler's renamed `now$<n>`.
+			[
+				'\t\t};\n\t\tyield* emitEvent({\n\t\t\ttype: "context-transfer.created",\n\t\t\tthreadId: childThreadId,',
+				'\t\t};\n\t\tif (forkSource !== void 0) Object.assign(spawnTransfer, { status: "pending", consumedAt: null });\n\t\tyield* emitEvent({\n\t\t\ttype: "context-transfer.created",\n\t\t\tthreadId: childThreadId,',
+			],
 			[
 				'const nativeForkTransfer = projection.contextTransfers.find((transfer) => transfer.type === "fork" && transfer.targetThreadId',
 				'const nativeForkTransfer = projection.contextTransfers.find((transfer) => (transfer.type === "fork" || transfer.type === "subagent_spawn") && transfer.targetThreadId',
@@ -834,9 +808,11 @@ export const PATCHES: Patch[] = [
 				'"Delegated tasks require an active run owned by this MCP provider session.");\n\t\t\tconst providers = yield* loadProviders;',
 				'"Delegated tasks require an active run owned by this MCP provider session.");\n\t\t\tconst forkSource = fork ? yield* resolveForkSource(parent.thread.id, parentRun, input.forkThreadId) : void 0;\n\t\t\tconst providers = yield* loadProviders;',
 			],
+			// The call's own options (skipProjectEnablementFilter, ...) stay t3's: only its head and end are anchored.
 			[
-				"\t\t\tconst target = yield* resolveTargetRechecking({\n\t\t\t\tparent,\n\t\t\t\ttarget: input.target,\n\t\t\t\tproviders,\n\t\t\t\tcwd: yield* parentWorkspaceCwd(parent),\n\t\t\t\tskipProjectEnablementFilter: isRetryOfAcceptedDelegation\n\t\t\t});",
+				"\n\t\t\tconst target = yield* resolveTargetRechecking({\n\t\t\t\tparent,\n",
 				[
+					"",
 					"\t\t\tconst resolved = yield* resolveTargetRechecking({",
 					"\t\t\t\tparent: forkSource === void 0 ? parent : {",
 					"\t\t\t\t\t...parent,",
@@ -845,15 +821,18 @@ export const PATCHES: Patch[] = [
 					"\t\t\t\t\t\tmodelSelection: forkSource.run.modelSelection",
 					"\t\t\t\t\t}",
 					"\t\t\t\t},",
-					"\t\t\t\ttarget: input.target,",
-					"\t\t\t\tproviders,",
-					"\t\t\t\tcwd: yield* parentWorkspaceCwd(parent),",
-					"\t\t\t\tskipProjectEnablementFilter: isRetryOfAcceptedDelegation",
+					"",
+				].join("\n"),
+			],
+			[
+				"\t\t\t});\n\t\t\tconst runtimeMode = yield* resolveRuntimeMode(parent.thread.runtimeMode, input.runtimeMode, target);",
+				[
 					"\t\t\t});",
 					"\t\t\tconst target = forkSource === void 0 ? resolved : {",
 					"\t\t\t\t...resolved,",
 					"\t\t\t\tmodelSelection: forkSource.run.modelSelection",
 					"\t\t\t};",
+					"\t\t\tconst runtimeMode = yield* resolveRuntimeMode(parent.thread.runtimeMode, input.runtimeMode, target);",
 				].join("\n"),
 			],
 			[
@@ -960,7 +939,7 @@ export const PATCHES: Patch[] = [
 		marker: "nativeForkTransfer?.sourcePoint.sessionFile",
 		edits: [
 			[
-				"\t\t\tcause\n\t\t})));\n\t\tconst now$42 = command.createdAt ?? (yield* now);",
+				"\t\t\tcause\n\t\t})));\n\t\tconst now$",
 				[
 					"\t\t\tcause",
 					"\t\t})));",
@@ -973,15 +952,14 @@ export const PATCHES: Patch[] = [
 					"\t\t\t\tcause: refusal",
 					"\t\t\t});",
 					"\t\t}",
-					"\t\tconst now$42 = command.createdAt ?? (yield* now);",
+					"\t\tconst now$",
 				].join("\n"),
 			],
 			[
 				"\t\t\t\t...contextSourcePointForRun(parentProjection, parentRun),\n\t\t\t\tturnItemId: taskTurnItemId\n\t\t\t},",
 				"\t\t\t\t...contextSourcePointForRun(parentProjection, parentRun),\n\t\t\t\tturnItemId: taskTurnItemId,\n\t\t\t\t...forkSessionFile === void 0 ? {} : { sessionFile: forkSessionFile }\n\t\t\t},",
 			],
-			['\t\t\tstatus: forkSource === void 0 ? "consumed" : "pending",', '\t\t\tstatus: forkSource === void 0 && forkSessionFile === void 0 ? "consumed" : "pending",'],
-			["\t\t\tconsumedAt: forkSource === void 0 ? now$42 : null", "\t\t\tconsumedAt: forkSource === void 0 && forkSessionFile === void 0 ? now$42 : null"],
+			["\t\tif (forkSource !== void 0) Object.assign(spawnTransfer,", "\t\tif (forkSource !== void 0 || forkSessionFile !== void 0) Object.assign(spawnTransfer,"],
 			[
 				"\t\tconst loadedProviderThread = yield* gen$1(function* () {\n\t\t\tif (nativeForkTransfer !== void 0) {",
 				[
@@ -1219,17 +1197,19 @@ export const PATCHES: Patch[] = [
 					"\t\t\tprojectId",
 					"\t\t};",
 					"\t};",
+					"\t// The Schema String by a stable name: its minified import is renumbered every release.",
+					"\tconst threadIdentityString = TitleCandidateRow.fields.projectTitle;",
 					"\tconst threadIdentityMatches = findAll({",
 					"\t\tRequest: Struct({",
-					"\t\t\tneedle: String$1,",
-					"\t\t\ttitle: String$1,",
+					"\t\t\tneedle: threadIdentityString,",
+					"\t\t\ttitle: threadIdentityString,",
 					"\t\t\tprojectId: NullOr(ProjectId)",
 					"\t\t}),",
 					"\t\tResult: Struct({",
 					"\t\t\tthreadId: ThreadId,",
 					"\t\t\tprojectId: ProjectId,",
-					"\t\t\ttitle: String$1,",
-					"\t\t\tsource: String$1",
+					"\t\t\ttitle: threadIdentityString,",
+					"\t\t\tsource: threadIdentityString",
 					"\t\t}),",
 					"\t\texecute: ({ needle, title, projectId }) => sql`",
 					"      WITH tasks AS (",
@@ -1261,12 +1241,12 @@ export const PATCHES: Patch[] = [
 				].join("\n"),
 			],
 			[
-				"\t\tconst shown = new Set(titleHits.map((hit) => hit.threadId));",
+				"\t\tconst shown = new Set(titleRanked.map(({ item }) => item.thread.id));",
 				[
 					"\t\tconst identity = threadIdentityQuery(input.query, input.projectId ?? null);",
 					'\t\tconst identityHits = identity.needle === "" && identity.title === "" ? [] : yield* read(threadIdentityMatches(identity));',
 					"\t\tconst identified = new Set(identityHits.map((hit) => hit.threadId));",
-					"\t\tconst shown = new Set([...identified, ...titleHits.map((hit) => hit.threadId)]);",
+					"\t\tconst shown = new Set([...identified, ...titleRanked.map(({ item }) => item.thread.id)]);",
 				].join("\n"),
 			],
 			[
@@ -1526,7 +1506,7 @@ export const PATCHES: Patch[] = [
 		marker: "promotedIntoRun",
 		edits: [
 			[
-				"function delegatedTaskProgress(projection) {",
+				"function delegatedTaskProgress(",
 				[
 					"/** The run a queued run's message was moved into when it was promoted to steer that run: the queued run never started and ended cancelled, its message delivered there. */",
 					"function promotedIntoRun(runs, messages, run) {",
@@ -1538,7 +1518,7 @@ export const PATCHES: Patch[] = [
 					"function promotedTaskResult(target) {",
 					'\treturn `Delivered: the message was moved from the queue into the child\'s running turn (run ${target.id}${target.delegatedTaskId === void 0 ? "" : `, task ${target.delegatedTaskId}`}), so it started no run of its own. The child\'s reply comes with that run: t3_thread_wait with runId ${target.id} waits for it.`;',
 					"}",
-					"function delegatedTaskProgress(projection) {",
+					"function delegatedTaskProgress(",
 				].join("\n"),
 			],
 			[
@@ -1758,8 +1738,8 @@ export const PATCHES: Patch[] = [
 				'\t\tif (name === "hooks.json" && piHarnessHooksArePluginHooks(profileDirectory)) continue;\n\t\tconst info = yield* fs.stat(configurationPath);\n',
 			],
 			[
-				"\t\t\tconst runtime = yield* makeAntigravityAcpRuntime({\n\t\t\t\t...runtimeInput,\n\t\t\t\truntimeVersion: executable.version,",
-				"\t\t\tconst runtime = yield* makeAntigravityAcpRuntime({\n\t\t\t\t...threadEnvironment?.T3CODE_THREAD_ID === void 0 ? runtimeInput : piHarnessApplyAntigravityPlugins(profileDirectory, runtimeInput, spawn.env ?? {}),\n\t\t\t\truntimeVersion: executable.version,",
+				"\t\t\tconst runtime = yield* makeAntigravityAcpRuntime({\n\t\t\t\t...runtimeInput,\n\t\t\t\tauthMethod: auth.authMethod,",
+				"\t\t\tconst runtime = yield* makeAntigravityAcpRuntime({\n\t\t\t\t...threadEnvironment?.T3CODE_THREAD_ID === void 0 ? runtimeInput : piHarnessApplyAntigravityPlugins(profileDirectory, runtimeInput, spawn.env ?? {}),\n\t\t\t\tauthMethod: auth.authMethod,",
 			],
 		],
 	},
@@ -1780,7 +1760,7 @@ export const PATCHES: Patch[] = [
 		file: ORCHESTRATOR_FILE,
 		marker: "followupJoinsHeldTask",
 		edits: [
-			["function delegatedTaskProgress(projection) {", `${FOLLOWUP_HELD}\nfunction delegatedTaskProgress(projection) {`],
+			["function delegatedTaskProgress(", `${FOLLOWUP_HELD}\nfunction delegatedTaskProgress(`],
 			[
 				'if (task.id === forkedFrom.nodeId && (cancelled ? cancelAwaitsWork : progress.state !== "result_available")) continue;',
 				'if (task.id === forkedFrom.nodeId ? cancelled ? cancelAwaitsWork : progress.state !== "result_available" : !cancelled && followupHeldForChildWork(childControls.runs, progress, task.id)) continue;',
@@ -1843,7 +1823,7 @@ export const PATCHES: Patch[] = [
 				ANTIGRAVITY_FLAVOR,
 				[
 					"function isAntigravityLostSessionError(error) {",
-					'\tif (!is(AcpRequestError)(error) || error.method !== "session/prompt" || error.code !== -32603) return false;',
+					'\tif (error?._tag !== "AcpRequestError" || error.method !== "session/prompt" || error.code !== -32603) return false;',
 					"\tconst data = error.data;",
 					'\tconst details = typeof data === "object" && data !== null && !Array.isArray(data) ? data.details : void 0;',
 					'\treturn [error.errorMessage, details].some((text) => typeof text === "string" && text.includes("Session not found: "));',
@@ -1905,10 +1885,10 @@ export const PATCHES: Patch[] = [
 				[
 					"\t\t\t\t\treturn;",
 					"\t\t\t\t}",
-					"\t\t\t\tconst turnContext = yield* get$3(activeTurn);",
+					"\t\t\t\tconst turnContext = yield* get$2(activeTurn);",
 					"\t\t\t\tconst sessionLost = flavor.sessionLostUpdate?.(rawNotification);",
 					"\t\t\t\tif (sessionLost !== void 0) {",
-					"\t\t\t\t\tyield* set$3(runtimeRestartRequired, true);",
+					"\t\t\t\t\tyield* set$2(runtimeRestartRequired, true);",
 					"\t\t\t\t\tif (turnContext !== null && turnContext.nativeThreadId === rawNotification.sessionId) turnContext.sessionLostFailure ??= sessionLost;",
 					"\t\t\t\t\treturn;",
 					"\t\t\t\t}",
@@ -1916,11 +1896,15 @@ export const PATCHES: Patch[] = [
 					"\t\t\t\tyield* notePromptProgress(rawNotification);",
 				].join("\n"),
 			],
-			["\t\t\t\t\tpromptSettledStatus: null,\n\t\t\t\t\tworkAccepted: false,", '\t\t\t\t\tpromptSettledStatus: null,\n\t\t\t\t\tsessionLossRetry: "unused",\n\t\t\t\t\tpromptOutputSeen: false,\n\t\t\t\t\tworkAccepted: false,'],
+			// The anchors name the Ref (get$2, set$2) and Deferred (make$75) helpers the replacements use, so a rename fails here.
+			[
+				"\t\t\t\t\tpromptSettledStatus: null,\n\t\t\t\t\tworkAccepted: false,\n\t\t\t\t\tpromptWireSettled,\n\t\t\t\t\tpromptDispatched,\n\t\t\t\t\tforegroundIdle: yield* make$75(),",
+				'\t\t\t\t\tpromptSettledStatus: null,\n\t\t\t\t\tsessionLossRetry: "unused",\n\t\t\t\t\tpromptOutputSeen: false,\n\t\t\t\t\tworkAccepted: false,\n\t\t\t\t\tpromptWireSettled,\n\t\t\t\t\tpromptDispatched,\n\t\t\t\t\tforegroundIdle: yield* make$75(),',
+			],
 			// The prompt's dispatch becomes `dispatchPrompt`, which the retry calls again.
 			[
-				"\t\t\t\tconst checkPromptOutcome = flavor.watchPromptOutcome === void 0 ? void 0 : yield* flavor.watchPromptOutcome(requestedSessionId);",
-				"\t\t\t\tconst dispatchPrompt = fnUntraced(function* () {\n\t\t\t\tconst checkPromptOutcome = flavor.watchPromptOutcome === void 0 ? void 0 : yield* flavor.watchPromptOutcome(requestedSessionId);",
+				"\t\t\t\tconst checkPromptOutcome = flavor.watchPromptOutcome === void 0 ? void 0 : yield* flavor.watchPromptOutcome(requestedSessionId);\n\t\t\t\tconst promptGeneration = yield* get$2(runtimeCallbackGeneration);",
+				"\t\t\t\tconst dispatchPrompt = fnUntraced(function* () {\n\t\t\t\tconst checkPromptOutcome = flavor.watchPromptOutcome === void 0 ? void 0 : yield* flavor.watchPromptOutcome(requestedSessionId);\n\t\t\t\tconst promptGeneration = yield* get$2(runtimeCallbackGeneration);",
 			],
 			// A lost session with no output before it asks for the retry instead of settling the turn.
 			[
@@ -1938,8 +1922,8 @@ export const PATCHES: Patch[] = [
 				].join("\n"),
 			],
 			[
-				"\t\t\t\t})).pipe(andThen(() => options.testHooks?.afterPromptCallback?.() ?? void_), asVoid)), catchCause(",
-				'\t\t\t\t})).pipe(flatMap((decision) => decision._tag === "Some" && decision.value === "retry" ? settle.retryAfterSessionLoss() : void_), andThen(() => options.testHooks?.afterPromptCallback?.() ?? void_), asVoid)), catchCause(',
+				"\t\t\t\t})).pipe(andThen(() => options.testHooks?.afterPromptCallback?.() ?? void_$1), asVoid)), catchCause(",
+				'\t\t\t\t})).pipe(flatMap((decision) => decision._tag === "Some" && decision.value === "retry" ? settle.retryAfterSessionLoss() : void_$1), andThen(() => options.testHooks?.afterPromptCallback?.() ?? void_$1), asVoid)), catchCause(',
 			],
 			// The retry, under the transition permit like a turn start's own restart and load.
 			[
@@ -1949,7 +1933,7 @@ export const PATCHES: Patch[] = [
 					"\t\t\t\t\tretryAfterSessionLoss: () => retryPromptAfterSessionLoss()",
 					"\t\t\t\t}).pipe(forkIn(sessionScope));",
 					"\t\t\t\t});",
-					"\t\t\t\tconst retryPromptAfterSessionLoss = () => (options.testHooks?.beforeSessionLossRetry?.() ?? void_).pipe(andThen(runtimeTransitionPermit.withPermit(gen$1(function* () {",
+					"\t\t\t\tconst retryPromptAfterSessionLoss = () => (options.testHooks?.beforeSessionLossRetry?.() ?? void_$1).pipe(andThen(runtimeTransitionPermit.withPermit(gen$1(function* () {",
 					"\t\t\t\t\tif (context.finalized) return;",
 					'\t\t\t\t\tcontext.sessionLossRetry = "used";',
 					"\t\t\t\t\tconst lostFailure = context.sessionLostFailure;",
@@ -1960,29 +1944,29 @@ export const PATCHES: Patch[] = [
 					"\t\t\t\t\tconst retried = yield* gen$1(function* () {",
 					"\t\t\t\t\t\tyield* runtimeCallbackPermit.withPermit(gen$1(function* () {",
 					"\t\t\t\t\t\t\tyield* awaitAdmittedNativeResponses;",
-					"\t\t\t\t\t\t\tyield* quarantineNativeTransportAtGeneration(yield* get$3(runtimeCallbackGeneration));",
+					"\t\t\t\t\t\t\tyield* quarantineNativeTransportAtGeneration(yield* get$2(runtimeCallbackGeneration));",
 					"\t\t\t\t\t\t\tyield* advanceRuntimeCallbackGeneration;",
 					"\t\t\t\t\t\t}));",
-					"\t\t\t\t\t\tyield* set$3(runtimeRestartRequired, true);",
+					"\t\t\t\t\t\tyield* set$2(runtimeRestartRequired, true);",
 					"\t\t\t\t\t\tyield* restartRuntimeAfterTeardownIfRequired(turnInput.threadId);",
 					"\t\t\t\t\t\tconst activated = yield* activateSession(requestedSessionId, turnInput.threadId);",
-					"\t\t\t\t\t\tyield* set$3(activeSessionId, activated.sessionId);",
-					"\t\t\t\t\t\tyield* set$3(loadingSessionId, null);",
+					"\t\t\t\t\t\tyield* set$2(activeSessionId, activated.sessionId);",
+					"\t\t\t\t\t\tyield* set$2(loadingSessionId, null);",
 					"\t\t\t\t\t\tyield* setActiveSessionSetup(activated);",
 					"\t\t\t\t\t\tyield* configureSession(activated, turnInput.modelSelection, turnInput.runtimePolicy);",
-					"\t\t\t\t\t\tyield* set$3(activeSelection, turnInput.modelSelection);",
-					"\t\t\t\t\t\tyield* set$3(activeInteractionMode, turnInput.runtimePolicy.interactionMode);",
+					"\t\t\t\t\t\tyield* set$2(activeSelection, turnInput.modelSelection);",
+					"\t\t\t\t\t\tyield* set$2(activeInteractionMode, turnInput.runtimePolicy.interactionMode);",
 					"\t\t\t\t\t\tdelete context.sessionLostFailure;",
 					"\t\t\t\t\t\tcontext.promptOutputSeen = false;",
 					"\t\t\t\t\t\tcontext.nativePromptId = void 0;",
-					"\t\t\t\t\t\tcontext.promptWireSettled = yield* make$65();",
-					"\t\t\t\t\t\tcontext.promptDispatched = yield* make$65();",
-					"\t\t\t\t\t\tcontext.promptStarted = yield* make$65();",
-					"\t\t\t\t\t\tcontext.foregroundIdle = yield* make$65();",
+					"\t\t\t\t\t\tcontext.promptWireSettled = yield* make$75();",
+					"\t\t\t\t\t\tcontext.promptDispatched = yield* make$75();",
+					"\t\t\t\t\t\tcontext.promptStarted = yield* make$75();",
+					"\t\t\t\t\t\tcontext.foregroundIdle = yield* make$75();",
 					"\t\t\t\t\t\tyield* dispatchPrompt();",
 					"\t\t\t\t\t}).pipe(exit);",
 					'\t\t\t\t\tif (retried._tag === "Success") return;',
-					"\t\t\t\t\tyield* set$3(runtimeRestartRequired, true);",
+					"\t\t\t\t\tyield* set$2(runtimeRestartRequired, true);",
 					'\t\t\t\t\tyield* runtimeCallbackPermit.withPermit(finalizeTurn(context, "failed", lostFailure ?? makeProviderFailure({ cause: squash(retried.cause), class: "provider_error" })));',
 					'\t\t\t\t\tyield* logWarning$1("orchestration-v2.acp-session-lost-retry-failed", { driver, providerSessionId: input.providerSessionId, providerTurnId, cause: retried.cause });',
 					"\t\t\t\t}))));",
@@ -2026,9 +2010,9 @@ export const PATCHES: Patch[] = [
 			],
 			// agy refuses a prompt while one waits on an answer; the orchestrator queues a declined steer after the run.
 			[
-				"\t\t\t\t\tconst generation = yield* get$3(runtimeCallbackGeneration);\n\t\t\t\t\tconst checkPromptOutcome = flavor.watchPromptOutcome === void 0 ? void 0 : yield* flavor.watchPromptOutcome(context.nativeThreadId);",
+				"\t\t\t\t\tconst generation = yield* get$2(runtimeCallbackGeneration);\n\t\t\t\t\tconst checkPromptOutcome = flavor.watchPromptOutcome === void 0 ? void 0 : yield* flavor.watchPromptOutcome(context.nativeThreadId);",
 				[
-					"\t\t\t\t\tconst generation = yield* get$3(runtimeCallbackGeneration);",
+					"\t\t\t\t\tconst generation = yield* get$2(runtimeCallbackGeneration);",
 					"\t\t\t\t\tif ([...openAgentQuestions].some((token) => token.generation === generation)) return yield* new ProviderAdapterSteerDeclinedError({",
 					"\t\t\t\t\t\tdriver,",
 					"\t\t\t\t\t\tproviderThreadId: turnInput.providerThread.id,",
@@ -2052,7 +2036,7 @@ export const PATCHES: Patch[] = [
 				ANTIGRAVITY_FLAVOR,
 				[
 					"function isAntigravityPromptBlockedByQuestion(error) {",
-					'\treturn is(AcpRequestError)(error) && error.method === "session/prompt" && error.code === -32603 && typeof error.errorMessage === "string" && error.errorMessage.includes("the running prompt is waiting for a permission or question answer");',
+					'\treturn error?._tag === "AcpRequestError" && error.method === "session/prompt" && error.code === -32603 && typeof error.errorMessage === "string" && error.errorMessage.includes("the running prompt is waiting for a permission or question answer");',
 					"}",
 					ANTIGRAVITY_FLAVOR,
 				].join("\n"),
@@ -2064,66 +2048,13 @@ export const PATCHES: Patch[] = [
 		],
 	},
 	{
-		name: "antigravity-deferred-mcp-tools",
-		file: ANTIGRAVITY_FLAVOR_FILE,
+		name: "mcp-core-tools-listed",
+		file: "const PROXY_DIRECT_TOOLS = ",
 		marker: "ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS",
 		edits: [
 			[
-				ANTIGRAVITY_FLAVOR,
-				`/** pi-harness (scripts/patch-t3.ts antigravity-deferred-mcp-tools): agy drops the largest tools past its declaration limit, so it lists these besides the direct ones and loads the rest with tool_search. */\nconst ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS = ${JSON.stringify(ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS)};\n${ANTIGRAVITY_FLAVOR}`,
-			],
-			[
-				"\t\tmcpOverHttp: true,\n\t\tsessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,",
-				"\t\tmcpOverHttp: true,\n\t\tdeferMcpTools: ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS,\n\t\tsessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,",
-			],
-		],
-	},
-	{
-		name: "mcp-core-tools-listed",
-		file: "const layerDeferredListing = visibility(",
-		marker: 'headers["t3-tool-exposure-core"]',
-		edits: [
-			[
-				"\t\treturn exposure.isListed(providerSessionId, target);",
-				'\t\treturn exposure.isListed(providerSessionId, target) || String(headers["t3-tool-exposure-core"] ?? "").split(",").includes(target);',
-			],
-		],
-	},
-	{
-		name: "acp-mcp-exposure-headers",
-		file: "function acpMcpContext(",
-		marker: "piHarnessMcpExposureHeaders",
-		edits: [
-			[
-				"function acpMcpContext(session, self, mcpOverHttp, deferMcpTools, callLauncher) {",
-				`${MCP_EXPOSURE_HEADERS}function acpMcpContext(session, self, mcpOverHttp, deferMcpTools, callLauncher) {\n\tconst exposureHeaders = piHarnessMcpExposureHeaders(deferMcpTools);`,
-			],
-			// The stdio bridge agy runs gets them in its environment.
-			[
-				'\t\t\t\t{\n\t\t\t\t\tname: "T3_ACP_MCP_AUTHORIZATION",\n\t\t\t\t\tvalue: session.authorizationHeader\n\t\t\t\t}\n\t\t\t]\n\t\t}],',
-				'\t\t\t\t{\n\t\t\t\t\tname: "T3_ACP_MCP_AUTHORIZATION",\n\t\t\t\t\tvalue: session.authorizationHeader\n\t\t\t\t},\n\t\t\t\t...Object.keys(exposureHeaders).length === 0 ? [] : [{\n\t\t\t\t\tname: "T3_ACP_MCP_HEADERS",\n\t\t\t\t\tvalue: JSON.stringify(exposureHeaders)\n\t\t\t\t}]\n\t\t\t]\n\t\t}],',
-			],
-			[
-				'}, ...deferMcpTools === true ? [{\n\t\t\t\tname: MCP_TOOL_EXPOSURE_HEADER,\n\t\t\t\tvalue: "deferred"\n\t\t\t}] : []]',
-				"}, ...Object.entries(exposureHeaders).map(([name, value]) => ({\n\t\t\t\tname,\n\t\t\t\tvalue\n\t\t\t}))]",
-			],
-			// agy declares the tools tool_search loads only from its next turn.
-			[
-				"const T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS = `ACP fallback: if the T3 tools are absent and",
-				"const T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS = `ACP fallback: if the T3 tools are absent, or \\`tool_search\\` loaded them this turn (you may see them only from your next turn), and",
-			],
-		],
-	},
-	{
-		name: "acp-mcp-bridge-headers",
-		file: 'fn("AcpMcpStdioBridge.forward")',
-		marker: "piHarnessBridgeHeaders",
-		edits: [
-			["function runAcpMcpStdioBridge(options) {", `${BRIDGE_HEADERS}function runAcpMcpStdioBridge(options) {`],
-			["\t\t\t\t\t\tauthorization: options.authorization,\n", "\t\t\t\t\t\t...options.headers,\n\t\t\t\t\t\tauthorization: options.authorization,\n"],
-			[
-				"\t\tawait runPromise(runAcpMcpStdioBridge({\n\t\t\tendpoint,\n\t\t\tauthorization,\n",
-				"\t\tawait runPromise(runAcpMcpStdioBridge({\n\t\t\tendpoint,\n\t\t\tauthorization,\n\t\t\theaders: piHarnessBridgeHeaders(),\n",
+				"const PROXY_DIRECT_TOOLS = /* @__PURE__ */ new Set([...DIRECT_TOOLS, TOOL_CALL]);",
+				`/** pi-harness (scripts/patch-t3.ts mcp-core-tools-listed): agy (the only deferred-proxy client) also lists the tools its threads call most, so they skip tool_search and tool_call. */\nconst ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS = ${JSON.stringify(ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS)};\nconst PROXY_DIRECT_TOOLS = /* @__PURE__ */ new Set([\n\t...DIRECT_TOOLS,\n\tTOOL_CALL,\n\t...ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS\n]);`,
 			],
 		],
 	},

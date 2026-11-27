@@ -14,8 +14,8 @@ import { packedFiles, readFile, readHeader } from "../../scripts/lib/asar.ts";
  */
 const HARNESS_SOURCE = String.raw`
 export function __piAcpHarness(agent, hooks) {
-	// This build's names of Effect.gen, Effect.fail, Deferred.succeed and Queue.unbounded: the line to update when t3's bundle renames them.
-	const [gen$1, fail$1, succeed$1, unbounded$2] = [gen, fail$2, succeed$2, unbounded$1];
+	// This build's names of Effect.gen, Effect.fail, Deferred.succeed, Queue.unbounded and Effect.runFork (runForkWith on an empty context): the line to update when t3's bundle renames them.
+	const [gen$1, fail$1, succeed$1, unbounded$2, runFork] = [gen, fail$2, succeed$2, unbounded$1, runForkWith(empty$1())];
 	const log = { prompts: [], loads: [], cancels: [] };
 	const SESSION = "agy-session-1";
 	let runtimeOrdinal = 0;
@@ -84,8 +84,8 @@ export function __piAcpHarness(agent, hooks) {
 		provideService(FileSystem, {}),
 		provideService(ChildProcessSpawner, {}),
 		provideService(IdAllocatorV2, { derive, allocate: { plan: () => succeed("plan:" + ++allocated), runtimeRequest: () => succeed("request:" + ++allocated) } }),
-		provideService(ProviderHost, { resolveAttachmentPath: () => succeed(void 0), resolveExtractedTextPath: () => succeed(void 0), paths: { attachmentsDir: "/tmp" } }),
-		provideService(McpProviderSessions, { read: () => succeed(void 0), takeHtmlRender: () => succeed(void 0), clearToolResults: () => void_ })
+		provideService(ProviderHost, { resolveAttachmentPath: () => succeed(void 0), resolveExtractedTextPath: () => succeed(void 0), paths: { attachmentsDir: "/tmp", stateDir: "/tmp" } }),
+		provideService(McpProviderSessions, { read: () => succeed(void 0), takeHtmlRender: () => succeed(void 0), clearToolResults: () => void_, recoversToolResultImages: () => void_ })
 	);
 	const run = (effect) => new Promise((resolve, reject) => runFork(services(effect).pipe(onExit((exit) => sync(() => isSuccess$1(exit) ? resolve(exit.value) : reject(squash(exit.cause)))))));
 	const flavor = makeAntigravityAcpAdapterFlavor({ profileDirectory: void 0, host: { paths: { attachmentsDir: "/tmp" } }, withProcess: (_release, effect) => effect, makeRuntime: fakeRuntime, random, defaultModel: succeed(void 0), fileSystem: {}, path: {} });
