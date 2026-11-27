@@ -200,6 +200,8 @@ const ALL = [
 	"acp-mcp-exposure-headers",
 	"acp-mcp-bridge-headers",
 	"delegate-banned-models",
+	"task-failed-recovery-contract",
+	"task-failed-recovery",
 ];
 
 describe("patchBundle", () => {
@@ -923,6 +925,41 @@ describe("patchBundle", () => {
 		assert.ok(server.includes('const taskWorkState = followupRuns === void 0 || followupHeldForChildWork(childControls.runs, progress, task.id) ? progress.state : !isTerminalTaskStatus(taskStatusForRun(taskResultRun)) ? "working" : delegatedTaskAwaitsWork(followupRuns, childControls) ? "waiting_for_children" : "result_available";'));
 		assert.ok(server.indexOf("const progress = delegatedTaskProgress(childControls);") < server.indexOf("followupHeldForChildWork(childControls.runs, progress, task.id) ? progress.state"), "the progress is computed before it is read");
 	});
+	/** The patched MCP service (the delegate_task chunk), contracts and runtime layer; `names`: bundled functions of the service, run as bundled. */
+	const delegateTaskPatched = (names: string[]) => {
+		const { fileOf, patched } = patchInstalled();
+		const fileNamed = (name: string) => patched.get(fileOf(PATCHES.find((patch) => patch.name === name)!))!;
+		const server = fileNamed("delegate-fork-tool");
+		const fnSource = (name: string) => {
+			const start = server.indexOf(`function ${name}(`);
+			assert.ok(start >= 0, name);
+			return server.slice(start, server.indexOf("\n}\n", start) + 2);
+		};
+		const fns = new Function(`${names.map(fnSource).join("\n")}\nreturn { ${names.join(", ")} };`)();
+		return { server, contract: fileNamed("delegate-fork-schema"), runtime: fileNamed("followup-held-for-child-work"), fns };
+	};
+	/** The fields of delegate_task's and task_status's result contract. */
+	const resultContract = (contract: string) => contract.slice(contract.indexOf("const OrchestratorMcpDelegateTaskResult = Struct({"), contract.indexOf("const OrchestratorMcpTaskStatusInput"));
+
+	test("task-failed-recovery: a failed or interrupted child's result says to resume it first, then to replace it with a handoff", { skip: !existsSync(original) && "t3 not installed" }, () => {
+		const { server, contract, fns } = delegateTaskPatched(["piHarnessFailedTaskRecovery"]);
+		const { piHarnessFailedTaskRecovery } = fns;
+		// The failed child's next step names its thread, resume first, a replacement with a handoff second.
+		const recovery = piHarnessFailedTaskRecovery("thread:child-7") as string;
+		assert.match(recovery, /^The child stopped before finishing\. Resume it first: t3_thread_send to thread thread:child-7 /);
+		assert.ok(recovery.indexOf("Resume it first") < recovery.indexOf("replacement"), "resume before replacing");
+		assert.match(recovery, /another allowed model .*branch and commits, worktree path, the child's findings .* and the steps left/);
+		// Reported for a failed or interrupted task the parent did not cancel, next to the result.
+		assert.ok(server.includes('\t\t\twaitTimedOut,\n\t\t\t...(status === "failed" || status === "interrupted") && task.cancelledRunId === void 0 ? { recovery: piHarnessFailedTaskRecovery(task.childThreadId) } : {}\n\t\t};'));
+		const reported = (status: string, cancelledRunId?: string) => new Function("status", "task", "piHarnessFailedTaskRecovery", 'return { ...(status === "failed" || status === "interrupted") && task.cancelledRunId === void 0 ? { recovery: piHarnessFailedTaskRecovery(task.childThreadId) } : {} };')(status, { childThreadId: "c", cancelledRunId }, piHarnessFailedTaskRecovery);
+		assert.ok(reported("failed").recovery);
+		assert.ok(reported("interrupted").recovery);
+		for (const status of ["completed", "cancelled", "running", "starting", "queued", "waiting"]) assert.deepEqual(reported(status), {}, status);
+		assert.deepEqual(reported("interrupted", "run:9"), {}, "interrupted by the parent's task_cancel: no recovery");
+		// The result's contract carries it, so encoding the result keeps it.
+		assert.ok(resultContract(contract).includes("\trecovery: optional(String$1"));
+	});
+
 	test("patches t3's installed server bundle into valid JavaScript", { skip: !existsSync(original) && "t3 not installed" }, () => {
 		const { texts, fileOf, patched, applied } = patchInstalled();
 		assert.deepEqual(applied, ALL);
@@ -1996,7 +2033,7 @@ describe("keeping t3 patched", () => {
 			const earlier = patchBundle(chunks[adapterChunk]!, chunkPatches[adapterChunk]!.filter((patch) => !fork(patch))).text;
 			writeArchive(archive, { ...chunks, [adapterChunk]: earlier });
 			const original = readFileSync(archive);
-			assert.match(await keepPatched(app, tell), /\(questions-capability, delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, handoff-waits-for-run, thread-identity-search, background-released, background-released-contract, background-released-holds, effect-slot-handback, keyed-lock-contended, background-tasks-from-pi, followup-after-disposed-delivery, task-id-resolution, promoted-task-delivered, promoted-run-wait, thread-wait-description, thread-wait-report-contract, thread-wait-report, bridge-long-calls, antigravity-plugins, antigravity-no-native-subagents, followup-held-for-child-work, followup-held-for-child-work-status, antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry, acp-steer-declined-while-agent-asks, antigravity-question-blocked-backstop, antigravity-deferred-mcp-tools, mcp-core-tools-listed, acp-mcp-exposure-headers, acp-mcp-bridge-headers, delegate-banned-models;/);
+			assert.match(await keepPatched(app, tell), /\(questions-capability, delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, handoff-waits-for-run, thread-identity-search, background-released, background-released-contract, background-released-holds, effect-slot-handback, keyed-lock-contended, background-tasks-from-pi, followup-after-disposed-delivery, task-id-resolution, promoted-task-delivered, promoted-run-wait, thread-wait-description, thread-wait-report-contract, thread-wait-report, bridge-long-calls, antigravity-plugins, antigravity-no-native-subagents, followup-held-for-child-work, followup-held-for-child-work-status, antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry, acp-steer-declined-while-agent-asks, antigravity-question-blocked-backstop, antigravity-deferred-mcp-tools, mcp-core-tools-listed, acp-mcp-exposure-headers, acp-mcp-bridge-headers, delegate-banned-models, task-failed-recovery-contract, task-failed-recovery;/);
 			assert.ok(!existsSync(`${archive}.pre-pi-harness`), "an already patched archive is not t3's own");
 			for (const path of Object.keys(chunks)) assert.equal(readFile(archive, path).toString(), patchedChunk(path), path);
 

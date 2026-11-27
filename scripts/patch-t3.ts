@@ -291,6 +291,12 @@
 //   forked, a template's) that config/models.json `banned` names, with what to use instead. The
 //   check is the harness's own function, bundled as source, reading the file of the current
 //   release (`<agent dir>/harness/current`) at each call; without one nothing is refused.
+// - task-failed-recovery-contract, task-failed-recovery (a failed child is resumed, not redone): a
+//   delegated task that failed or was interrupted (not cancelled by its parent) reported only its
+//   status, and parents started a fresh child that redid the work, or gave up. `task_status` (and
+//   `delegate_task` in wait mode) now adds `recovery`: resume the child first (`t3_thread_send`; it
+//   keeps its conversation, checkout and work), and only when that fails start a replacement on
+//   another allowed model with a handoff (branch and commits, worktree path, findings, steps left).
 //
 // Usage: node scripts/patch-t3.ts [path/to/T3 Code.app]   (default: T3 Code (Nightly))
 // Idempotent per patch: one already applied (its marker present) is skipped. The original archive
@@ -349,6 +355,13 @@ function piHarnessBannedModel(model, env = process.env) {
 		return void 0;
 	}
 	return bannedModelRefusal(model, banned);
+}
+`;
+
+/** task-failed-recovery: the next step for a failed or interrupted child. */
+export const FAILED_TASK_RECOVERY = String.raw`/** pi-harness (scripts/patch-t3.ts task-failed-recovery): a failed child is resumed first, replaced with a handoff only when that fails. */
+function piHarnessFailedTaskRecovery(childThreadId) {
+	return "The child stopped before finishing. Resume it first: t3_thread_send to thread " + childThreadId + " with what failed and to continue; it keeps its conversation, checkout and finished work. Only if that fails (the send is refused or the child fails again), start a replacement with delegate_task on another allowed model and hand over what it needs to continue, not redo: branch and commits, worktree path, the child's findings (its summary; t3_thread_read the child for more) and the steps left.";
 }
 `;
 
@@ -2108,6 +2121,29 @@ export const PATCHES: Patch[] = [
 					"\t\t\tconst bannedModel = piHarnessBannedModel(target.modelSelection.model);",
 					'\t\t\tif (bannedModel !== void 0) return yield* failure$2("invalid_request", bannedModel);',
 				].join("\n"),
+			],
+		],
+	},
+	{
+		name: "task-failed-recovery-contract",
+		file: "const ORCHESTRATOR_MCP_RUNNING_TASK_NEXT = ",
+		marker: "\trecovery: optional(String$1",
+		edits: [
+			[
+				"\tnext: optional(OrchestratorMcpRunningTaskNext)\n});\nconst OrchestratorMcpTaskStatusInput",
+				'\trecovery: optional(String$1.annotate({ description: "On a failed or interrupted task: resume the child first; only if that fails, a replacement with a handoff." })),\n\tnext: optional(OrchestratorMcpRunningTaskNext)\n});\nconst OrchestratorMcpTaskStatusInput',
+			],
+		],
+	},
+	{
+		name: "task-failed-recovery",
+		file: 'fn("OrchestratorMcpService.delegateTask")',
+		marker: "piHarnessFailedTaskRecovery(",
+		edits: [
+			["function isTerminalTaskStatus(status) {", `${FAILED_TASK_RECOVERY}function isTerminalTaskStatus(status) {`],
+			[
+				"\t\t\twaitTimedOut\n\t\t};\n\t\tconst response = endsTaskWait(result)",
+				'\t\t\twaitTimedOut,\n\t\t\t...(status === "failed" || status === "interrupted") && task.cancelledRunId === void 0 ? { recovery: piHarnessFailedTaskRecovery(task.childThreadId) } : {}\n\t\t};\n\t\tconst response = endsTaskWait(result)',
 			],
 		],
 	},
