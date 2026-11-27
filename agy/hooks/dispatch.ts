@@ -501,7 +501,7 @@ async function main(): Promise<void> {
 		payload.hookEventName = process.argv[eventFlagIdx + 1];
 	}
 	const { continueWith, ...result } = handleHookEvent(payload);
-	if (typeof continueWith === "string") await queueToThread(continueWith, "the turn's continuation");
+	if (typeof continueWith === "string") await queueToThread(continueWith, "the turn's continuation", undefined, undefined, true);
 	process.stdout.write(`${JSON.stringify(result)}\n`);
 }
 

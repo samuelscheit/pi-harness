@@ -172,6 +172,30 @@ describe("agy lifecycle hooks", () => {
 		await queueToThread("Keep going.", "the goal's continuation", mcp as unknown as T3Mcp, "thread-g");
 		assert.deepEqual(sent, [{ name: "t3_thread_send", args: { threadId: "thread-g", message: "Keep going.", mode: "queue" } }]);
 		assert.ok(closed, "its MCP session ends");
+
+		// With `replace`, the same kind of note still queued (paged) is cancelled first; other messages stay.
+		const calls: { name: string; args: Record<string, unknown> }[] = [];
+		const pages: Record<string, unknown> = {
+			first: { items: [{ queuedRunId: "q1", text: "Keep going.\nold" }, { queuedRunId: "q2", text: "the user's words" }], nextCursor: 2 },
+			second: { items: [{ queuedRunId: "q3", text: "Keep going.\nolder" }], nextCursor: null },
+		};
+		const queue = {
+			callTool: async (name: string, args: Record<string, unknown>) => {
+				calls.push({ name, args });
+				if (name === "t3_queue" && args.action === "list") return { content: [{ type: "text" as const, text: JSON.stringify(args.cursor === 2 ? pages.second : pages.first) }] };
+				return { content: [] };
+			},
+			close: async () => undefined,
+		};
+		await queueToThread("Keep going.\nnew", "the goal's continuation", queue as unknown as T3Mcp, "thread-g", true);
+		assert.deepEqual(
+			calls.filter((c) => c.args.action !== "list"),
+			[
+				{ name: "t3_queue", args: { action: "cancel", threadId: "thread-g", queuedRunId: "q1" } },
+				{ name: "t3_queue", args: { action: "cancel", threadId: "thread-g", queuedRunId: "q3" } },
+				{ name: "t3_thread_send", args: { threadId: "thread-g", message: "Keep going.\nnew", mode: "queue" } },
+			],
+		);
 	});
 
 	test("under T3 without a goal, a turn ending while background commands or delegated tasks run is continued once per user message", () => {

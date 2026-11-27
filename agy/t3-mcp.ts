@@ -5,6 +5,7 @@
 // (t3code apps/server/src/mcp/AcpMcpStdioBridge.ts), whose protocol this follows: streamable HTTP
 // MCP, a session opened by `initialize` and ended by DELETE, answers as JSON or as server-sent events.
 
+import { parseObject } from "../extensions/lib/t3-result.ts";
 import { T3, T3_PREFIX, t3CallVia } from "../extensions/workflow/t3.ts";
 
 export interface McpTool {
@@ -152,13 +153,36 @@ export class T3Mcp {
 	}
 }
 
+/** The ids of the messages queued to `threadId` whose text starts with `head`. */
+async function queuedWith(mcp: Pick<T3Mcp, "callTool">, threadId: string, head: string): Promise<string[]> {
+	const ids: string[] = [];
+	let cursor: unknown;
+	do {
+		const result = await mcp.callTool("t3_queue", { action: "list", threadId, ...(cursor === undefined ? {} : { cursor }) });
+		const text = (result.content ?? []).flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
+		const page = (result.structuredContent ?? (text ? parseObject(text) : undefined)) as { items?: { queuedRunId?: string; text?: string }[]; nextCursor?: unknown } | undefined;
+		if (result.isError || !page) break;
+		for (const item of page.items ?? []) if (item.queuedRunId && item.text?.startsWith(head)) ids.push(item.queuedRunId);
+		cursor = page.nextCursor ?? undefined;
+	} while (cursor !== undefined);
+	return ids;
+}
+
 /**
  * Queue `message` to the agent's own T3 thread: it runs as the thread's next turn (at once when the
  * thread is idle). `what` names the message in the error T3's refusal is reported with.
+ *
+ * With `replace`, a message of the same kind (the same first line) still queued is cancelled first:
+ * a queued message waits for the thread's run to end, and a run agy keeps open (its timers wake the
+ * agent inside it) would otherwise collect one stale note per invocation (2026-11-27: 41 of them).
  */
-export async function queueToThread(message: string, what: string, mcp = T3Mcp.fromEnv(), threadId = process.env.T3CODE_THREAD_ID): Promise<void> {
+export async function queueToThread(message: string, what: string, mcp = T3Mcp.fromEnv(), threadId = process.env.T3CODE_THREAD_ID, replace = false): Promise<void> {
 	if (!mcp || !threadId) return;
 	try {
+		if (replace) {
+			const head = message.split("\n", 1)[0]!;
+			for (const queuedRunId of await queuedWith(mcp, threadId, head)) await mcp.callTool("t3_queue", { action: "cancel", threadId, queuedRunId });
+		}
 		const result = await mcp.callTool("t3_thread_send", { threadId, message, mode: "queue" });
 		if (result.isError) process.stderr.write(`pi-harness agy: T3 refused ${what}: ${JSON.stringify(result.content)}\n`);
 	} finally {

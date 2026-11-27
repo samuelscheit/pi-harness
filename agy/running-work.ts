@@ -9,9 +9,12 @@
 // "you are unnecessarily delaying work, land now, and let it work in the background").
 //
 // Starts and ends, each from the transcript's fixed wording:
-// - background command or timer: "Tool is running as a background task with task id: <id>" (its
-//   "Task Description: …" is the command), ended by its message to the agent (`sender=<id>`: a
-//   timer's prompt, `Task id "<id>" finished|failed|was canceled`);
+// - background command: "Tool is running as a background task with task id: <id>" (its
+//   "Task Description: …" is the command), ended by its message to the agent (`sender=<id>`,
+//   `Task id "<id>" finished|failed|was canceled`) or by a kill that finds it no longer running.
+//   A timer ("Task Description: Timer: 5m, Prompt: …") is none: it is how the agent waits, its
+//   prompt wakes it, and counting it made every new timer a job the agent "was not told about"
+//   (2026-11-27: a coordinator polling a delegate every 5 minutes got 41 notes queued to its thread);
 // - delegated task: the result `{"taskId":"<id>","childThreadId":…}` of a `delegate_task` or
 //   `t3_thread_send` call, ended by T3's wake "Delegated task <id> (<title>) [<status>]" or
 //   "…reached a terminal state", by a `task_status` result with a terminal status, or by the
@@ -26,11 +29,13 @@ interface Step {
 	type?: string;
 	content?: unknown;
 	created_at?: string;
+	error?: unknown;
 	tool_calls?: { name?: string; args?: Record<string, unknown> }[];
 }
 
 const BACKGROUND_START = /Tool is running as a background task with task id: (\S+)(?:\s+Task Description: ([^\n]*))?/g;
-const BACKGROUND_END = /Task id "([^"]+)" (?:finished|failed|was canceled)|\bsender=(\S+) priority=/g;
+const BACKGROUND_END = /Task id "([^"]+)" (?:finished|failed|was canceled)|\bsender=(\S+) priority=|cannot kill task "([^"]+)": task is not running/g;
+const TIMER = /^Timer: /;
 const DELEGATED_START = /"taskId":"([^"]+)","childThreadId":"([^"]*)"(?:,"link":"\[((?:[^\]\\]|\\.)*)\])?/g;
 // "Delegated task <id> (<title>) in child thread <thread> [completed]": a continuation's wake names a
 // task id of its own, so its child thread ends the task too.
@@ -69,9 +74,11 @@ export function runningWork(transcriptPath: string | undefined): PendingJob[] {
 		const startedAt = at !== undefined && Number.isFinite(at) ? { startedAt: at } : {};
 		if (step.type === "SYSTEM_MESSAGE" && text.includes(RESTART)) running.clear();
 		for (const [, id, description] of text.matchAll(BACKGROUND_START)) {
+			if (TIMER.test(description?.trim() ?? "")) continue;
 			running.set(`background ${id}`, { key: `background ${id}`, command: description?.trim() || "agy background command", ids: [id!], ...startedAt });
 		}
-		for (const [, task, sender] of text.matchAll(BACKGROUND_END)) running.delete(`background ${task ?? sender}`);
+		const errorText = typeof step.error === "string" ? `${text}\n${step.error}` : text;
+		for (const [, task, sender, killed] of errorText.matchAll(BACKGROUND_END)) running.delete(`background ${task ?? sender ?? killed}`);
 		if (step.type === "PLANNER_RESPONSE") calls = (step.tool_calls ?? []).map((call) => `${call.name} ${JSON.stringify(call.args ?? {})}`).join("\n");
 		else if (!QUOTING.has(step.type ?? "") && /task_status/.test(calls) && TERMINAL.test(text)) end([...text.matchAll(TASK_ID)].map(([, id]) => id));
 		else if (!QUOTING.has(step.type ?? "") && /delegate_task|thread_send/.test(calls)) {

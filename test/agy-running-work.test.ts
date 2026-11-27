@@ -30,9 +30,14 @@ describe("background commands and timers", () => {
 		assert.deepEqual(keys(background("c/task-1"), step("SYSTEM_MESSAGE", 'sender=c/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task id "c/task-1" finished with result: ok')), []);
 		assert.deepEqual(keys(background("c/task-1"), step("SYSTEM_MESSAGE", 'content=Task id "c/task-1" failed with result: Command timed out')), []);
 		assert.deepEqual(keys(background("c/task-1"), step("SYSTEM_MESSAGE", 'content=Task id "c/task-1" was canceled with result: Step was canceled')), []);
-		// A timer's end is its prompt, sent by it.
-		assert.deepEqual(keys(background("c/task-770", "Timer: 5m, Prompt: check the delegates"), step("SYSTEM_MESSAGE", "sender=c/task-770 priority=MESSAGE_PRIORITY_HIGH content=check the delegates")), []);
+		// A kill of one that already ended (its end message missing) ends it too.
+		assert.deepEqual(keys(background("c/task-7379", "sleep 240"), step("GENERIC", "Created At: x\nEncountered error in step execution", { status: "ERROR", error: 'cannot kill task "c/task-7379": task is not running (status: DONE)' })), []);
 		assert.deepEqual(keys(background("c/task-1"), background("c/task-2"), step("SYSTEM_MESSAGE", 'content=Task id "c/task-1" finished')), ["background c/task-2"]);
+	});
+
+	test("a timer is no running work: it is how the agent waits, and its prompt wakes it", () => {
+		assert.deepEqual(keys(background("c/task-770", "Timer: 5m, Prompt: check the delegates")), []);
+		assert.deepEqual(keys(background("c/task-1"), background("c/task-770", "Timer: 4m, Prompt: check")), ["background c/task-1"]);
 	});
 
 	test("the description is the job's command, its start time from the step", () => {
