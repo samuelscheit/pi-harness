@@ -303,6 +303,14 @@
 //   `isolation:"worktree"`, so a single editing child got a worktree whose work then had to be
 //   merged back. The schema, the tool description and the orchestration instructions now say:
 //   worktree only for children editing in parallel or a separate PR per child.
+// - pending-answers-in-order (a parent answers a child's question as a list): a Pi child's question
+//   ids were `<uuid>:<index>`, and `t3_pending_request` respond took only an object keyed by them. An
+//   Antigravity parent's Gemini writes such an untyped object in its own call syntax, where a key
+//   with a colon breaks the call ("Malformed function call"; python-genai#3230 for untyped objects),
+//   so the child stayed blocked (2026-11-27, 2026-11-28). `answers` now also takes a list, one
+//   answer per question in the order `read` lists them; a list of the wrong length or an object
+//   naming no or unknown question ids is refused with the ids, instead of answering every
+//   question with nothing. Pi's question ids are `<uuid>-<index>`.
 //
 // Usage: node scripts/patch-t3.ts [path/to/T3 Code.app]   (default: T3 Code (Nightly))
 // Idempotent per patch: one already applied (its marker present) is skipped. The original archive
@@ -386,6 +394,22 @@ function piHarnessIdleChildren(tasks, parentThreadId, taskId, linkOf, limit = 5)
 		idleChildren: idle.slice(0, limit).map((task) => ({ taskId: task.id, childThreadId: task.childThreadId, link: linkOf(task), status: task.status })),
 		resumeHint: (idle.length === 1 ? "An idle child of this thread keeps its context" : idle.length + " idle children of this thread keep their context") + (idle.length > limit ? " (the newest " + limit + " listed)" : "") + ". If this task continues, fixes or extends one's work, resume that child with t3_thread_send and task_cancel this task: a new child reads everything again. A review or re-check wants a fresh child."
 	};
+}
+`;
+
+/** pending-answers-in-order: a respond's `answers` by question id, from a list in question order or an object by id; a string says what is wrong. */
+const ANSWERS_BY_ID = String.raw`/** pi-harness (scripts/patch-t3.ts pending-answers-in-order): t3_pending_request's answers by question id, given as a list in question order or as an object by id. A string says what is wrong. */
+function piHarnessAnswersById(questions, answers) {
+	const ids = questions.map((question) => question.id);
+	const listed = ids.map((id) => JSON.stringify(id)).join(", ");
+	if (Array.isArray(answers)) {
+		if (answers.length === ids.length) return Object.fromEntries(ids.map((id, index) => [id, answers[index]]));
+		return "answers has " + answers.length + " value(s) for " + ids.length + " question(s): give one per question, in the order read lists them.";
+	}
+	const named = Object.keys(answers);
+	const unknown = named.filter((id) => !ids.includes(id));
+	if (named.length > 0 && unknown.length === 0) return answers;
+	return (named.length === 0 ? "answers names no question" : "No question " + unknown.map((id) => JSON.stringify(id)).join(", ") + " in this request") + "; its question ids are " + listed + ". Or give answers as a list, one per question in order.";
 }
 `;
 
@@ -2179,6 +2203,38 @@ export const PATCHES: Patch[] = [
 			[
 				'a separate checkout (\\`isolation:"worktree"\\`)',
 				'children editing in parallel or a separate PR per child (\\`isolation:"worktree"\\`; a single editing child works in your checkout, \\`shared\\`)',
+			],
+		],
+	},
+	{
+		name: "pending-answers-in-order",
+		file: 'fn("OrchestratorMcpService.delegateTask")',
+		marker: "piHarnessAnswersById(",
+		edits: [
+			["\t\t\tid: `${nativeRequestId}:${index}`,", "\t\t\tid: `${nativeRequestId}-${index}`,"],
+			['const readQuestion = fn("mcp.readQuestion")(function* (input) {', `${ANSWERS_BY_ID}const readQuestion = fn("mcp.readQuestion")(function* (input) {`],
+			[
+				'\t\tconst answers = yield* required(input.answers, "answers");\n\t\tconst { threads, projection } = yield* readQuestion({\n\t\t\tthreadId: input.threadId,\n\t\t\trequestId\n\t\t});',
+				[
+					'\t\tconst given = yield* required(input.answers, "answers");',
+					"\t\tconst { threads, projection, item } = yield* readQuestion({",
+					"\t\t\tthreadId: input.threadId,",
+					"\t\t\trequestId",
+					"\t\t});",
+					"\t\tconst answers = piHarnessAnswersById(item.questions, given);",
+					'\t\tif (typeof answers === "string") return yield* new OrchestratorMcpFailure({',
+					'\t\t\tcode: "invalid_request",',
+					"\t\t\tmessage: answers",
+					"\t\t});",
+				].join("\n"),
+			],
+			[
+				"answers: optional$8(ProviderUserInputAnswers)",
+				'answers: optional$8(Union([ArraySchema(Union([String$2, ArraySchema(String$2)])), ProviderUserInputAnswers]).annotate({ description: "One answer per question, in the order `read` lists them: an option\'s label or your own text, a list for several choices. Or an object by question id." }))',
+			],
+			[
+				"respond: answer one with `answers`; this cannot approve a permission request.",
+				"respond: answer one with `answers`, one per question in the order `read` lists them; this cannot approve a permission request.",
 			],
 		],
 	},

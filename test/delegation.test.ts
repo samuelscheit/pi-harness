@@ -371,11 +371,11 @@ function fakeT3(childRuntime: ModelRuntime, options: { waitMs?: number; failWait
 			const pending = thread.pending.get(requestId);
 			if (!pending) throw new Error(`fake t3: no pending request ${requestId}`);
 			if (args.action === "read") {
-				return { requestId, questions: pending.questions.map((q, i) => ({ id: `${requestId}:${i}`, header: "Question", question: q.title, options: (q.options ?? []).map(({ label, description }) => ({ label, description: description || label })) })) };
+				return { requestId, questions: pending.questions.map((q, i) => ({ id: `${requestId}-${i}`, header: "Question", question: q.title, options: (q.options ?? []).map(({ label, description }) => ({ label, description: description || label })) })) };
 			}
 			// respond: one value per question, in order, as t3's adapter answers Pi.
 			const answers = args.answers as Record<string, unknown>;
-			pending.answer(pending.questions.map((_q, i) => (typeof answers[`${requestId}:${i}`] === "string" ? (answers[`${requestId}:${i}`] as string) : undefined)));
+			pending.answer(pending.questions.map((_q, i) => (typeof answers[`${requestId}-${i}`] === "string" ? (answers[`${requestId}-${i}`] as string) : undefined)));
 			return { requestId, status: "answered" };
 		});
 		tool("task_status", async (args) => ({ taskId: args.taskId, status: "completed", summary: summaryOf(threadOf(args.taskId)), ...provider }));
@@ -1115,9 +1115,9 @@ describe("questions go to the parent (onAsk)", () => {
 		assert.equal(details.status, "completed", details.error);
 		const out = value(text);
 		assert.equal(out.text, "got: replan (error: false)");
-		assert.deepEqual(out.asked, [[{ id: "request-1:0", title: QUESTION.title, options: QUESTION.options }]]);
+		assert.deepEqual(out.asked, [[{ id: "request-1-0", title: QUESTION.title, options: QUESTION.options }]]);
 		assert.deepEqual(callsOf("t3_pending_request").map((c) => c.args.action), ["list", "read", "respond"]);
-		assert.deepEqual(callsOf("t3_pending_request").at(-1)!.args, { action: "respond", threadId: "thread-1", requestId: "request-1", answers: { "request-1:0": "replan" } });
+		assert.deepEqual(callsOf("t3_pending_request").at(-1)!.args, { action: "respond", threadId: "thread-1", requestId: "request-1", answers: { "request-1-0": "replan" } });
 		assert.equal(callsOf("delegate_task").length, 1);
 		assert.equal(callsOf("t3_thread_send").length, 0, "answered within the same run");
 		const entries = askEntries(details.journal);

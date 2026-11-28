@@ -204,6 +204,7 @@ const ALL = [
 	"isolation-guidance-schema",
 	"isolation-guidance-tool",
 	"isolation-guidance-prompt",
+	"pending-answers-in-order",
 ];
 
 describe("patchBundle", () => {
@@ -928,6 +929,116 @@ describe("patchBundle", () => {
 		for (const text of [contract, server, runtime]) assert.ok(!/for a separate checkout or PR per child|Separate checkout or PR per child|a separate checkout \(\\`isolation/.test(text));
 	});
 
+	// The patched code run as bundled, under stand-ins for Effect that finish at once (no fiber).
+	describe("pending-answers-in-order: the installed MCP service", { skip: !existsSync(original) && "t3 not installed" }, () => {
+		const { fileOf, patched } = existsSync(original) ? patchInstalled() : { fileOf: () => "", patched: new Map<string, string>() };
+		const textOf = (name: string) => patched.get(fileOf(PATCHES.find((patch) => patch.name === name)!)) ?? "";
+		const server = textOf("pending-answers-in-order");
+		const between = (text: string, start: string, end: string) => {
+			const from = text.indexOf(start);
+			assert.ok(from >= 0, `missing ${start}`);
+			return text.slice(from, text.indexOf(end, from));
+		};
+		type Effect = { [Symbol.iterator](): Generator<unknown, any, unknown>; pipe(...steps: ((effect: Effect) => Effect)[]): Effect };
+		const effect = (body: () => Generator<unknown, any, unknown>): Effect => ({
+			[Symbol.iterator]: body,
+			pipe(...steps) {
+				return steps.reduce((piped, step) => step(piped), this as Effect);
+			},
+		});
+		const done = (value?: unknown) => effect(function* () {
+			return value;
+		});
+		const passThrough = () => (piped: Effect) => piped;
+		/** A bundled error class: `yield* new E(...)` fails with it. */
+		const failing = () =>
+			class {
+				readonly fields: Record<string, unknown>;
+				constructor(fields: Record<string, unknown>) {
+					this.fields = fields;
+				}
+				*[Symbol.iterator](): Generator<unknown, never, unknown> {
+					throw this;
+				}
+			};
+		/** A `with` scope for bundled source: a name resolves in `deps` (also under the bundler's `$<n>` rename), else as a global. */
+		const scope = (deps: Record<string, unknown>) =>
+			new Proxy(deps, {
+				has: (_, key) => typeof key === "string" && (key in deps || key.replace(/\$\d+$/, "") in deps),
+				get: (_, key) => (typeof key === "string" ? (key in deps ? deps[key] : deps[key.replace(/\$\d+$/, "")]) : undefined),
+			});
+		/** Runs a bundled generator whose every `yield*` goes to a stand-in that finishes at once. */
+		const run = (generator: Generator<unknown, any, unknown>) => {
+			const step = generator.next();
+			assert.ok(step.done, "the code yields only to effects");
+			return step.value;
+		};
+		const outcome = (generator: () => Generator<unknown, any, unknown>) => {
+			try {
+				return { value: run(generator()) };
+			} catch (error) {
+				if (error instanceof Error) throw error;
+				return { failed: (error as { fields: unknown }).fields };
+			}
+		};
+
+		const answersByIdOf = () => new Function(`${between(server, "function piHarnessAnswersById(", "const readQuestion = ")}\nreturn piHarnessAnswersById;`)();
+
+		test("pending-answers-in-order: a list answers the questions in order; a wrong count or unknown ids are refused with the ids", () => {
+			const answersById = answersByIdOf();
+			const questions = [{ id: "r1-0" }, { id: "r1-1" }];
+			assert.deepEqual(answersById(questions, ["A", ["B", "C"]]), { "r1-0": "A", "r1-1": ["B", "C"] });
+			assert.deepEqual(answersById([{ id: "uuid:0" }], [""]), { "uuid:0": "" }, "an empty answer is an answer; an id with a colon is fine");
+			assert.deepEqual(answersById(questions, { "r1-1": "typed" }), { "r1-1": "typed" }, "an object may leave questions out");
+			assert.deepEqual(answersById(questions, { "r1-0": "A", "r1-1": "B" }), { "r1-0": "A", "r1-1": "B" });
+			assert.equal(answersById(questions, ["A"]), "answers has 1 value(s) for 2 question(s): give one per question, in the order read lists them.");
+			assert.equal(answersById(questions, ["A", "B", "C"]), "answers has 3 value(s) for 2 question(s): give one per question, in the order read lists them.");
+			assert.equal(answersById(questions, []), "answers has 0 value(s) for 2 question(s): give one per question, in the order read lists them.");
+			assert.equal(answersById(questions, { "r1:0": "A", "r1-1": "B" }), 'No question "r1:0" in this request; its question ids are "r1-0", "r1-1". Or give answers as a list, one per question in order.');
+			assert.equal(answersById(questions, {}), 'answers names no question; its question ids are "r1-0", "r1-1". Or give answers as a list, one per question in order.');
+		});
+
+		test("pending-answers-in-order: respond dispatches the answers by id, and refuses bad ones before dispatching", () => {
+			// `(input) => gen(function* () { … })`: the respond branch of the tool's handler.
+			const source = between(server, 'writesThread((input) => gen(function* () {\n\t\tconst requestId = yield* required(input.requestId, "requestId");', "))),\n\tt3_submit_output:");
+			const handlerSource = `${source.slice("writesThread(".length)})`;
+			const respond = (answers: unknown) => {
+				const dispatched: Record<string, unknown>[] = [];
+				const handler = new Function("deps", `with (deps) { return ${handlerSource}; }`)(
+					scope({
+						gen: effect,
+						required: (value: unknown) => done(value),
+						readQuestion: () => done({ threads: { dispatch: (command: Record<string, unknown>) => effect(function* () {
+							dispatched.push(command);
+							return { sequence: 7 };
+						}) }, projection: { thread: { id: "thread:child" } }, item: { questions: [{ id: "q-0" }, { id: "q-1" }] } }),
+						newCommandId: () => done("command:1"),
+						mapError: passThrough,
+						dispatchFailure: undefined,
+						OrchestratorMcpFailure: failing(),
+						piHarnessAnswersById: answersByIdOf(),
+					}),
+				);
+				return { ...outcome(() => handler({ action: "respond", threadId: "thread:child", requestId: "request:1", answers })[Symbol.iterator]()), dispatched };
+			};
+			const listed = respond(["replan", ""]);
+			assert.deepEqual(listed.value, { sequence: 7 });
+			assert.deepEqual(listed.dispatched, [{ type: "runtime-request.respond", threadId: "thread:child", commandId: "command:1", requestId: "request:1", answers: { "q-0": "replan", "q-1": "" } }]);
+			assert.deepEqual(respond({ "q-1": "x" }).dispatched[0]!.answers, { "q-1": "x" });
+			for (const bad of [["only one"], { "q:1": "x" }, {}]) {
+				const refused = respond(bad);
+				assert.equal((refused.failed as { code: string }).code, "invalid_request", JSON.stringify(bad));
+				assert.deepEqual(refused.dispatched, [], "nothing is answered");
+			}
+			// The tool takes the list (first, so a list never decodes as an object) and says how.
+			assert.ok(server.includes('answers: optional$8(Union([ArraySchema(Union([String$2, ArraySchema(String$2)])), ProviderUserInputAnswers]).annotate({ description: "One answer per question, in the order `read` lists them'));
+			assert.ok(server.includes("respond: answer one with `answers`, one per question in the order `read` lists them; this cannot approve a permission request."));
+			// A Pi question's id has no colon.
+			assert.ok(server.includes("\t\t\tid: `${nativeRequestId}-${index}`,") && !server.includes("`${nativeRequestId}:${index}`"));
+		});
+
+	});
+
 	test("patches t3's installed server bundle into valid JavaScript", { skip: !existsSync(original) && "t3 not installed" }, () => {
 		const { texts, fileOf, patched, applied } = patchInstalled();
 		assert.deepEqual(applied, ALL);
@@ -952,11 +1063,11 @@ describe("patchBundle", () => {
 			questions: [{ title: "Area?", options: [{ label: "A", description: " pick A " }, { label: "" }, "not an option", { description: "no label" }] }, { title: " " }],
 		});
 		assert.deepEqual(questions, [
-			{ id: "r1:0", header: "Question", question: "Area?", options: [{ label: "A", description: "pick A", value: "A" }, { label: "Empty value", description: "Empty value", value: "" }] },
-			{ id: "r1:1", header: "Question", question: "Question", options: [] },
+			{ id: "r1-0", header: "Question", question: "Area?", options: [{ label: "A", description: "pick A", value: "A" }, { label: "Empty value", description: "Empty value", value: "" }] },
+			{ id: "r1-1", header: "Question", question: "Question", options: [] },
 		]);
 		const pending = { method: "questions", turnItem: { type: "user_input_request", questions } };
-		assert.deepEqual(piUiResponse(pending, undefined, { "r1:1": "typed", "r1:0": ["A"] }), { values: [null, "typed"] });
+		assert.deepEqual(piUiResponse(pending, undefined, { "r1-1": "typed", "r1-0": ["A"] }), { values: [null, "typed"] });
 		assert.deepEqual(piUiResponse(pending, undefined, undefined), { cancelled: true });
 		assert.deepEqual(piUiResponse({ method: "select", questionId: "q" }, undefined, { q: "A" }), { value: "A" });
 
@@ -2003,7 +2114,7 @@ describe("keeping t3 patched", () => {
 			const earlier = patchBundle(chunks[adapterChunk]!, chunkPatches[adapterChunk]!.filter((patch) => !fork(patch))).text;
 			writeArchive(archive, { ...chunks, [adapterChunk]: earlier });
 			const original = readFileSync(archive);
-			assert.match(await keepPatched(app, tell), /\(questions-capability, delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, handoff-waits-for-run, thread-identity-search, background-released, background-released-contract, background-released-holds, effect-slot-handback, keyed-lock-contended, background-tasks-from-pi, followup-after-disposed-delivery, task-id-resolution, promoted-task-delivered, promoted-run-wait, thread-wait-description, thread-wait-report-contract, thread-wait-report, bridge-long-calls, antigravity-plugins, antigravity-no-native-subagents, followup-held-for-child-work, followup-held-for-child-work-status, antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry, acp-steer-declined-while-agent-asks, antigravity-question-blocked-backstop, mcp-core-tools-listed, delegate-banned-models, task-failed-recovery-contract, task-failed-recovery, delegate-idle-children-contract, delegate-idle-children, isolation-guidance-schema, isolation-guidance-tool, isolation-guidance-prompt;/);
+			assert.match(await keepPatched(app, tell), /\(questions-capability, delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, handoff-waits-for-run, thread-identity-search, background-released, background-released-contract, background-released-holds, effect-slot-handback, keyed-lock-contended, background-tasks-from-pi, followup-after-disposed-delivery, task-id-resolution, promoted-task-delivered, promoted-run-wait, thread-wait-description, thread-wait-report-contract, thread-wait-report, bridge-long-calls, antigravity-plugins, antigravity-no-native-subagents, followup-held-for-child-work, followup-held-for-child-work-status, antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry, acp-steer-declined-while-agent-asks, antigravity-question-blocked-backstop, mcp-core-tools-listed, delegate-banned-models, task-failed-recovery-contract, task-failed-recovery, delegate-idle-children-contract, delegate-idle-children, isolation-guidance-schema, isolation-guidance-tool, isolation-guidance-prompt, pending-answers-in-order;/);
 			assert.ok(!existsSync(`${archive}.pre-pi-harness`), "an already patched archive is not t3's own");
 			for (const path of Object.keys(chunks)) assert.equal(readFile(archive, path).toString(), patchedChunk(path), path);
 
