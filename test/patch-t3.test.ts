@@ -205,6 +205,9 @@ const ALL = [
 	"isolation-guidance-tool",
 	"isolation-guidance-prompt",
 	"pending-answers-in-order",
+	"secret-outlives-turn",
+	"secret-outlives-turn-answer",
+	"secret-outlives-turn-note",
 ];
 
 describe("patchBundle", () => {
@@ -930,10 +933,12 @@ describe("patchBundle", () => {
 	});
 
 	// The patched code run as bundled, under stand-ins for Effect that finish at once (no fiber).
-	describe("pending-answers-in-order: the installed MCP service", { skip: !existsSync(original) && "t3 not installed" }, () => {
+	describe("pending-answers-in-order, secret-outlives-turn: the installed MCP service and SecretRequests", { skip: !existsSync(original) && "t3 not installed" }, () => {
 		const { fileOf, patched } = existsSync(original) ? patchInstalled() : { fileOf: () => "", patched: new Map<string, string>() };
 		const textOf = (name: string) => patched.get(fileOf(PATCHES.find((patch) => patch.name === name)!)) ?? "";
 		const server = textOf("pending-answers-in-order");
+		const runtime = textOf("secret-outlives-turn-answer");
+		const contracts = textOf("secret-outlives-turn-note");
 		const between = (text: string, start: string, end: string) => {
 			const from = text.indexOf(start);
 			assert.ok(from >= 0, `missing ${start}`);
@@ -1037,6 +1042,192 @@ describe("patchBundle", () => {
 			assert.ok(server.includes("\t\t\tid: `${nativeRequestId}-${index}`,") && !server.includes("`${nativeRequestId}:${index}`"));
 		});
 
+		const isTerminalRunStatus = new Function(`${between(runtime, "function isTerminalRunStatus(status) {", "function latestRun(")}\nreturn isTerminalRunStatus;`)();
+		const serverHelpers = new Function("isTerminalRunStatus", `${between(server, "/** pi-harness (scripts/patch-t3.ts secret-outlives-turn)", "const readQuestion = ")}\nreturn { piHarnessSecretRequestWaits, piHarnessSecretRequestRunStopped };`)(isTerminalRunStatus);
+		const runtimeWaits = new Function(`${between(runtime, "/** pi-harness (scripts/patch-t3.ts secret-outlives-turn)", "function isTerminalRunStatus(")}\nreturn piHarnessSecretRequestWaits;`)();
+		const requestSecretSource = between(server, 'requestSecret: fn("OrchestratorMcpService.requestSecret")(', ",\n\t\tcapabilities: fn(").slice('requestSecret: fn("OrchestratorMcpService.requestSecret")('.length, -1);
+		const unsavedNote = new Function(`${between(contracts, "const SECRET_REQUEST_UNSAVED_NOTE = ", "const SECRET_REQUEST_FAILURE_MESSAGES")}\nreturn SECRET_REQUEST_UNSAVED_NOTE;`)();
+		const TIMED_OUT = Symbol("timed out");
+		type Poll = { run?: { status: string; rootNodeId?: string }; card?: string } | Error;
+		/** request_secret (delivery file) whose polls read `polls` in turn; past the last one the wait times out. */
+		const requestSecret = (polls: Poll[]) => {
+			const dispatched: string[] = [];
+			const waitingAtPoll: boolean[] = [];
+			let poll = 0;
+			const cardAt = () => {
+				const last = polls[Math.min(poll, polls.length) - 1];
+				return last instanceof Error ? undefined : last?.card;
+			};
+			const handler = new Function("deps", `with (deps) { return ${requestSecretSource}; }`)(
+				scope({
+					...serverHelpers,
+					isTerminalRunStatus,
+					loadThreadCaller: () => done({ scope: { thread: { threadId: "thread:1", providerInstanceId: "pi" } }, parent: {} }),
+					latestActiveRun: () => ({ id: "run:1", rootNodeId: "node:1", providerInstanceId: "pi" }),
+					failure: (code: string, message: string) => effect(function* () {
+						throw { fields: { code, message } };
+					}),
+					requestKey: () => done("key:1"),
+					TurnItemId: { make: (id: string) => id },
+					stablePart: (part: string) => part,
+					stableCommandId: () => "command:1",
+					threadManagement: {
+						// Lazy: closeCard is built before the wait and dispatches only when it runs.
+						dispatch: (command: { secretStatus: string }) => effect(function* () {
+							dispatched.push(command.secretStatus);
+						}),
+						getThreadRecords: (_threadId: string, records: string[]) => {
+							// The read after the wait (for a timeout) is the last card's state.
+							if (!records.includes("runs")) return done({ turnItems: [{ id: "turn-item:secret-request:thread:1:run:1:key:1", type: "secret_request", secretStatus: cardAt() ?? "pending" }] });
+							waitingAtPoll.push(serverHelpers.piHarnessSecretRequestWaits().has("turn-item:secret-request:thread:1:run:1:key:1"));
+							const next = polls[poll++]!;
+							if (next instanceof Error) return effect(function* () {
+								throw next;
+							});
+							return done({
+								runs: next.run === undefined ? [] : [{ id: "run:1", rootNodeId: "node:1", ...next.run }],
+								turnItems: [{ id: "turn-item:secret-request:thread:1:run:1:key:1", type: "secret_request", secretStatus: next.card ?? "pending" }],
+							});
+						},
+					},
+					secretRequests: { saveToFile: () => done({ file: "/secrets/token" }) },
+					mapError: passThrough,
+					catch_: passThrough,
+					orElseSucceed: passThrough,
+					map: (f: (value: unknown) => unknown) => (piped: Effect) => effect(function* () {
+						return f(yield* piped);
+					}),
+					logWarning: () => done(),
+					errorMessage: String,
+					gen: effect,
+					sleep: () => effect(function* () {
+						if (poll >= polls.length) throw TIMED_OUT;
+					}),
+					millis: (ms: number) => ms,
+					timeoutOption: () => (piped: Effect) => effect(function* () {
+						try {
+							return { _tag: "Some", value: yield* piped };
+						} catch (error) {
+							if (error === TIMED_OUT) return { _tag: "None" };
+							throw error;
+						}
+					}),
+					acquireUseRelease: (acquire: Effect, use: (value: unknown) => Effect, release: (value: unknown, exit: unknown) => Effect) => effect(function* () {
+						const acquired = yield* acquire;
+						let value: unknown;
+						try {
+							value = yield* use(acquired);
+						} catch (error) {
+							yield* release(acquired, { _tag: "Failure" });
+							throw error;
+						}
+						yield* release(acquired, { _tag: "Success", value });
+						return value;
+					}),
+					isSuccess: (exit: { _tag: string }) => exit._tag === "Success",
+					isSome: (option: { _tag: string }) => option._tag === "Some",
+					isNone: (option: { _tag: string }) => option._tag === "None",
+					void_: done(),
+					annotateCurrentSpan: () => done(),
+					increment: () => done(),
+					secretRequestsTotal: {},
+					DEFAULT_SECRET_REQUEST_TIMEOUT_MS: 600_000,
+					MAX_SECRET_REQUEST_TIMEOUT_MS: 3_600_000,
+					SECRET_REQUEST_POLL_INTERVAL_MS: 500,
+					SECRET_REQUEST_UNSAVED_NOTE: unsavedNote,
+				}),
+			);
+			let result: unknown;
+			let thrown: unknown;
+			try {
+				result = run(handler({ requestNamespace: "ns" }, { label: "GitLab token", reason: "file the bug", delivery: "file" }));
+			} catch (error) {
+				thrown = error;
+			}
+			return { result, thrown, dispatched, waitingAtPoll, waitingAfter: serverHelpers.piHarnessSecretRequestWaits().has("turn-item:secret-request:thread:1:run:1:key:1") };
+		};
+		const cancelled = { status: "cancelled", note: "The run that asked was stopped, so the card closed. Ask again with a new clientRequestId only if the secret is still needed." };
+
+		test("secret-outlives-turn: the card stays open after the run that asked completed (its call waits in the background) and delivers the answer", () => {
+			const answered = requestSecret([{ run: { status: "running" } }, { run: { status: "completed" } }, { run: { status: "completed" } }, { run: { status: "completed" }, card: "saved" }]);
+			assert.deepEqual(answered.result, { status: "saved", file: "/secrets/token" });
+			assert.deepEqual(answered.dispatched, ["pending"], "the card is never closed");
+			assert.deepEqual(answered.waitingAtPoll, [true, true, true, true], "the card is registered as waiting while the call polls");
+			assert.equal(answered.waitingAfter, false, "and no longer once the call returned");
+			const declined = requestSecret([{ run: { status: "completed" }, card: "declined" }]);
+			assert.equal((declined.result as { status: string }).status, "declined");
+		});
+
+		test("secret-outlives-turn: a stopped, restarted or vanished run closes the card", () => {
+			for (const status of ["interrupted", "cancelled", "failed", "rolled_back"]) {
+				const stopped = requestSecret([{ run: { status: "completed" } }, { run: { status } }]);
+				assert.deepEqual(stopped.result, cancelled, status);
+				assert.deepEqual(stopped.dispatched, ["pending", "cancelled"], status);
+				assert.equal(stopped.waitingAfter, false);
+			}
+			assert.deepEqual(requestSecret([{ run: { status: "running", rootNodeId: "node:2" } }]).result, cancelled, "a run restarted on another node");
+			assert.deepEqual(requestSecret([{ run: { status: "completed", rootNodeId: "node:2" } }]).result, cancelled, "a completed one too");
+			assert.deepEqual(requestSecret([{}]).result, cancelled, "a run that is gone");
+			assert.equal(serverHelpers.piHarnessSecretRequestRunStopped(undefined, "node:1"), true);
+			assert.equal(serverHelpers.piHarnessSecretRequestRunStopped({ status: "waiting", rootNodeId: "node:1" }, "node:1"), false);
+		});
+
+		test("secret-outlives-turn: a wait that times out or fails still closes the card and leaves the registry", () => {
+			const timedOut = requestSecret([{ run: { status: "completed" } }, { run: { status: "completed" } }]);
+			assert.deepEqual(timedOut.result, { status: "timed_out", note: unsavedNote.timed_out });
+			assert.deepEqual(timedOut.dispatched, ["pending", "cancelled"]);
+			assert.equal(timedOut.waitingAfter, false);
+			const failed = requestSecret([{ run: { status: "completed" } }, new Error("projection unavailable")]);
+			assert.equal((failed.thrown as Error).message, "projection unavailable");
+			assert.deepEqual(failed.dispatched, ["pending", "cancelled"]);
+			assert.equal(failed.waitingAfter, false);
+		});
+
+		test("secret-outlives-turn-answer: an answer is taken while the call that asked waits, unless its run was stopped", () => {
+			const answerSource = between(runtime, 'const answer = fn("SecretRequests.answer")(', ", answerLock.withPermits(1));").slice('const answer = fn("SecretRequests.answer")('.length);
+			const answer = (run: { status: string } | undefined, waiting: boolean) => {
+				const dispatched: string[] = [];
+				const id = `turn-item:secret-request:answer:${Math.random()}`;
+				if (waiting) serverHelpers.piHarnessSecretRequestWaits().add(id);
+				const handler = new Function("deps", `with (deps) { return ${answerSource}; }`)(
+					scope({
+						piHarnessSecretRequestWaits: runtimeWaits,
+						isTerminalRunStatus,
+						annotateCurrentSpan: () => done(),
+						threadManagement: {
+							getThreadRecords: () => done({ thread: { projectId: "project:1" }, runs: run === undefined ? [] : [{ id: "run:1", ...run }], turnItems: [{ id, type: "secret_request", runId: "run:1", nodeId: "node:1", secretStatus: "pending", label: "Token", reason: "why" }] }),
+							dispatch: (command: { secretStatus: string }) => effect(function* () {
+								dispatched.push(command.secretStatus);
+							}),
+						},
+						mapError: passThrough,
+						tapError: passThrough,
+						CommandId: { make: (commandId: string) => commandId },
+						SecretRequestError: failing(),
+					}),
+				);
+				try {
+					return { ...outcome(() => handler({ threadId: "thread:1", turnItemId: id, answer: { type: "decline" } })), dispatched };
+				} finally {
+					serverHelpers.piHarnessSecretRequestWaits().delete(id);
+				}
+			};
+			for (const status of ["running", "waiting", "completed"]) assert.deepEqual(answer({ status }, true).dispatched, ["declined"], `${status}, the call waits`);
+			for (const [run, waiting, why] of [
+				[{ status: "completed" }, false, "completed, no call waits (a restart left the card)"],
+				[{ status: "running" }, false, "running, no call waits"],
+				[{ status: "interrupted" }, true, "stopped while the call still waits"],
+				[{ status: "failed" }, true, "failed"],
+				[{ status: "cancelled" }, true, "cancelled"],
+				[{ status: "rolled_back" }, true, "rolled back"],
+				[undefined, true, "no run"],
+			] as const) {
+				const refused = answer(run, waiting);
+				assert.deepEqual(refused.failed, { reason: "agent_stopped" }, why);
+				assert.deepEqual(refused.dispatched, [], why);
+			}
+			assert.equal(runtimeWaits(), serverHelpers.piHarnessSecretRequestWaits(), "both chunks share one registry");
+		});
 	});
 
 	test("patches t3's installed server bundle into valid JavaScript", { skip: !existsSync(original) && "t3 not installed" }, () => {
@@ -2114,7 +2305,7 @@ describe("keeping t3 patched", () => {
 			const earlier = patchBundle(chunks[adapterChunk]!, chunkPatches[adapterChunk]!.filter((patch) => !fork(patch))).text;
 			writeArchive(archive, { ...chunks, [adapterChunk]: earlier });
 			const original = readFileSync(archive);
-			assert.match(await keepPatched(app, tell), /\(questions-capability, delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, handoff-waits-for-run, thread-identity-search, background-released, background-released-contract, background-released-holds, effect-slot-handback, keyed-lock-contended, background-tasks-from-pi, followup-after-disposed-delivery, task-id-resolution, promoted-task-delivered, promoted-run-wait, thread-wait-description, thread-wait-report-contract, thread-wait-report, bridge-long-calls, antigravity-plugins, antigravity-no-native-subagents, followup-held-for-child-work, followup-held-for-child-work-status, antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry, acp-steer-declined-while-agent-asks, antigravity-question-blocked-backstop, mcp-core-tools-listed, delegate-banned-models, task-failed-recovery-contract, task-failed-recovery, delegate-idle-children-contract, delegate-idle-children, isolation-guidance-schema, isolation-guidance-tool, isolation-guidance-prompt, pending-answers-in-order;/);
+			assert.match(await keepPatched(app, tell), /\(questions-capability, delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, handoff-waits-for-run, thread-identity-search, background-released, background-released-contract, background-released-holds, effect-slot-handback, keyed-lock-contended, background-tasks-from-pi, followup-after-disposed-delivery, task-id-resolution, promoted-task-delivered, promoted-run-wait, thread-wait-description, thread-wait-report-contract, thread-wait-report, bridge-long-calls, antigravity-plugins, antigravity-no-native-subagents, followup-held-for-child-work, followup-held-for-child-work-status, antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry, acp-steer-declined-while-agent-asks, antigravity-question-blocked-backstop, mcp-core-tools-listed, delegate-banned-models, task-failed-recovery-contract, task-failed-recovery, delegate-idle-children-contract, delegate-idle-children, isolation-guidance-schema, isolation-guidance-tool, isolation-guidance-prompt, pending-answers-in-order, secret-outlives-turn, secret-outlives-turn-answer, secret-outlives-turn-note;/);
 			assert.ok(!existsSync(`${archive}.pre-pi-harness`), "an already patched archive is not t3's own");
 			for (const path of Object.keys(chunks)) assert.equal(readFile(archive, path).toString(), patchedChunk(path), path);
 

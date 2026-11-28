@@ -311,6 +311,16 @@
 //   answer per question in the order `read` lists them; a list of the wrong length or an object
 //   naming no or unknown question ids is refused with the ids, instead of answering every
 //   question with nothing. Pi's question ids are `<uuid>-<index>`.
+// - secret-outlives-turn, secret-outlives-turn-answer, secret-outlives-turn-note (a secret card lives
+//   as long as the call that asked): `request_secret` closed its card as soon as the run that asked
+//   ended. Pi and agy move a tool call that runs 2 minutes to the background and may end the turn
+//   while it waits, so the card closed seconds after the turn ended and the user could never enter
+//   the token (2026-11-27, "The card closed with the run"). The card now closes when that run was
+//   stopped (failed, cancelled, interrupted, rolled back) or restarted on another node; a run that
+//   completed still has the backgrounded call waiting, and its answer arrives as that call's result.
+//   An answer is taken only while the call that asked still waits (the MCP service and
+//   SecretRequests share a registry of waiting cards), so a card left open by a restart refuses one
+//   instead of storing a secret nobody reads.
 //
 // Usage: node scripts/patch-t3.ts [path/to/T3 Code.app]   (default: T3 Code (Nightly))
 // Idempotent per patch: one already applied (its marker present) is skipped. The original archive
@@ -411,6 +421,11 @@ function piHarnessAnswersById(questions, answers) {
 	if (named.length > 0 && unknown.length === 0) return answers;
 	return (named.length === 0 ? "answers names no question" : "No question " + unknown.map((id) => JSON.stringify(id)).join(", ") + " in this request") + "; its question ids are " + listed + ". Or give answers as a list, one per question in order.";
 }
+`;
+
+/** secret-outlives-turn: the secret cards whose `request_secret` call still waits, by turn item id; the MCP service and SecretRequests (two chunks of one process) share it. */
+const SECRET_REQUEST_WAITS = String.raw`/** pi-harness (scripts/patch-t3.ts secret-outlives-turn): the secret cards whose request_secret call still waits, by turn item id; shared by the MCP service and SecretRequests. */
+const piHarnessSecretRequestWaits = () => globalThis[Symbol.for("pi-harness.secretRequestWaits")] ??= new Set();
 `;
 
 /** Identifies the bundled orchestrator (with ThreadManagementService), which t3 moved out of the Pi adapter's chunk. */
@@ -2235,6 +2250,70 @@ export const PATCHES: Patch[] = [
 			[
 				"respond: answer one with `answers`; this cannot approve a permission request.",
 				"respond: answer one with `answers`, one per question in the order `read` lists them; this cannot approve a permission request.",
+			],
+		],
+	},
+	{
+		name: "secret-outlives-turn",
+		file: 'fn("OrchestratorMcpService.delegateTask")',
+		marker: "piHarnessSecretRequestRunStopped(",
+		edits: [
+			[
+				'const readQuestion = fn("mcp.readQuestion")(function* (input) {',
+				[
+					SECRET_REQUEST_WAITS,
+					"/** pi-harness (secret-outlives-turn): the run that asked for a secret was stopped or restarted, so its card closes. A completed run still has the call waiting: its provider moved it to the background and ended the turn. */",
+					'const piHarnessSecretRequestRunStopped = (run, nodeId) => run === void 0 || run.rootNodeId !== nodeId || run.status !== "completed" && isTerminalRunStatus(run.status);',
+					'const readQuestion = fn("mcp.readQuestion")(function* (input) {',
+				].join("\n"),
+			],
+			[
+				[
+					'\t\t\tconst answered = yield* acquireUseRelease(record("pending"), () => gen(function* () {',
+					"\t\t\t\twhile (true) {",
+				].join("\n"),
+				[
+					'\t\t\tconst answered = yield* acquireUseRelease(record("pending"), () => gen(function* () {',
+					"\t\t\t\tpiHarnessSecretRequestWaits().add(turnItemId);",
+					"\t\t\t\twhile (true) {",
+				].join("\n"),
+			],
+			[
+				[
+					"\t\t\t\t\tif (current === void 0 || isTerminalRunStatus(current.status)) {",
+					'\t\t\t\t\t\tyield* record("cancelled");',
+					'\t\t\t\t\t\treturn "cancelled";',
+					"\t\t\t\t\t}",
+					"\t\t\t\t\tif (current.rootNodeId !== nodeId) {",
+				].join("\n"),
+				"\t\t\t\t\tif (piHarnessSecretRequestRunStopped(current, nodeId)) {",
+			],
+			[
+				"(_, exit) => isSuccess$1(exit) && isSome(exit.value) ? void_ : closeCard)",
+				"(_, exit) => (piHarnessSecretRequestWaits().delete(turnItemId), isSuccess$1(exit) && isSome(exit.value) ? void_ : closeCard))",
+			],
+		],
+	},
+	{
+		name: "secret-outlives-turn-answer",
+		file: 'fn("SecretRequests.answer")',
+		marker: "piHarnessSecretRequestWaits().has(",
+		edits: [
+			["function isTerminalRunStatus(status) {", `${SECRET_REQUEST_WAITS}function isTerminalRunStatus(status) {`],
+			[
+				'if (run === void 0 || isTerminalRunStatus(run.status)) return yield* new SecretRequestError({ reason: "agent_stopped" });',
+				'if (run === void 0 || run.status !== "completed" && isTerminalRunStatus(run.status) || !piHarnessSecretRequestWaits().has(item.id)) return yield* new SecretRequestError({ reason: "agent_stopped" });',
+			],
+		],
+	},
+	{
+		name: "secret-outlives-turn-note",
+		file: "const ORCHESTRATOR_MCP_RUNNING_TASK_NEXT = ",
+		marker: "The run that asked was stopped, so the card closed.",
+		edits: [
+			[
+				'cancelled: "The card closed with the run. Ask again',
+				'cancelled: "The run that asked was stopped, so the card closed. Ask again',
 			],
 		],
 	},
