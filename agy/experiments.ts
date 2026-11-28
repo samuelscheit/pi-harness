@@ -15,9 +15,6 @@ import { join } from "node:path";
 import { type Arm, type Experiment, hashArm, runningExperiments } from "../extensions/lib/experiments.ts";
 import { hasSettings } from "../extensions/lib/variants.ts";
 
-/** The conversation id hooks and the MCP server both know, if any (agyConversationId prefers it). */
-export const sharedConversationId = (): string | undefined => process.env.ANTIGRAVITY_CONVERSATION_ID || process.env.T3CODE_THREAD_ID || undefined;
-
 export interface AgyArm {
 	experiment: Experiment;
 	arm: Arm;

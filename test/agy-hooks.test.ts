@@ -11,9 +11,11 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { runGoalAction } from "../agy/goal-runtime.ts";
 import { handleHookEvent } from "../agy/hooks/dispatch.ts";
+import { handleJsonRpc } from "../agy/mcp/protocol.ts";
+import { createHarnessMcpConfig } from "../agy/mcp/server.ts";
 import { type T3Mcp, queueToThread } from "../agy/t3-mcp.ts";
 import type { AskStatus } from "../extensions/goal/wait.ts";
-import { loadGoalState, loadOwnWrites, loadRulesSeen, readAgySessionRecords } from "../agy/state.ts";
+import { agyConversationId, loadGoalState, loadOwnWrites, loadRulesSeen, readAgySessionRecords } from "../agy/state.ts";
 
 let dir: string;
 let dataDir: string;
@@ -196,6 +198,82 @@ describe("agy lifecycle hooks", () => {
 				{ name: "t3_thread_send", args: { threadId: "thread-g", message: "Keep going.\nnew", mode: "queue" } },
 			],
 		);
+	});
+
+	test("a conversation's state key: the T3 thread inside T3, though agy gives hooks and commands its own session id", () => {
+		const t3 = { T3CODE_THREAD_ID: "thread", T3_ACP_MCP_ENDPOINT: "http://127.0.0.1:1/mcp" };
+		assert.equal(agyConversationId("hook", { ...t3, ANTIGRAVITY_CONVERSATION_ID: "agy" }), "thread", "a hook or command inside T3");
+		assert.equal(agyConversationId(undefined, t3), "thread", "an MCP server T3 started: no Antigravity id");
+		assert.equal(agyConversationId("hook", { T3CODE_THREAD_ID: "terminal-thread", ANTIGRAVITY_CONVERSATION_ID: "agy" }), "agy", "the agy CLI in a T3 terminal");
+		assert.equal(agyConversationId("hook", { T3CODE_THREAD_ID: "thread" }), "thread");
+		assert.equal(agyConversationId("hook", { T3_ACP_MCP_ENDPOINT: "http://127.0.0.1:1/mcp", ANTIGRAVITY_CONVERSATION_ID: "agy" }), "agy", "an endpoint without a thread is not T3's session");
+		assert.equal(agyConversationId("hook", {}), "hook");
+		assert.equal(agyConversationId(undefined, { PI_HARNESS_CONVERSATION_ID: "pi" }), "pi");
+		assert.equal(agyConversationId(undefined, {}), "default");
+	});
+
+	test("under T3 the MCP server's edits and goal reach the hooks, which agy runs with its own session id", async () => {
+		// Incident 2026-11-27 (phishing_reporter, thread 3f8c988b, agy session 54deca46): files edited
+		// with edit_blocks were refused by the commit guard as "not changed by your edit or write
+		// tools", and an orchestrator's goal and waits never reached its turn-end hooks.
+		initGitRepo(repoDir);
+		const opts = { dataDir, harnessRoot: harnessDir, now: 1_000 };
+		process.env.T3CODE_THREAD_ID = "thread-k";
+		process.env.T3_ACP_MCP_ENDPOINT = "http://127.0.0.1:1/mcp";
+		const fileA = join(repoDir, "a.txt");
+		try {
+			// The MCP server as T3 starts it: the thread id and T3's endpoint only.
+			const mcp = createHarnessMcpConfig({ cwd: repoDir, dataDir, harnessRoot: harnessDir, t3Mcp: null });
+			const call = async (name: string, args: Record<string, unknown>) =>
+				((await handleJsonRpc(mcp, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })) as { result: { content: { text: string }[]; isError?: boolean } }).result;
+			const edited = await call("edit_blocks", { blocks: "a.txt\n<<<<<<< SEARCH\none\n=======\nmine\n>>>>>>> REPLACE\n" });
+			assert.ok(!edited.isError, edited.content[0]?.text);
+			const set = await call("goal", { action: "set", objective: "Ship the parser" });
+			assert.ok(!set.isError, set.content[0]?.text);
+
+			// Hooks and commands: agy adds its own session id.
+			process.env.ANTIGRAVITY_CONVERSATION_ID = "agy-k";
+			writeFileSync(join(repoDir, "b.txt"), "foreign\n");
+			const commit = (command: string) => handleHookEvent({ hookEventName: "PreToolUse", conversationId: "agy-k", stepIdx: 3, toolCall: { name: "run_command", args: { CommandLine: command, Cwd: repoDir } } }, opts);
+			assert.equal(commit("git commit -m mine a.txt").decision, "allow", "edit_blocks' own write commits");
+			const all = commit("git commit -am all");
+			assert.equal(all.decision, "deny");
+			assert.match(String(all.reason), /b\.txt/);
+			assert.doesNotMatch(String(all.reason), /a\.txt/);
+
+			const pre = handleHookEvent({ hookEventName: "PreInvocation", conversationId: "agy-k", lastUserInput: "go" }, opts);
+			assert.match(JSON.stringify(pre.injectSteps), /Ship the parser/, "the goal is injected");
+			assert.match(String(handleHookEvent({ hookEventName: "PostInvocation", conversationId: "agy-k" }, opts).continueWith), /Ship the parser/, "and held at the turn's end");
+			assert.equal(loadGoalState("agy-k", dataDir).goal, null, "nothing is kept under agy's id");
+			assert.ok(loadOwnWrites("thread-k", dataDir).files.has(fileA));
+		} finally {
+			delete process.env.T3_ACP_MCP_ENDPOINT;
+			delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+		}
+	});
+
+	test("under T3 a turn's end brings one continuation: PostInvocation or Stop, whichever comes first", async () => {
+		const opts = { dataDir, harnessRoot: harnessDir, now: 1_000 };
+		process.env.T3CODE_THREAD_ID = "thread-once";
+		process.env.T3_ACP_MCP_ENDPOINT = "http://127.0.0.1:1/mcp";
+		const postInvocation = () => handleHookEvent({ hookEventName: "PostInvocation", conversationId: "acp-once" }, opts);
+		const stop = () => handleHookEvent({ hookEventName: "Stop", conversationId: "acp-once", terminationReason: "NO_TOOL_CALL", fullyIdle: true }, opts);
+		const nextTurn = (input: string) => handleHookEvent({ hookEventName: "PreInvocation", conversationId: "acp-once", lastUserInput: input }, opts);
+		try {
+			await runGoalAction({ action: "set", objective: "Ship the parser" }, { conversationId: "thread-once", cwd: repoDir, dataDir });
+			nextTurn("go");
+			assert.match(String(postInvocation().continueWith), /Ship the parser/, "PostInvocation queues it");
+			assert.equal(stop().decision, "allow", "Stop does not continue the same end again");
+			assert.equal(loadGoalState("thread-once", dataDir).idle, 1);
+
+			nextTurn("Your goal is still active");
+			assert.equal(stop().decision, "continue", "Stop first: it continues the run");
+			assert.deepEqual(postInvocation(), {}, "and nothing is queued for that end");
+			assert.equal(stop().decision, "continue", "a later end of the same turn Stop sees again");
+			assert.equal(loadGoalState("thread-once", dataDir).idle, 3);
+		} finally {
+			delete process.env.T3_ACP_MCP_ENDPOINT;
+		}
 	});
 
 	test("under T3 without a goal, a turn ends even while background commands run", () => {

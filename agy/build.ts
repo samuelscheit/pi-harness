@@ -9,11 +9,12 @@
 // Inside T3, `agy acp` reads no plugins.json: T3 (apps/server/src/provider/acp/AntigravityPlugins.ts)
 // applies the plugins registered in its profile itself: MCP servers into the session, rules and what
 // SessionStart injects into `systemPrompt.append` (it runs that hook itself), hooks into the
-// profile's `config/hooks.json`. ACP ignores injected steps, runs Stop only when the session closes
-// and names no tool in PostToolUse; so there (agy/hooks/dispatch.ts) an edit completes at the next
-// call, and PostInvocation (once per turn) holds an active goal by queueing its continuation to the
-// thread through T3. State is keyed by the T3 thread (agyConversationId), the one id hooks and the
-// MCP server share there.
+// profile's `config/hooks.json`. ACP ignores injected steps and names no tool in PostToolUse; so
+// there (agy/hooks/dispatch.ts) an edit completes at the next call. An active goal is held at a
+// turn's end by PostInvocation (once per turn, queueing its continuation to the thread through T3)
+// or by Stop (which agy runs at a turn's end there too, and whose `continue` it honours), whichever
+// comes first. State is keyed by the T3 thread (agyConversationId): agy gives hooks and commands its
+// own session id as ANTIGRAVITY_CONVERSATION_ID, but the MCP servers T3 starts only the thread id.
 
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";

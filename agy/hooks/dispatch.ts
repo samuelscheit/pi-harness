@@ -15,7 +15,7 @@ import { gitRefusal } from "../../extensions/bash/git.ts";
 import { messageFileRefusal } from "../../extensions/bash/message.ts";
 import { type WaitHint, waitRefusal } from "../../extensions/bash/wait.ts";
 import { sectionText } from "../../extensions/goal/goal.ts";
-import { agyArms, armBodies, sharedConversationId } from "../experiments.ts";
+import { agyArms, armBodies } from "../experiments.ts";
 import { HARNESS_ROOT, RELEASE } from "../../extensions/lib/repository.ts";
 import { ago, parseObject, str } from "../../extensions/lib/t3-result.ts";
 import { isEntry } from "../entry.ts";
@@ -34,6 +34,8 @@ import {
 	saveOwnWrites,
 	saveRulesSeen,
 	saveThreadWaitState,
+	sharedConversationId,
+	underT3,
 } from "../state.ts";
 
 export interface HookPayload {
@@ -373,9 +375,11 @@ function handlePreInvocation(payload: HookPayload, dataDir: string, harnessRoot:
 
 	// 1. Active goal injection & blocked-goal reactivation on new user input.
 	const goalState = loadGoalState(conversationId, dataDir);
-	// A new turn decides anew: a wait accepted in the last one no longer lets this one end.
-	let goalChanged = goalState.waiting !== undefined;
+	// A new turn decides anew: a wait accepted in the last one no longer lets this one end, and
+	// its end may be held again.
+	let goalChanged = goalState.waiting !== undefined || goalState.heldBy !== undefined;
 	goalState.waiting = undefined;
+	goalState.heldBy = undefined;
 	const userInput = payload.lastUserInput?.trim();
 	if (userInput && userInput !== goalState.lastUserInput) {
 		goalState.lastUserInput = userInput;
@@ -436,22 +440,22 @@ function handlePreInvocation(payload: HookPayload, dataDir: string, harnessRoot:
 
 function handleStop(payload: HookPayload, dataDir: string, now: number): Record<string, unknown> {
 	const conversationId = agyConversationId(payload.conversationId);
-	const decision = evaluateGoalStop(conversationId, payload, dataDir, now);
+	const decision = evaluateGoalStop(conversationId, { ...payload, hook: "Stop" }, dataDir, now);
 	return decision.decision === "continue"
 		? { decision: "continue", ...(decision.reason ? { reason: decision.reason } : {}) }
 		: { decision: "allow" };
 }
 
 /**
- * The end of a turn under T3's `agy acp`, whose Stop hook runs only when the session closes and
- * whose `continue` is ignored: an active goal is held by queueing its continuation to the thread
- * (main, `queueToThread`). The agy CLI holds it with Stop. Without a goal the turn ends: the
- * "turn about to end while background work runs" note Pi gives was removed for agy, whose
- * transcript-based job detection was unreliable.
+ * The end of a turn under T3's `agy acp`: an active goal is held by queueing its continuation to
+ * the thread (main, `queueToThread`). agy's Stop hook also runs at a turn's end there and continues
+ * the run; whichever of the two comes first holds it ({@link evaluateGoalStop}). The agy CLI holds
+ * it with Stop alone. Without a goal the turn ends: the "turn about to end while background work
+ * runs" note Pi gives was removed for agy, whose transcript-based job detection was unreliable.
  */
 function handlePostInvocation(payload: HookPayload, dataDir: string, now: number): Record<string, unknown> {
-	if (!process.env.T3CODE_THREAD_ID || !process.env.T3_ACP_MCP_ENDPOINT) return {};
-	const decision = evaluateGoalStop(agyConversationId(payload.conversationId), { transcriptPath: payload.transcriptPath }, dataDir, now);
+	if (!underT3()) return {};
+	const decision = evaluateGoalStop(agyConversationId(payload.conversationId), { transcriptPath: payload.transcriptPath, hook: "PostInvocation" }, dataDir, now);
 	return decision.decision === "continue" && decision.reason ? { continueWith: decision.reason } : {};
 }
 

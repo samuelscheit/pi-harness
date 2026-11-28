@@ -20,7 +20,7 @@ import { CHECK_TIMEOUT_MS, MAX_IDLE_CONTINUES, WAIT_NUDGE_MS } from "../extensio
 import { type AskStatus, planWait, statusAnswer } from "../extensions/goal/wait.ts";
 import { runShell } from "../extensions/lib/process.ts";
 import { T3Mcp } from "./t3-mcp.ts";
-import { type AgyGoalState, loadGoalState, pluginDataDir, saveGoalState } from "./state.ts";
+import { type AgyGoalState, loadGoalState, pluginDataDir, saveGoalState, underT3 } from "./state.ts";
 
 const CHECK_TAIL = 4000;
 const tail = (text: string, max: number) => (text.length > max ? `[…]\n${text.slice(-max)}` : text);
@@ -235,9 +235,6 @@ export async function runGoalAction(input: GoalActionInput, options: GoalActionO
 	}
 }
 
-/** Inside a T3 thread (`agy acp`): T3's MCP endpoint holds the goal's continuation and answers task_status. */
-export const underT3 = (env: NodeJS.ProcessEnv = process.env) => Boolean(env.T3CODE_THREAD_ID && env.T3_ACP_MCP_ENDPOINT);
-
 /** agy's own background work (its background commands, subagents): the Stop hook knows it runs (`fullyIdle: false`). */
 export const AGY_BACKGROUND: PendingJob = { key: "background task", command: "agy background command or subagent", ids: ["background", "background task"] };
 
@@ -264,10 +261,14 @@ export interface StopDecision {
 	reason?: string;
 }
 
-/** Decide in the `Stop` hook whether an active goal must keep the agent going. */
+/**
+ * Decide at a turn's end (`hook`: agy's Stop, or PostInvocation under T3) whether an active goal
+ * must keep the agent going. A turn whose end the other hook already held ends here: one end
+ * brings one continuation.
+ */
 export function evaluateGoalStop(
 	conversationId: string,
-	payload: { terminationReason?: string; fullyIdle?: boolean; continuationActive?: boolean; transcriptPath?: string },
+	payload: { terminationReason?: string; fullyIdle?: boolean; continuationActive?: boolean; transcriptPath?: string; hook?: "Stop" | "PostInvocation" },
 	dataDir = pluginDataDir(),
 	now = Date.now(),
 ): StopDecision {
@@ -277,13 +278,18 @@ export function evaluateGoalStop(
 	const state = loadGoalState(conversationId, dataDir);
 	const goal = state.goal;
 	if (!goal || goal.status !== "active") return { decision: "allow" };
+	if (state.heldBy && payload.hook && state.heldBy !== payload.hook) return { decision: "allow" };
+	const hold = () => {
+		if (payload.hook) state.heldBy = payload.hook;
+		saveGoalState(conversationId, state, dataDir);
+	};
 
 	const spent = goalSpend(state, payload.transcriptPath);
 	if (overBudget(goal, spent)) {
 		state.goal = { ...goal, status: "budget-limited" };
 		state.idle = 0;
 		state.waiting = undefined;
-		saveGoalState(conversationId, state, dataDir);
+		hold();
 		return { decision: "continue", reason: budgetLimitText(state.goal, spent) };
 	}
 
@@ -301,7 +307,7 @@ export function evaluateGoalStop(
 	}
 
 	state.idle += 1;
-	saveGoalState(conversationId, state, dataDir);
+	hold();
 
 	const jobs: PendingJob[] = [...state.delegatedTasks.filter((t) => t.active).map(taskJob), ...(payload.fullyIdle === false ? [AGY_BACKGROUND] : [])];
 	return { decision: "continue", reason: continueText(goal, spent, jobs, now) };

@@ -19,13 +19,27 @@ export function pluginDataDir(): string {
 }
 
 /**
- * The key of a conversation's state (own-writes, goal, thread-wait, calls), the same in hooks, the
- * MCP server and the `tool` CLI. Inside T3 every process the agent starts inherits its thread id
- * (`T3CODE_THREAD_ID`); the hooks' Antigravity session id never reaches the MCP server there. An
- * explicit `ANTIGRAVITY_CONVERSATION_ID` wins over a thread id inherited from a T3 terminal.
+ * Inside a T3 thread (`agy acp`): T3 starts the session with its thread id and its MCP endpoint, and
+ * every process of the session inherits both (hooks, the agent's commands, the MCP servers T3
+ * starts for it). A T3 terminal carries the thread id alone.
  */
-export function agyConversationId(hookConversationId?: string): string {
-	return process.env.ANTIGRAVITY_CONVERSATION_ID || process.env.T3CODE_THREAD_ID || hookConversationId || process.env.PI_HARNESS_CONVERSATION_ID || "default";
+export const underT3 = (env: NodeJS.ProcessEnv = process.env) => Boolean(env.T3CODE_THREAD_ID && env.T3_ACP_MCP_ENDPOINT);
+
+/**
+ * The conversation id every process of the session knows from its environment, if any. Inside T3
+ * the thread id: agy also gives hooks and commands `ANTIGRAVITY_CONVERSATION_ID` (its own session
+ * id, which changes when T3 rebuilds the session), but not the MCP servers T3 starts, so keying on
+ * it split the state (hooks' commit guard and goal hold on one key, `edit_blocks` and `goal` on the
+ * other). Elsewhere agy's id, or the thread id inherited from a T3 terminal.
+ */
+export function sharedConversationId(env: NodeJS.ProcessEnv = process.env): string | undefined {
+	if (underT3(env)) return env.T3CODE_THREAD_ID;
+	return env.ANTIGRAVITY_CONVERSATION_ID || env.T3CODE_THREAD_ID || undefined;
+}
+
+/** The key of a conversation's state (own-writes, goal, thread-wait, calls): the same in hooks, the MCP server and the `tool` CLI. */
+export function agyConversationId(hookConversationId?: string, env: NodeJS.ProcessEnv = process.env): string {
+	return sharedConversationId(env) || hookConversationId || env.PI_HARNESS_CONVERSATION_ID || "default";
 }
 
 /** Safe filename component derived from an arbitrary conversation id. */
@@ -114,6 +128,12 @@ export interface AgyGoalState {
 	notified: boolean;
 	/** The jobs a `wait` accepted this turn names; the next turn (PreInvocation) clears it. */
 	waiting?: string[];
+	/**
+	 * The hook that held this turn's end (PreInvocation clears it). Under T3 both PostInvocation
+	 * (queues the continuation to the thread) and Stop (continues the run) see a turn's end; only
+	 * the first holds it, so one end brings one continuation.
+	 */
+	heldBy?: "Stop" | "PostInvocation";
 	/** Tool calls other than `goal` started so far (PreToolUse): a wait compares it to tell whether anything was done since the last one. */
 	work: number;
 	/** The jobs waited on, by key: since when it waits on each without other work. */

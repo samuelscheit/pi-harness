@@ -35,12 +35,12 @@ import { INLINE_FILE, type ResumeRequest, type RunEnv, resumeWorkflow, runWorkfl
 import { steerRun } from "../../extensions/workflow/steer.ts";
 import { lockHeld, stopRun } from "../../extensions/workflow/stop.ts";
 import { applyEditBlocks } from "../edit-runtime.ts";
-import { type GoalActionInput, runGoalAction, underT3 } from "../goal-runtime.ts";
+import { type GoalActionInput, runGoalAction } from "../goal-runtime.ts";
 import { mcpT3, queueToThread, T3Mcp } from "../t3-mcp.ts";
 import { detachLongCalls } from "./detach.ts";
 import { isEntry } from "../entry.ts";
-import { agyArms, sharedConversationId, withheldTools } from "../experiments.ts";
-import { agyConversationId, pluginDataDir } from "../state.ts";
+import { agyArms, withheldTools } from "../experiments.ts";
+import { agyConversationId, pluginDataDir, sharedConversationId, underT3 } from "../state.ts";
 import { type McpCallResult, type McpServerConfig, type McpToolDefinition, serveStdio } from "./protocol.ts";
 
 const WORKFLOW_API = readFileSync(new URL("../../extensions/workflow/api.d.ts", import.meta.url), "utf8").split("// ---\n")[1]?.trim() ?? "";
