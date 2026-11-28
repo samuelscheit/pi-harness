@@ -3,21 +3,24 @@
 // commits of their own, see apply.ts):
 //
 //   .agents/dreams/ledger.jsonl   one record per correction a run considered: its label, the rule
-//                                 derived from it, the delta (recur, add, update, skip), the rule it
+//                                 derived from it, the delta (recur, preceded, add, update, skip), the rule it
 //                                 concerns (id and text: line ids move, texts identify), the commit
 //                                 and, when its repository refused it, the branch that holds it
 //   .agents/dreams/state.json     the time up to which messages were read
 //   .agents/dreams/<date>.md      the run's report
 //
 // The recurrence metric (docs/research/context-engineering/05): a correction matched to a rule that
-// already existed. A rule that keeps recurring after it was written does not work as text; it is a
-// candidate for a mechanical guard (like extensions/bash) instead of more wording.
+// the session already had (existed.ts). A correction matched to a rule the session did not have yet
+// is `preceded`: it led to the rule, it did not break it. A rule that keeps recurring after it was
+// written does not work as text; it is a candidate for a mechanical guard (like extensions/bash)
+// instead of more wording.
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BacklogNote } from "../../extensions/improvements/index.ts";
 import { appendJsonl, readJsonl } from "../../extensions/lib/jsonl.ts";
 import { clip } from "../../extensions/metrics/format.ts";
+import { normalize } from "./existed.ts";
 
 export interface LedgerRecord {
 	/** When the run happened (ISO). */
@@ -28,7 +31,8 @@ export interface LedgerRecord {
 	repo: string;
 	label: string;
 	derived: string;
-	op: "recur" | "add" | "update" | "skip";
+	/** The curator's delta; a recurrence of a rule the session did not have yet is `preceded`. */
+	op: "recur" | "preceded" | "add" | "update" | "skip";
 	target?: string;
 	targetText?: string;
 	commit?: string;
@@ -93,8 +97,6 @@ export interface Recurrence {
 	written?: number;
 }
 
-const normalize = (text: string) => text.replace(/\s+/g, " ").trim().toLowerCase();
-
 /** Recurrences per rule over the whole ledger, the most repeated first. */
 export function recurrences(ledger: readonly LedgerRecord[]): Recurrence[] {
 	const written = new Map<string, number>();
@@ -151,7 +153,7 @@ export function report(summary: RunSummary, ledger: readonly LedgerRecord[]): st
 		"",
 		`Messages the user typed between ${new Date(summary.since).toISOString()} and ${new Date(summary.until).toISOString()}: ${summary.messages}.`,
 		labelled.length ? `Labels: ${labelled.map(([label, n]) => `${label} ${n}`).join(", ")}.` : "",
-		`Corrections with a rule: ${summary.records.length}: ${ops("recur").length} recurring an existing rule, ${ops("add").length} making ${rules("add")} new rules, ${ops("update").length} making ${rules("update")} updates, ${ops("skip").length} skipped.`,
+		`Corrections with a rule: ${summary.records.length}: ${ops("recur").length} recurring an existing rule, ${ops("preceded").length} matching a rule the session did not have yet, ${ops("add").length} making ${rules("add")} new rules, ${ops("update").length} making ${rules("update")} updates, ${ops("skip").length} skipped.`,
 		"",
 		"## Changes",
 		"",
@@ -173,7 +175,7 @@ export function report(summary: RunSummary, ledger: readonly LedgerRecord[]): st
 		"",
 		"## Recurrence rate by run",
 		"",
-		"Share of decided corrections (not skipped) that an existing rule already covered.",
+		"Share of decided corrections (not skipped) that a rule the session had already covered.",
 		"",
 		"| run | corrections | recurrence |",
 		"|---|---|---|",

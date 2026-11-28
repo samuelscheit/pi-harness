@@ -5,7 +5,8 @@
 //   2. label      each one with a cheap model: kind, the reusable rule it implies, its scope
 //                 (lib/labels.ts); every label is kept (metrics/labels.ts) as the quality signal of
 //                 the A/B comparison
-//   3. curate     the corrections with a rule into small deltas against the known rules (curate.ts)
+//   3. curate     the corrections with a rule into small deltas against the known rules (curate.ts);
+//                 a recurrence counts only when the session had the rule then (existed.ts)
 //   4. apply      each delta as its own commit, live at once (apply.ts)
 //   5. judge      the spend experiments dreaming started: promote, stop or keep each, on cost and
 //                 quality including blind reviews of sampled sessions (judge.ts, review.ts)
@@ -33,6 +34,7 @@ import { type Applied, applyDelta, plannedTarget } from "./apply.ts";
 import { collect, repositories } from "./collect.ts";
 import { type Candidate, curate, type Delta } from "./curate.ts";
 import { type Economy, economize, type Started, spendSection } from "./economize.ts";
+import { sessionHadRule } from "./existed.ts";
 import { type Judged, judge } from "./judge.ts";
 import { appendEconomy, appendLedger, dreamsDir, type EconomyRecord, type LedgerRecord, readLedger, readSince, report, writeSince } from "./ledger.ts";
 import { globalRules, type KnownRule, projectRules } from "./rules.ts";
@@ -106,6 +108,8 @@ export async function dream({ source, db, now = new Date(), since = readSince(so
 		delta.evidence.map((ref) => {
 			const c = byRef.get(ref)!;
 			const targetText = delta.op === "add" || delta.op === "update" ? delta.text : target ? known.get(target)?.text : undefined;
+			const { prompt, sessionStart: start } = c.observation;
+			const had = delta.op === "recur" && target !== undefined && targetText !== undefined && sessionHadRule({ id: target, text: targetText }, { ...(prompt === undefined ? {} : { prompt }), start }, source);
 			return {
 				run,
 				ts: c.observation.ts,
@@ -114,7 +118,7 @@ export async function dream({ source, db, now = new Date(), since = readSince(so
 				repo: c.repo,
 				label: c.label,
 				derived: c.rule,
-				op: delta.op,
+				op: delta.op === "recur" && !had ? "preceded" : delta.op,
 				...(target ? { target } : {}),
 				...(targetText ? { targetText } : {}),
 				...(commit ? { commit } : {}),

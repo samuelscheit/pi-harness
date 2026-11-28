@@ -12,7 +12,7 @@ import { indexAgySessions, unwrapAgyUserText } from "../extensions/metrics/agy.t
 import { overview, Scope } from "../extensions/metrics/queries/index.ts";
 import { importedAgy, openStore } from "../extensions/metrics/store.ts";
 import { delegation, toolEffect } from "../extensions/metrics/work.ts";
-import { collect, precedingAgentText, repositories } from "../scripts/dream/collect.ts";
+import { collect, readTranscript, repositories } from "../scripts/dream/collect.ts";
 
 let dir: string;
 beforeEach(() => {
@@ -154,8 +154,9 @@ describe("agy metrics ingestion and dream integration", () => {
 
 			// Dream collects the user's follow-up correction with preceding PLANNER_RESPONSE text.
 			assert.deepEqual(repositories(db), [repo]);
-			const before = precedingAgentText(transcriptFile);
-			assert.equal(before.get("step-4"), "Ran npm test and everything passed.");
+			const point = readTranscript(transcriptFile).get("step-4");
+			assert.equal(point?.before, "Ran npm test and everything passed.");
+			assert.equal(point?.prompt, undefined, "Antigravity records no prompt");
 
 			const obs = collect(db, 0);
 			assert.equal(obs.length, 1);

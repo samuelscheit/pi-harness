@@ -23,6 +23,10 @@ export interface Observation {
 	text: string;
 	/** The agent's last text before the message. */
 	before?: string;
+	/** When the session started (ms). */
+	sessionStart: number;
+	/** The system prompt the agent had at the message, when the transcript records it (Pi). */
+	prompt?: string;
 }
 
 /** Message kinds after the session's first prompt (the indexer's user_messages.kind). */
@@ -33,26 +37,40 @@ interface SessionEntry {
 	step_index?: number;
 	type?: string;
 	content?: unknown;
-	message?: { role?: string; content?: unknown };
+	message?: { role?: string; content?: unknown; sections?: Record<string, string | null> };
 }
 
-/** The text of an assistant message's content (text blocks only, no thinking or tool calls). */
-const assistantText = (content: unknown): string =>
+/** A message's text content (text blocks only, no thinking or tool calls). */
+const messageText = (content: unknown): string =>
 	typeof content === "string"
 		? content
 		: Array.isArray(content)
 			? content.flatMap((part: { type?: string; text?: string }) => (part?.type === "text" && part.text ? [part.text] : [])).join("\n")
 			: "";
 
-/** For each entry id, the last assistant text before it in the session file (by file order). */
-export function precedingAgentText(sessionFile: string): Map<string, string> {
-	const before = new Map<string, string>();
+/** What the agent had at an entry of its session. */
+export interface TranscriptPoint {
+	/** Its last text before the entry. */
+	before: string;
+	/**
+	 * The system prompt in effect: Pi records the prompt as system messages (a base, then section
+	 * patches when it changes mid-session), replayed here up to the entry. Unset without one.
+	 */
+	prompt?: string;
+}
+
+/** For each entry id, what the agent had at it, by file order. */
+export function readTranscript(sessionFile: string): Map<string, TranscriptPoint> {
+	const points = new Map<string, TranscriptPoint>();
 	let last = "";
+	const content: string[] = [];
+	const sections = new Map<string, string>();
+	let prompt: string | undefined;
 	let lines: string[];
 	try {
 		lines = readFileSync(sessionFile, "utf8").split("\n");
 	} catch {
-		return before;
+		return points;
 	}
 	for (let i = 0; i < lines.length; i += 1) {
 		const line = lines[i]!;
@@ -63,17 +81,26 @@ export function precedingAgentText(sessionFile: string): Map<string, string> {
 		} catch {
 			continue;
 		}
-		if (entry.id) before.set(entry.id, last);
-		else if (typeof entry.step_index === "number") before.set(`step-${entry.step_index}`, last);
-		if (entry.type === "message" && entry.message?.role === "assistant") {
-			const text = assistantText(entry.message.content).trim();
+		const point = { before: last, ...(prompt === undefined ? {} : { prompt }) };
+		if (entry.id) points.set(entry.id, point);
+		else if (typeof entry.step_index === "number") points.set(`step-${entry.step_index}`, point);
+		if (entry.type === "message" && entry.message?.role === "system") {
+			const text = messageText(entry.message.content).trim();
+			if (text) content.push(text);
+			for (const [name, value] of Object.entries(entry.message.sections ?? {})) {
+				if (value === null) sections.delete(name);
+				else sections.set(name, value);
+			}
+			prompt = [...content, ...sections.values()].join("\n\n");
+		} else if (entry.type === "message" && entry.message?.role === "assistant") {
+			const text = messageText(entry.message.content).trim();
 			if (text) last = text;
 		} else if (entry.type === "PLANNER_RESPONSE" && typeof entry.content === "string") {
 			const text = entry.content.trim();
 			if (text) last = text;
 		}
 	}
-	return before;
+	return points;
 }
 
 /** Every repository a Pi or Antigravity session ever worked in, distinct and sorted. */
@@ -86,17 +113,17 @@ export function repositories(db: DatabaseSync): string[] {
 export function collect(db: DatabaseSync, since: number): Observation[] {
 	const rows = db
 		.prepare(
-			`SELECT u.session_id, u.entry_id, u.ts, u.text, s.cwd, s.file FROM user_messages u JOIN sessions s ON s.id = u.session_id
+			`SELECT u.session_id, u.entry_id, u.ts, u.text, s.cwd, s.file, s.started_at FROM user_messages u JOIN sessions s ON s.id = u.session_id
 			WHERE s.source IN ('pi', 'agy') AND s.prompt_digest IS NULL AND s.parent_session IS NULL AND u.ts > ? AND u.kind IN (${KINDS.map(() => "?").join(", ")})
 			ORDER BY u.ts`,
 		)
-		.all(since, ...KINDS) as { session_id: string; entry_id: string; ts: number; text: string; cwd: string; file: string }[];
-	const contexts = new Map<string, Map<string, string>>();
+		.all(since, ...KINDS) as { session_id: string; entry_id: string; ts: number; text: string; cwd: string; file: string; started_at: number }[];
+	const transcripts = new Map<string, Map<string, TranscriptPoint>>();
 	return rows
 		.filter((row) => isHuman(row.text))
 		.map((row) => {
-			const context = contexts.get(row.file) ?? contexts.set(row.file, precedingAgentText(row.file)).get(row.file)!;
-			const before = context.get(row.entry_id);
+			const transcript = transcripts.get(row.file) ?? transcripts.set(row.file, readTranscript(row.file)).get(row.file)!;
+			const point = transcript.get(row.entry_id);
 			return {
 				key: `${row.session_id} ${row.entry_id}`,
 				sessionId: row.session_id,
@@ -105,7 +132,9 @@ export function collect(db: DatabaseSync, since: number): Observation[] {
 				cwd: row.cwd,
 				repo: repositoryRoot(row.cwd),
 				text: row.text,
-				...(before ? { before } : {}),
+				...(point?.before ? { before: point.before } : {}),
+				sessionStart: row.started_at,
+				...(point?.prompt === undefined ? {} : { prompt: point.prompt }),
 			};
 		});
 }

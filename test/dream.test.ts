@@ -4,15 +4,16 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { openStore } from "../extensions/metrics/store.ts";
 import { applyDelta, type ApplyContext, withLearnedLine } from "../scripts/dream/apply.ts";
-import { collect, precedingAgentText } from "../scripts/dream/collect.ts";
+import { collect, readTranscript } from "../scripts/dream/collect.ts";
 import { type Candidate, parseDeltas } from "../scripts/dream/curate.ts";
+import { fileAt, ruleFile, sessionHadRule } from "../scripts/dream/existed.ts";
 import { type LedgerRecord, readLedger, readSince, recurrences, report } from "../scripts/dream/ledger.ts";
 import { globalRules, instructionFile, type KnownRule, projectRules } from "../scripts/dream/rules.ts";
 import { dream } from "../scripts/dream/run.ts";
@@ -88,11 +89,11 @@ describe("labels", () => {
 function index(): DatabaseSync {
 	return openStore(join(dir, "metrics.db"));
 }
-function addSession(db: DatabaseSync, s: { id: string; cwd: string; file?: string; source?: string; parent?: string; digest?: string; messages: [entry: string, ts: number, kind: string, text: string][] }) {
+function addSession(db: DatabaseSync, s: { id: string; cwd: string; file?: string; source?: string; parent?: string; digest?: string; start?: number; messages: [entry: string, ts: number, kind: string, text: string][] }) {
 	db.prepare(
 		`INSERT INTO sessions (id, file, cwd, parent_session, name, source, prompt_digest, started_at, ended_at, requests, cost, aborted, errors, compactions, user_messages)
-		VALUES (?, ?, ?, ?, NULL, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0)`,
-	).run(s.id, s.file ?? join(dir, `${s.id}.jsonl`), s.cwd, s.parent ?? null, s.source ?? "pi", s.digest ?? null);
+		VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0)`,
+	).run(s.id, s.file ?? join(dir, `${s.id}.jsonl`), s.cwd, s.parent ?? null, s.source ?? "pi", s.digest ?? null, s.start ?? 0);
 	for (const [entry, ts, kind, text] of s.messages) db.prepare("INSERT INTO user_messages (session_id, entry_id, ts, kind, text) VALUES (?, ?, ?, ?, ?)").run(s.id, entry, ts, kind, text);
 }
 function sessionFile(name: string, entries: object[]): string {
@@ -102,6 +103,7 @@ function sessionFile(name: string, entries: object[]): string {
 }
 const assistant = (id: string, content: unknown) => ({ type: "message", id, message: { role: "assistant", content } });
 const user = (id: string, text: string) => ({ type: "message", id, message: { role: "user", content: text } });
+const system = (id: string, sections: Record<string, string | null>, content = "") => ({ type: "message", id, message: { role: "system", content, sections } });
 
 describe("collect", () => {
 	test("the agent's last text before each entry, skipping thinking, tool calls and broken lines", () => {
@@ -113,18 +115,36 @@ describe("collect", () => {
 			assistant("a3", "plain string answer"),
 			user("u3", "ok"),
 		]);
-		const before = precedingAgentText(file);
-		assert.equal(before.get("u1"), "");
-		assert.equal(before.get("u2"), "Done: built it.");
-		assert.equal(before.get("u3"), "plain string answer");
-		assert.equal(precedingAgentText(join(dir, "missing.jsonl")).size, 0);
+		const points = readTranscript(file);
+		assert.equal(points.get("u1")?.before, "");
+		assert.equal(points.get("u2")?.before, "Done: built it.");
+		assert.equal(points.get("u3")?.before, "plain string answer");
+		assert.equal(points.get("u3")?.prompt, undefined, "no system message, no prompt");
+		assert.equal(readTranscript(join(dir, "missing.jsonl")).size, 0);
+	});
+
+	test("the prompt at each entry replays the system messages before it: base, section patches, removals", () => {
+		const file = sessionFile("p", [
+			user("u0", "before any prompt"),
+			system("s1", { preamble: "Be brief.", rules: "<rules>Find the root cause.</rules>" }, "Base."),
+			user("u1", "start"),
+			system("s2", { rules: "<rules>Find the root cause. Test in depth.</rules>", extra: "Extra." }),
+			user("u2", "mid"),
+			system("s3", { extra: null }, [{ type: "text", text: "Appended." }] as unknown as string),
+			user("u3", "late"),
+		]);
+		const points = readTranscript(file);
+		assert.equal(points.get("u0")?.prompt, undefined);
+		assert.equal(points.get("u1")?.prompt, "Base.\n\nBe brief.\n\n<rules>Find the root cause.</rules>");
+		assert.equal(points.get("u2")?.prompt, "Base.\n\nBe brief.\n\n<rules>Find the root cause. Test in depth.</rules>\n\nExtra.");
+		assert.equal(points.get("u3")?.prompt, "Base.\n\nAppended.\n\nBe brief.\n\n<rules>Find the root cause. Test in depth.</rules>");
 	});
 
 	test("only messages the user typed in Pi sessions they drove, after the position", () => {
 		const repo = repository("project");
 		const db = index();
-		const file = sessionFile("main", [assistant("a0", "I changed X."), user("e1", "no, Y"), user("e2", "<task-notification>"), user("e3", "old")]);
-		addSession(db, { id: "main", cwd: join(repo, "sub"), file, messages: [["e1", 200, "follow-up", "no, Y"], ["e2", 210, "follow-up", "<task-notification> done"], ["e3", 50, "steer", "old"], ["e0", 190, "first", "the task"]] });
+		const file = sessionFile("main", [system("p", { rules: "Rule." }), assistant("a0", "I changed X."), user("e1", "no, Y"), user("e2", "<task-notification>"), user("e3", "old")]);
+		addSession(db, { id: "main", cwd: join(repo, "sub"), file, start: 180, messages: [["e1", 200, "follow-up", "no, Y"], ["e2", 210, "follow-up", "<task-notification> done"], ["e3", 50, "steer", "old"], ["e0", 190, "first", "the task"]] });
 		addSession(db, { id: "delegated", cwd: repo, digest: "abc", messages: [["d1", 300, "follow-up", "parent agent text"]] });
 		addSession(db, { id: "child", cwd: repo, parent: "main", messages: [["k1", 300, "follow-up", "tool agent text"]] });
 		addSession(db, { id: "cc", cwd: repo, source: "claude-code", messages: [["c1", 300, "follow-up", "claude code text"]] });
@@ -137,6 +157,7 @@ describe("collect", () => {
 				["other o1", "stop that", dir, null],
 			],
 		);
+		assert.deepEqual(found.map((o) => [o.sessionStart, o.prompt ?? null]), [[180, "Rule."], [0, null]]);
 		db.close();
 	});
 });
@@ -310,6 +331,108 @@ describe("askUntilValid", () => {
 	});
 });
 
+describe("whether the session had the rule", () => {
+	const T = Date.parse("2026-11-27T08:00:00Z");
+	const H = 3600_000;
+	/** Git as of `at` (author and committer date). */
+	const gitAt = (repo: string, at: number, ...args: string[]) => {
+		const date = `@${Math.floor(at / 1000)} +0000`;
+		execFileSync("git", ["-C", repo, "-c", "user.email=t@t", "-c", "user.name=t", ...args], { env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } });
+	};
+	/** Write files and commit everything as of `at`; the files' own times stay now. */
+	function commitAt(repo: string, files: Record<string, string>, at: number): void {
+		for (const [name, content] of Object.entries(files)) {
+			mkdirSync(join(repo, name, ".."), { recursive: true });
+			writeFileSync(join(repo, name), content);
+		}
+		git(repo, "add", "-A");
+		gitAt(repo, at, "commit", "-qm", "change");
+	}
+	/** A repository whose first commit is dated `at`. */
+	function project(files: Record<string, string>, at: number): string {
+		const repo = repository(`p${Math.random().toString(36).slice(2, 8)}`, files);
+		gitAt(repo, at, "commit", "-q", "--amend", "--no-edit", "--reset-author");
+		return repo;
+	}
+	const had = (repo: string, text: string, start: number, prompt?: string) => sessionHadRule({ id: `${repo}:1`, text }, { start, ...(prompt === undefined ? {} : { prompt }) }, dir);
+
+	test("ruleFile: prompt rules, the user's AGENTS.md lines, a project's instruction file", () => {
+		const claude = repository("claude-only", { "CLAUDE.md": "x\n" });
+		assert.equal(ruleFile("rules/no-idle", "/h"), "/h/prompt/rules/no-idle.md");
+		assert.equal(ruleFile("AGENTS.md:3", "/h"), "/h/prompt/AGENTS.md");
+		assert.equal(ruleFile(`${claude}:12`, "/h"), join(claude, "CLAUDE.md"));
+		assert.equal(ruleFile("/gone/repo:4", "/h"), "/gone/repo/AGENTS.md");
+		assert.equal(ruleFile("no-line", "/h"), undefined);
+	});
+
+	test("a rule committed before the session started recurs; one written after the correction led to it", () => {
+		const repo = project({ "AGENTS.md": "# Rules\n\nUse the kernel.\n" }, T - 24 * H);
+		commitAt(repo, { "AGENTS.md": "# Rules\n\nUse the kernel.\nLand only with tools/land.py.\n" }, T + 2 * H);
+		assert.equal(had(repo, "Use the kernel.", T), true);
+		assert.equal(had(repo, "use  the KERNEL.", T), true, "whitespace and case aside");
+		assert.equal(had(repo, "Land only with tools/land.py.", T), false, "written after the session started");
+		assert.equal(had(repo, "Land only with tools/land.py.", T + 3 * H), true, "a later session had it");
+	});
+
+	test("a rule changed mid-session: the session ran on the old wording", () => {
+		const repo = project({ "AGENTS.md": "Use an integration worktree to land.\n" }, T - H);
+		commitAt(repo, { "AGENTS.md": "Land directly, never through an integration worktree.\n" }, T + H);
+		assert.equal(had(repo, "Land directly, never through an integration worktree.", T), false);
+		assert.equal(had(repo, "Use an integration worktree to land.", T), true);
+	});
+
+	test("first-parent history: a side branch commit dated before the start that merged after it was not there", () => {
+		const repo = project({ "AGENTS.md": "Old.\n" }, T - 48 * H);
+		git(repo, "checkout", "-qb", "side");
+		commitAt(repo, { "AGENTS.md": "Old.\nNew rule.\n" }, T - 24 * H);
+		git(repo, "checkout", "-q", "main");
+		gitAt(repo, T + H, "merge", "-q", "--no-ff", "-m", "land", "side");
+		assert.equal(had(repo, "New rule.", T), false);
+		assert.equal(had(repo, "New rule.", T + 2 * H), true);
+	});
+
+	test("an uncommitted rule counts only when the file was last written before the session started", () => {
+		const repo = project({ "AGENTS.md": "Committed.\n" }, T - 24 * H);
+		writeFileSync(join(repo, "AGENTS.md"), "Committed.\nDraft rule.\n");
+		assert.equal(had(repo, "Draft rule.", T), false, "written now, after the session started");
+		assert.equal(had(repo, "Committed.", T), true, "the commit before the start still has the rest");
+		utimesSync(join(repo, "AGENTS.md"), (T - H) / 1000, (T - H) / 1000);
+		assert.equal(had(repo, "Draft rule.", T), true, "unchanged since before the start: the session read it");
+	});
+
+	test("a file outside git: its content when unchanged since the start, else nothing is proven", () => {
+		const plain = join(dir, "plain");
+		mkdirSync(plain);
+		writeFileSync(join(plain, "AGENTS.md"), "Plain rule.\n");
+		assert.equal(had(plain, "Plain rule.", T), false, "changed after the start, no history");
+		utimesSync(join(plain, "AGENTS.md"), (T - H) / 1000, (T - H) / 1000);
+		assert.equal(had(plain, "Plain rule.", T), true);
+		assert.equal(fileAt(join(dir, "gone", "AGENTS.md"), T), undefined, "a removed checkout");
+		assert.equal(had(join(dir, "gone"), "Plain rule.", T), false);
+	});
+
+	test("the user's AGENTS.md is read where its symlink points; a prompt rule from its file, frontmatter and all", () => {
+		const outside = join(dir, "claude");
+		mkdirSync(outside);
+		writeFileSync(join(outside, "CLAUDE.md"), "Find the root cause.\n");
+		utimesSync(join(outside, "CLAUDE.md"), (T - H) / 1000, (T - H) / 1000);
+		const source = project({ "prompt/rules/batch.md": "---\nsource: dream\n---\n\nBatch independent\ncalls.\n" }, T - H);
+		symlinkSync(join(outside, "CLAUDE.md"), join(source, "prompt", "AGENTS.md"));
+		assert.equal(sessionHadRule({ id: "AGENTS.md:1", text: "Find the root cause." }, { start: T }, source), true);
+		assert.equal(sessionHadRule({ id: "rules/batch", text: "Batch independent calls." }, { start: T }, source), true);
+		// Promoted after the start: the experiment's file was not a rule yet.
+		commitAt(source, { "prompt/rules/explore.md": "Explore first.\n" }, T + H);
+		assert.equal(sessionHadRule({ id: "rules/explore", text: "Explore first." }, { start: T }, source), false);
+		assert.equal(sessionHadRule({ id: "rules/explore", text: "Explore first." }, { start: T + 2 * H }, source), true);
+	});
+
+	test("a recorded prompt is what the agent read, whatever the files say", () => {
+		const repo = project({ "AGENTS.md": "Use the kernel.\n" }, T - 24 * H);
+		assert.equal(had(repo, "Use the kernel.", T, "<project_context>Something else.</project_context>"), false, "a session without the rule in its prompt");
+		assert.equal(had(repo, "Land with tools.", T, "<project_context>\n- Land   with tools.\n</project_context>"), true, "in the prompt though not yet in a commit");
+	});
+});
+
 describe("applying deltas", () => {
 	const at = new Date("2026-11-13T03:00:00Z");
 	const evidence = () => ({ ts: Date.parse("2026-11-12T10:00:00Z"), sessionId: "0190abcd-session", text: "no!   do not   wait idly" });
@@ -477,6 +600,7 @@ describe("ledger and report", () => {
 			record({ op: "recur", targetText: "Never  wait idly.", target: "rules/x", session: "s2", ts: 10 }),
 			record({ op: "recur", targetText: "never wait idly.", target: "rules/x-old", session: "s3", ts: 20 }),
 			record({ op: "recur", targetText: "Use bun.", target: "/r:1", session: "s2", ts: 15 }),
+			record({ op: "preceded", targetText: "Use bun.", target: "/r:1", session: "s4", ts: 30 }),
 			record({ op: "skip", reason: "one-off" }),
 		];
 		assert.deepEqual(recurrences(ledger), [
@@ -489,6 +613,7 @@ describe("ledger and report", () => {
 		const records = [
 			record({ op: "add", target: "rules/x", targetText: "Never wait idly.", commit: "abcdef1234567" }),
 			record({ op: "recur", target: "AGENTS.md:3", targetText: "Find the root cause.", session: "s2" }),
+			record({ op: "preceded", target: "/r:9", targetText: "Land with tools/land.py.", session: "s3" }),
 			record({ op: "update", target: "/r:4", targetText: "Run make check.", skipped: "AGENTS.md in /r has uncommitted changes" }),
 			record({ op: "skip", reason: "one-off" }),
 		];
@@ -500,12 +625,13 @@ describe("ledger and report", () => {
 				] }, [...earlier, ...records]);
 		assert.match(text, /^# Dream 2026-11-13/);
 		assert.match(text, /Labels: new_task 6, correction 3\./);
-		assert.match(text, /Corrections with a rule: 4: 1 recurring an existing rule, 1 making 1 new rules, 1 making 1 updates, 1 skipped\./);
+		assert.match(text, /Corrections with a rule: 5: 1 recurring an existing rule, 1 matching a rule the session did not have yet, 1 making 1 new rules, 1 making 1 updates, 1 skipped\./);
+		assert.doesNotMatch(text, /Land with tools/, "a correction that led to its rule is no recurrence");
 		assert.match(text, /- add rules\/x: Never wait idly\. \(abcdef123\)/);
 		assert.match(text, /- update \/r:4: Run make check\. — not applied: AGENTS\.md in \/r has uncommitted changes/);
 		assert.match(text, /Fix a note of a project repository the way its AGENTS\.md or CLAUDE\.md prescribes: .*own landing tool\. Never edit or commit in its main checkout/);
 		assert.match(text, /\| Find the root cause\. \| 2 \| 2 \| 1970-01-01 \| – \|/);
-		assert.match(text, /\| 2026-11-12 03:00 \| 1 \| 100% \|\n\| 2026-11-13 03:00 \| 4 \| 33% \|/);
+		assert.match(text, /\| 2026-11-12 03:00 \| 1 \| 100% \|\n\| 2026-11-13 03:00 \| 5 \| 25% \|/);
 		assert.match(
 			text,
 			/### \/h\/\.agents\/improvements\.md\n\n#### 2026-11-11 08:00 UTC\n\n- \*\*Observation:\*\* old friction\n- \*\*Proposal:\*\* fix it\n\n#### 2026-11-12 21:57 UTC\n\n- \*\*Observation:\*\* pi-lens noise\n\n### \/p\/\.agents\/improvements\.md\n\n#### 2026-11-12 22:00 UTC\n\n- \*\*Observation:\*\* project friction\n/,
@@ -557,9 +683,11 @@ describe("a dream run", () => {
 		const project = repository("project");
 		const db = index();
 		const t = Date.parse("2026-11-12T10:00:00Z");
+		const prompt = (name: string) => sessionFile(name, [system("p", { project_context: "<project_instructions>\nFind the root cause.\n</project_instructions>" })]);
 		addSession(db, {
 			id: "s1",
 			cwd: project,
+			file: prompt("s1"),
 			messages: [
 				["e1", t, "follow-up", "GLOBAL: Never end a turn waiting on background work."],
 				["e2", t + 1, "follow-up", "PROJECT: Run make check before committing."],
@@ -600,11 +728,15 @@ describe("a dream run", () => {
 		assert.equal(git(source, "status", "--porcelain"), "", "rules committed; the ledger, position and report stay local");
 
 		// The next run reads only newer messages; a second report the same day gets the time in its name.
-		addSession(db, { id: "s2", cwd: project, messages: [["f1", now.getTime() + 1000, "follow-up", "RECUR: root cause again"]] });
+		// A session without a recorded prompt is judged by the rule file when it started: the rule
+		// was committed after this one started, so its correction led to the rule.
+		addSession(db, { id: "s2", cwd: project, file: prompt("s2"), messages: [["f1", now.getTime() + 1000, "follow-up", "RECUR: root cause again"]] });
+		addSession(db, { id: "s3", cwd: project, start: now.getTime(), messages: [["g1", now.getTime() + 2000, "follow-up", "RECUR: root causes!"]] });
 		const next = await dream({ source, db, now: new Date(now.getTime() + 3600_000), ask });
-		assert.deepEqual(next.records.map((r) => [r.entry, r.op]), [["f1", "recur"]]);
+		assert.deepEqual(next.records.map((r) => [r.entry, r.op]), [["f1", "recur"], ["g1", "preceded"]]);
 		assert.ok(readdirSync(join(source, ".agents/dreams")).includes("2026-11-13T0400.md"));
 		assert.match(readFileSync(next.reportFile!, "utf8"), /\| Find the root cause\. \| 2 \| 2 \|/);
+		assert.match(readFileSync(next.reportFile!, "utf8"), /1 recurring an existing rule, 1 matching a rule the session did not have yet/);
 		db.close();
 	});
 
