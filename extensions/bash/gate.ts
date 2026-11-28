@@ -13,7 +13,7 @@
 //   it in a list under `set -e`. Subshells, `{ …; }`, `x=$(…)`, `$(…)`, `eval` and `bash -c '…'`
 //   pass the status and the gate through.
 // A `;` sequence without `set -e` runs the commit regardless and is not refused here (checks.ts
-// refuses one after a test, lint or build); nor is a pipeline elsewhere in the command. With
+// refuses one after a test, lint, build or `tool edit`); nor is a pipeline elsewhere in the command. With
 // pipefail any failing command fails the pipeline, so a filter at its end (even `grep`) can only
 // add a condition, never hide a failure.
 

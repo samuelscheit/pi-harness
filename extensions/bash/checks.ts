@@ -7,7 +7,12 @@
 // on the way. gate.ts only refuses a publish gated (`&&`, `if`, `set -e`) on a pipeline ending in a
 // filter; this refuses one that a check's failure does not stop at all.
 //
-// A check is a test, lint, type check or build ({@link isCheck}). For each check the walk works out
+// 2026-11-27: an agent ran `tool edit - <<'EOF' … EOF` with `git add … && git commit` on the next
+// line. The edit was refused (exit 1), the commit ran anyway and recorded a merge with conflict
+// markers. A file change through `tool edit` or `tool write` is the change the commit records, so
+// its failure must stop a publish like a failed check ({@link isFileChange}).
+//
+// A check is a test, lint, type check or build ({@link isCheck}), or such a file change. For each check the walk works out
 // what its failure does, assuming everything else succeeds ({@link Outcome}): exit the shell, fail
 // the node, make it succeed (`!`), or be lost. Each publishing command is refused when a check
 // whose failure still reaches it ran before it. A failure stops at:
@@ -110,6 +115,11 @@ export function isCheck(command: Pick<RunCommand, "name" | "args">): boolean {
 		return args.includes("--test") || args.some((a) => !a.startsWith("-") && TEST_FILE.test(a));
 	}
 	return CHECK_SCRIPT_FILE.test(name);
+}
+
+/** Whether `command` changes files through the session's tools (`tool edit …`, `tool write …`), whose exit status says whether it did. */
+export function isFileChange({ name, args }: Pick<RunCommand, "name" | "args">): boolean {
+	return name === "tool" && (args[0] === "edit" || args[0] === "write") && !args.includes("--help") && !args.includes("-h");
 }
 
 /**
@@ -296,7 +306,7 @@ export function ungatedPublishes(source: string): { checks: string[]; commands: 
 				commands.add(run.text);
 				publish.add(what);
 			}
-			if (isCheck(run)) outcomes.set({ text: run.text }, stop("fail", options, condition));
+			if (isCheck(run) || isFileChange(run)) outcomes.set({ text: run.text }, stop("fail", options, condition));
 			const script = scriptOf(run);
 			if (script === undefined) continue;
 			// `eval` runs in this shell; `bash -c` starts a new one with only the options it is given.
@@ -320,10 +330,10 @@ export function ungatedRefusal(source: string): string | undefined {
 	const { checks, commands, publish } = ungatedPublishes(source);
 	if (commands.length === 0) return undefined;
 	return refusalText(
-		`runs ${publish.map((p) => `\`${p}\``).join(", ")} even when a check before it fails`,
+		`runs ${publish.map((p) => `\`${p}\``).join(", ")} even when a check or \`tool edit\`/\`tool write\` before it fails`,
 		checks,
 		`Not gated: ${commands.map((c) => `\`${clip(c, 120)}\``).join(", ")}.`,
-		"`;` and a newline run the next command whatever the one before returned, and a pipeline (`check | grep …`), a subshell or `$(…)` drops a check's status on the way (2026-11-19: `(tests | grep …); (lint | grep …); git commit …; gh pr merge` committed and merged with 18 failing tests).",
-		"Gate the publish on each check's own status: `check > check.log 2>&1 && git commit …`, then read the log; or `set -eo pipefail;` first, or `check || exit 1;`. To publish whatever the checks say, run the publish as a command of its own.",
+		"`;` and a newline run the next command whatever the one before returned, and a pipeline (`check | grep …`), a subshell or `$(…)` drops a check's status on the way (2026-11-19: `(tests | grep …); (lint | grep …); git commit …; gh pr merge` committed and merged with 18 failing tests; 2026-11-27: a refused `tool edit - <<'EOF' … EOF` followed by `git commit` on the next line committed a merge with conflict markers).",
+		"Gate the publish on each check's own status: `check > check.log 2>&1 && git commit …` (after a heredoc: `tool edit - <<'EOF' && git commit …`, the heredoc's lines below it), then read the log; or `set -eo pipefail;` first, or `check || exit 1;`. To publish whatever the checks say, run the publish as a command of its own.",
 	);
 }

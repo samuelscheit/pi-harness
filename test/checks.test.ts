@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { isCheck, ungatedPublishes, ungatedRefusal } from "../extensions/bash/checks.ts";
+import { isCheck, isFileChange, ungatedPublishes, ungatedRefusal } from "../extensions/bash/checks.ts";
 
 const INCIDENT = "cd repo && (npm run test:unit 2>&1 | grep -E 'pass|fail'); (npm run lint 2>&1 | tail -5); git commit -m 'fix: x' --only a.ts; gh pr merge 12 --squash";
 
@@ -28,6 +28,75 @@ describe("isCheck", () => {
 		"cat test.log", "grep test", "ls tests", "cd test", "pnpm latest", "uv sync", "uv run python app.py",
 	]) {
 		test(`not a check: ${line}`, () => assert.equal(isCheck(words(line)), false));
+	}
+});
+
+describe("isFileChange", () => {
+	for (const line of ["tool edit -", "tool edit --path a.ts --edits -", "tool write --path a.ts --content -"]) {
+		test(`file change: ${line}`, () => assert.equal(isFileChange(words(line)), true));
+	}
+	for (const line of ["tool edit --help", "tool write -h", "tool read a.ts", "tool web_search --query edit", "tool", "edit a.ts", "git commit -m edit"]) {
+		test(`not a file change: ${line}`, () => assert.equal(isFileChange(words(line)), false));
+	}
+});
+
+/** `tool edit -` fed one block, its heredoc's end, then `rest` on the next line. */
+const EDIT = "tool edit - <<'EOF'\na.ts\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\nEOF";
+const editThen = (first: string, rest: string) => `${first}\na.ts\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\nEOF\n${rest}`;
+/** How the walk names the edit: the command with its redirection. */
+const EDITED = "tool edit - <<'EOF'";
+
+describe("refused: a publish a failed `tool edit` or `tool write` does not stop", () => {
+	for (const [command, checks, commands] of [
+		// The 2026-11-27 incident: the commit on the line after the heredoc.
+		[`${EDIT}\ngit add a.ts && git commit -m 'merge'`, [EDITED], ["git commit -m 'merge'"]],
+		[editThen("tool edit - <<'EOF'; git add a.ts", "git commit -m x"), [EDITED], ["git commit -m x"]],
+		[`${EDIT}\ngit push`, [EDITED], ["git push"]],
+		["tool edit --path a.ts --edits '[]'; git commit -m x", ["tool edit --path a.ts --edits '[]'"], ["git commit -m x"]],
+		["tool write --path a.ts --content x\ngit commit -m x", ["tool write --path a.ts --content x"], ["git commit -m x"]],
+		// `||` runs the commit only when the edit failed; `|| true` and `|| echo` go on.
+		[editThen("tool edit - <<'EOF' || git commit -m x", ""), [EDITED], ["git commit -m x"]],
+		[editThen("tool edit - <<'EOF' || true", "git commit -m x"), [EDITED], ["git commit -m x"]],
+		[editThen("tool edit - <<'EOF' || echo \"refused $?\"", "git commit -m x"), [EDITED], ["git commit -m x"]],
+		// A pipeline drops the edit's status.
+		[editThen("tool edit - <<'EOF' | tail -3 && git commit -m x", ""), [EDITED], ["git commit -m x"]],
+		// The edit gates a check, the commit runs after both regardless.
+		[editThen("tool edit - <<'EOF' && npm test", "git commit -m x"), ["npm test", EDITED], ["git commit -m x"]],
+		// Under `set -e` a non-last part of an `&&` list does not stop it.
+		[editThen("set -e; tool edit - <<'EOF' && echo ok", "git commit -m x"), [EDITED], ["git commit -m x"]],
+		// In a subshell, `exit` stops only the subshell.
+		["(tool edit --path a.ts --edits '[]' || exit 1); git push", ["tool edit --path a.ts --edits '[]'"], ["git push"]],
+		["tool edit --path a.ts --edits '[]' & git push", ["tool edit --path a.ts --edits '[]'"], ["git push"]],
+	] as const) {
+		test(JSON.stringify(command), () => {
+			const found = ungatedPublishes(command);
+			assert.deepEqual(found.checks, checks);
+			assert.deepEqual(found.commands, commands);
+		});
+	}
+});
+
+describe("allowed: a publish gated on `tool edit` or `tool write`", () => {
+	for (const command of [
+		editThen("tool edit - <<'EOF' && git add a.ts && git commit -m x", ""),
+		editThen("tool edit - <<'EOF' &&", "git add a.ts && git commit -m x"),
+		editThen("tool edit - <<'EOF' && npm test > log 2>&1 && git commit -m x && git push", ""),
+		editThen("set -e; tool edit - <<'EOF'", "git add a.ts\ngit commit -m x"),
+		editThen("set -euo pipefail\ntool edit - <<'EOF'", "git commit -m x"),
+		editThen("tool edit - <<'EOF' || exit 1", "git commit -m x"),
+		editThen("tool edit - <<'EOF' || { echo refused >&2; exit 1; }", "git commit -m x"),
+		editThen("if tool edit - <<'EOF'; then git commit -m x; fi", ""),
+		"tool write --path a.ts --content x && git commit -m x",
+		"bash -ec \"tool edit --path a.ts --edits '[]'\" && git push",
+		// Not a change: help, reads, or after the publish.
+		"tool edit --help; git commit -m x",
+		"tool read a.ts; git commit -m x",
+		"git commit -m x; tool edit --path a.ts --edits '[]'",
+		// The heredoc body mentions a commit; it does not run.
+		"tool edit - <<'EOF' && echo ok\na.ts\n<<<<<<< SEARCH\ngit commit -m x\n=======\ngit push\n>>>>>>> REPLACE\nEOF",
+		EDIT,
+	]) {
+		test(JSON.stringify(command), () => assert.equal(ungatedRefusal(command), undefined));
 	}
 });
 
@@ -135,10 +204,17 @@ describe("allowed", () => {
 describe("the refusal", () => {
 	test("names what is published, the checks, the ungated commands, why, and what to do instead", () => {
 		const text = ungatedRefusal(INCIDENT)!;
-		assert.match(text, /^Not run: this command runs `git commit`, `gh pr merge` even when a check before it fails:\n- `npm run test:unit 2>&1`\n- `npm run lint 2>&1`\n/);
+		assert.match(text, /^Not run: this command runs `git commit`, `gh pr merge` even when a check or `tool edit`\/`tool write` before it fails:\n- `npm run test:unit 2>&1`\n- `npm run lint 2>&1`\n/);
 		assert.match(text, /Not gated: `git commit -m 'fix: x' --only a\.ts`, `gh pr merge 12 --squash`\./);
 		assert.match(text, /18 failing tests/);
 		assert.match(text, /`check > check\.log 2>&1 && git commit …`/);
 		assert.match(text, /run the publish as a command of its own/);
+	});
+
+	test("after a `tool edit` heredoc: names the edit and how to gate on it", () => {
+		const text = ungatedRefusal(`${EDIT}\ngit add a.ts && git commit -m merge`)!;
+		assert.match(text, /^Not run: this command runs `git commit` even when a check or `tool edit`\/`tool write` before it fails:\n- `tool edit - <<'EOF'`\n/);
+		assert.match(text, /`tool edit - <<'EOF' && git commit …`/);
+		assert.match(text, /conflict markers/);
 	});
 });
