@@ -644,6 +644,20 @@ describe("shared checkouts", () => {
 		}
 	});
 
+	test("every command of a session gets the same PI_SCRATCH directory, named after the session", async () => {
+		const s = await newSession(FOREGROUND_MS);
+		const dir = join(tmpdir(), "pi-scratch", encodeURIComponent(s.sessionId));
+		try {
+			respond(bash('echo "$PI_SCRATCH"; test -d "$PI_SCRATCH" && echo kept > "$PI_SCRATCH/gate.log"'), bash('cat "$PI_SCRATCH/gate.log"'), fauxAssistantMessage("ok"));
+			await s.prompt("scratch");
+			const [first, second] = toolTexts(s);
+			assert.equal(first, `${dir}\n`);
+			assert.equal(second, "kept\n");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	/** A git that runs until the call is killed. */
 	const GIT_RUNNING = "sleep 9 | git cat-file --batch";
 
