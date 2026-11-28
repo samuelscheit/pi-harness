@@ -154,7 +154,7 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 			description: [
 				"Set, show, or finish this session's goal: an objective to keep working on until it is achieved. Finish it as achieved (its check command, if any, must exit 0) or blocked with a reason, or wait, naming the running background job every remaining step depends on.",
 				"While it is active, ending your turn brings its continuation as your next message, until you do; a wait it accepted lets this turn end while the jobs it names run.",
-				"Name a delegated task as `task <taskId>` or its child's thread id (T3 is asked whether it still runs); in the agy CLI, agy's own background commands as `background task`.",
+				"Name a delegated task as `task <taskId>` or its child's thread id (T3 is asked whether it still runs), and agy's own background commands, timers or subagents as `background task`.",
 			].join(" "),
 			inputSchema: {
 				type: "object",

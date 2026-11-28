@@ -213,9 +213,7 @@ export async function runGoalAction(input: GoalActionInput, options: GoalActionO
 				work: state.work,
 				now,
 				nudgeMs: WAIT_NUDGE_MS,
-				naming: (options.underT3 ?? underT3())
-					? "Name each delegated task as `task <taskId>` or its child's thread id. In T3 only a delegated task's completion wakes an Antigravity thread; the end of a background command does not, so run commands you need in the foreground or delegate them."
-					: "Name each delegated task as `task <taskId>` or its child's thread id, and agy's own background commands or subagents as `background task`.",
+				naming: "Name each delegated task as `task <taskId>` or its child's thread id, and agy's own background commands, timers or subagents as `background task`.",
 			}).finally(() => t3?.close());
 			if ("error" in plan) return { text: plan.error, isError: true };
 			for (const task of plan.tasks) {
@@ -235,8 +233,12 @@ export async function runGoalAction(input: GoalActionInput, options: GoalActionO
 	}
 }
 
-/** agy's own background work (its background commands, subagents): the Stop hook knows it runs (`fullyIdle: false`). */
-export const AGY_BACKGROUND: PendingJob = { key: "background task", command: "agy background command or subagent", ids: ["background", "background task"] };
+/**
+ * agy's own background work (its background commands, timers, subagents): their end wakes the
+ * agent, also in a T3 thread, whose run agy keeps open while they run. Only the Stop hook knows
+ * whether any runs (`fullyIdle: false`).
+ */
+export const AGY_BACKGROUND: PendingJob = { key: "background task", command: "agy background command, timer or subagent", ids: ["background", "background task"] };
 
 const taskJob = (t: AgyGoalState["delegatedTasks"][number]): PendingJob => ({
 	key: `task ${t.taskId}`,
@@ -246,14 +248,13 @@ const taskJob = (t: AgyGoalState["delegatedTasks"][number]): PendingJob => ({
 });
 
 /**
- * The jobs a wait may name without asking T3. Under T3 none: its ACP hooks name no tool, so the
- * conversation's tasks are not recorded as they start and end, and each task a step names is asked
- * about (`task_status`). In the agy CLI the tasks PostToolUse recorded, and agy's own background
- * work, which only its Stop hook can confirm.
+ * The jobs a wait may name without asking T3: agy's own background work, which the turn-end
+ * hooks list too and only Stop can confirm, and in the agy CLI the tasks PostToolUse recorded.
+ * Under T3 no task: its ACP hooks name no tool, so tasks are not recorded as they start and end,
+ * and each task a step names is asked about (`task_status`).
  */
 function waitablePending(state: AgyGoalState, t3: boolean): PendingJob[] {
-	if (t3) return [];
-	return [...state.delegatedTasks.filter((t) => t.active).map(taskJob), AGY_BACKGROUND];
+	return [...(t3 ? [] : state.delegatedTasks.filter((t) => t.active).map(taskJob)), AGY_BACKGROUND];
 }
 
 export interface StopDecision {
@@ -294,9 +295,10 @@ export function evaluateGoalStop(
 	}
 
 	// A wait accepted this turn holds while every job it names runs: a task until its completion
-	// message, agy's own background work while its Stop hook says so. The next turn decides anew
-	// (PreInvocation clears it), as Pi's next run does.
-	const runs = (key: string) => (key === AGY_BACKGROUND.key ? payload.fullyIdle === false : state.delegatedTasks.some((t) => t.active && `task ${t.taskId}` === key));
+	// message, agy's own background work until Stop says it is fully idle (PostInvocation cannot
+	// tell, so it lets the wait stand for Stop to judge). The next turn decides anew (PreInvocation
+	// clears it), as Pi's next run does.
+	const runs = (key: string) => (key === AGY_BACKGROUND.key ? payload.fullyIdle !== true : state.delegatedTasks.some((t) => t.active && `task ${t.taskId}` === key));
 	if (state.waiting && state.waiting.length > 0 && state.waiting.every(runs)) return { decision: "allow" };
 	state.waiting = undefined;
 

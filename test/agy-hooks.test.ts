@@ -358,7 +358,7 @@ describe("agy lifecycle hooks", () => {
 			await goal({ action: "set", objective: "Ship" });
 			const pid = await goal({ action: "wait", steps: [{ step: "Read the test log", job: "pid 4242" }] });
 			assert.equal(pid.isError, true);
-			assert.match(pid.text, /No background job or delegated task is running/);
+			assert.match(pid.text, /These steps name no running job: "Read the test log" \(pid 4242\)\.\nRunning jobs:\n- background task:/);
 			const done = await goal({ action: "wait", steps: [{ step: "Deploy", job: "task node:done" }] });
 			assert.equal(done.isError, true);
 			assert.match(done.text, /node:done does not run, so it will not wake you: its status is completed \(result_available\)\. Its result: All green\./);
@@ -367,9 +367,47 @@ describe("agy lifecycle hooks", () => {
 			const mixed = await goal({ action: "wait", steps: [{ step: "Merge", job: "task node:run" }, { step: "Read the log", job: "pid 4242" }] });
 			assert.equal(mixed.isError, true);
 			assert.match(mixed.text, /These steps name no running job: "Read the log" \(pid 4242\)/);
-			assert.match(mixed.text, /the end of a background command does not/);
+			assert.match(mixed.text, /- background task:[\s\S]*agy's own background commands, timers or subagents as `background task`/);
 			assert.equal(loadGoalState("conv-refuse", dataDir).waiting, undefined, "nothing refused is recorded as a wait");
 			assert.match(String(handleHookEvent({ hookEventName: "Stop", conversationId: "conv-refuse", terminationReason: "NO_TOOL_CALL" }, { dataDir, harnessRoot: harnessDir }).reason), /goal is still active/);
+		});
+
+		test("under T3 a wait and the turn-end hooks agree on agy's background work: the wait names what Stop lists", async () => {
+			// Incident 2026-11-27 (native-view-engine orchestrator 54cfa081): with a schedule() timer
+			// armed, Stop listed "background task: agy background command or subagent" and blocked the
+			// turn, while `goal wait` refused `background task` as no running job under T3.
+			process.env.T3CODE_THREAD_ID = "thread-bg";
+			process.env.T3_ACP_MCP_ENDPOINT = "http://127.0.0.1:1/mcp";
+			const conv = "thread-bg";
+			const opts = { dataDir, harnessRoot: harnessDir, now: 10_000 };
+			const postInvocation = () => handleHookEvent({ hookEventName: "PostInvocation", conversationId: "acp-bg" }, opts);
+			const stop = (fullyIdle: boolean) => handleHookEvent({ hookEventName: "Stop", conversationId: "acp-bg", terminationReason: "NO_TOOL_CALL", fullyIdle }, opts);
+			const nextTurn = (input: string) => handleHookEvent({ hookEventName: "PreInvocation", conversationId: "acp-bg", lastUserInput: input }, opts);
+			try {
+				const goal = (input: Parameters<typeof runGoalAction>[0]) => runGoalAction(input, { conversationId: conv, cwd: repoDir, dataDir, askStatus: t3Status([]), underT3: true });
+				await goal({ action: "set", objective: "Land the review" });
+				nextTurn("go");
+				const listed = stop(false);
+				assert.equal(listed.decision, "continue");
+				assert.match(String(listed.reason), /- background task: `agy background command, timer or subagent`/);
+
+				nextTurn("Your goal is still active");
+				pre(conv, "run_command");
+				const both = await goal({ action: "wait", steps: [{ step: "Merge the review", job: "task node:run" }, { step: "Fallback wake", job: "background task" }] });
+				assert.ok(!both.isError, both.text);
+				assert.deepEqual(postInvocation(), {}, "PostInvocation cannot tell whether agy's work runs: the wait stands");
+				assert.equal(stop(false).decision, "allow", "Stop: agy's work runs, the wait holds");
+				assert.equal(stop(true).decision, "continue", "Stop: nothing of agy's runs any more, the wait no longer holds");
+				assert.equal(loadGoalState(conv, dataDir).waiting, undefined);
+
+				nextTurn("Your goal is still active");
+				pre(conv, "run_command");
+				assert.ok(!(await goal({ action: "wait", steps: [{ step: "Merge the review", job: "task node:run" }] })).isError);
+				assert.deepEqual(postInvocation(), {});
+				assert.equal(stop(false).decision, "allow", "a wait on the tasks alone holds while a timer also runs");
+			} finally {
+				delete process.env.T3_ACP_MCP_ENDPOINT;
+			}
 		});
 
 		test("an idle re-wait needs a reason; only another tool's call counts as work, also under ACP", async () => {
