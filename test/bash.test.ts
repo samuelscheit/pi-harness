@@ -432,6 +432,48 @@ describe("setsid", () => {
 	});
 });
 
+describe("shared disks and build dirs", () => {
+	const init = (path: string) => {
+		mkdirSync(path, { recursive: true });
+		execFileSync("git", ["init", "-q", path]);
+	};
+
+	test("removing a fresh git lock and a cargo target dir in another worktree are refused before they run", async () => {
+		init(join(dir, "repo"));
+		init(join(dir, "other"));
+		const lock = join(dir, "repo", ".git", "index.lock");
+		writeFileSync(lock, "");
+		const ran = marker();
+		const s = await newSession();
+		respond(bash(`L=.git/index.lock; lsof $L; ls $L && rm $L; touch '${ran}'`), bash(`CARGO_TARGET_DIR=../other/target cargo build; touch '${ran}'`), fauxAssistantMessage("ok"));
+		await s.prompt("clean up");
+		const texts = toolTexts(s);
+		assert.match(texts[0]!, /^Not run: this command removes a git lock file that a running git may hold:\n- `rm \$L`\n- `.*\/repo\/\.git\/index\.lock`: modified \d+ s ago/);
+		assert.match(texts[1]!, /^Not run: this command points cargo's target dir into another git worktree:\n- `CARGO_TARGET_DIR=\.\.\/other\/target cargo build`\n/);
+		assert.ok(existsSync(lock), "the lock stays");
+		assert.ok(!existsSync(ran), "nothing of the refused commands ran");
+	});
+
+	test("low free space ends every result with a warning, and a heavy build is refused", async () => {
+		const previous = process.env.PI_MIN_FREE_GB;
+		// More than any disk has: every volume counts as low.
+		process.env.PI_MIN_FREE_GB = String(1024 ** 3);
+		try {
+			const s = await newSession();
+			respond(bash("echo hi"), bash("false"), bash("echo start && cargo build --release"), fauxAssistantMessage("ok"));
+			await s.prompt("build");
+			const texts = toolTexts(s);
+			assert.match(texts[0]!, /^hi\n\n\nLow disk space: [\d.]+ (?:GB|MiB) free on the volume of `.*\/repo` \(minimum [\d.]+ GB, `PI_MIN_FREE_GB`\)\./);
+			assert.match(texts[1]!, /Command exited with code 1\n\nLow disk space: /, "also on a failed command");
+			assert.match(texts[2]!, /^Not run: this command builds while the disk is almost full:\n- `cargo build --release`\n/);
+			assert.doesNotMatch(texts[2]!, /^start/m);
+		} finally {
+			if (previous === undefined) delete process.env.PI_MIN_FREE_GB;
+			else process.env.PI_MIN_FREE_GB = previous;
+		}
+	});
+});
+
 describe("a trailing & on an && chain", () => {
 	test("is refused before any of it runs; grouping only the last command, or the whole chain explicitly, runs", async () => {
 		const s = await newSession();

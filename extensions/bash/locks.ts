@@ -21,7 +21,7 @@
 import { execFile, spawnSync } from "node:child_process";
 import { readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
-import { commandsIn, gitCommand } from "./commands.ts";
+import { commandsWithDirs, gitCommand } from "./commands.ts";
 import { expandHome } from "./commit.ts";
 import { withGitConfig } from "./git-env.ts";
 import { isHelperDaemon } from "./leftovers.ts";
@@ -35,14 +35,8 @@ export const wasKilled = (error: unknown, signal: AbortSignal | undefined) => si
 /** The directories `source`, run in `cwd`, works in: `cwd`, and the literal targets of `cd <dir>` and `git -C <dir>` (relative to the `cd`s before). */
 export function workDirs(source: string, cwd: string): string[] {
 	const dirs = new Set([cwd]);
-	let dir: string | undefined = cwd;
-	for (const command of commandsIn(source)) {
-		if (command.name === "cd") {
-			const target = command.args.length === 1 && !command.args[0]!.includes("$") ? expandHome(command.args[0]!) : undefined;
-			dir = target !== undefined && (dir !== undefined || isAbsolute(target)) ? resolve(dir ?? "/", target) : undefined;
-			if (dir !== undefined) dirs.add(dir);
-			continue;
-		}
+	for (const { command, dir } of commandsWithDirs(source, cwd)) {
+		if (dir !== undefined) dirs.add(dir);
 		const git = gitCommand(command);
 		if (!git || git.dirs.length === 0 || git.dirs.some((d) => d.includes("$"))) continue;
 		const targets = git.dirs.map(expandHome);

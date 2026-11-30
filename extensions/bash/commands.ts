@@ -6,13 +6,19 @@
 // `env`, `sudo`), in an `&&` chain, a function, a `$(…)`, an `eval` or a literal `bash -c '…'`
 // script does.
 
-import { type Command, forEachChild, parse, type SyntaxNode, type TestExpression } from "../../vendor/pi-lens/node_modules/unbash/dist/parser.js";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import { type Command, forEachChild, parse, type SyntaxNode, type TestExpression, type Word, type WordPart } from "../../vendor/pi-lens/node_modules/unbash/dist/parser.js";
 import { clip } from "../background/jobs.ts";
 
 /** One command a command line runs: its name without a directory, its arguments after quote removal. */
 export interface RunCommand {
 	name: string;
 	args: string[];
+	/** `args` as parsed, for {@link expandWord}. */
+	words?: Word[];
+	/** The variables it sets: for itself (`X=1 cmd`, `env X=1 cmd`) or in the shell (`X=1`, `export X=1`). */
+	sets?: Assigned[];
 	/** The simple command as written (wrappers included). */
 	text: string;
 	/** Variables set for it: `X=1 cmd`, `env X=1 cmd`. */
@@ -27,6 +33,23 @@ export interface RunCommand {
 	loops?: SyntaxNode[];
 }
 
+/** A variable a command sets; its value is `word` expanded, without its first `skip` characters (`env X=1`: `X=`). */
+export interface Assigned {
+	name: string;
+	word: Word | undefined;
+	skip: number;
+	/** `command`: only the command's environment (`X=1 cmd`); `shell`: the shell's, for the commands after it (`X=1`, `export X=1`). */
+	scope: "command" | "shell";
+}
+
+/** What {@link commandsIn} lists besides commands: `assignments`, a statement that only sets variables (`X=1`), as a command named `""`. */
+interface Expand {
+	assignments?: boolean;
+}
+
+/** Builtins whose assignment arguments set shell variables. */
+const DECLARES = new Set(["export", "declare", "typeset", "local", "readonly"]);
+
 /** Where a command runs: in a background job, in a loop. */
 type Context = Pick<RunCommand, "background" | "loop" | "loops">;
 const LOOPS = new Set(["While", "For", "ArithmeticFor", "Select"]);
@@ -39,23 +62,35 @@ const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s;
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 
 /** The commands a simple command runs: its name, then the command each wrapper runs, with their arguments. */
-export function unwrap(command: Command, text: string): RunCommand[] {
-	const words = [command.name, ...command.args].flatMap((word) => (word?.type === "Word" ? [word.value] : []));
+export function unwrap(command: Command, text: string, { assignments = false }: Expand = {}): RunCommand[] {
+	const nodes = [command.name, ...command.args].flatMap((word) => (word?.type === "Word" ? [word] : []));
+	const words = nodes.map((word) => word.value);
 	const env: Record<string, string> = {};
-	for (const part of command.prefix) if (part.type === "Assignment") env[part.name] = part.value?.type === "Word" ? part.value.value : "";
+	const sets: Assigned[] = [];
+	const scope = nodes.length === 0 ? "shell" : "command";
+	for (const part of command.prefix) {
+		if (part.type !== "Assignment") continue;
+		env[part.name] = part.value?.type === "Word" ? part.value.value : "";
+		sets.push({ name: part.name, word: part.value?.type === "Word" ? part.value : undefined, skip: 0, scope });
+	}
 	const stdin = command.redirects
 		.flatMap((r) => (r.type === "Redirect" && r.operator === "<" && (r.descriptor === undefined || (r.descriptor.type === "FileDescriptor" && r.descriptor.value === 0)) && r.target ? [r.target.value] : []))
 		.at(-1);
 	const found: RunCommand[] = [];
+	if (nodes.length === 0) return assignments && sets.length > 0 ? [{ name: "", args: [], words: [], sets, text, env }] : [];
 	let i = 0;
 	while (i < words.length) {
 		const name = words[i]!.replace(/^.*\//, "");
-		found.push({ name, args: words.slice(i + 1), text, env: { ...env }, ...(stdin === undefined ? {} : { stdin }) });
+		const declared: Assigned[] = DECLARES.has(name) && i === 0 ? command.args.flatMap((arg) => (arg.type === "Assignment" ? [{ name: arg.name, word: arg.value?.type === "Word" ? arg.value : undefined, skip: 0, scope: "shell" as const }] : [])) : [];
+		found.push({ name, args: words.slice(i + 1), words: nodes.slice(i + 1), sets: [...sets, ...declared], text, env: { ...env }, ...(stdin === undefined ? {} : { stdin }) });
 		if (!WRAPPERS.has(name)) break;
 		i += 1;
 		while (i < words.length && WRAPPER_ARGUMENT.test(words[i]!)) {
 			const assignment = ASSIGNMENT.exec(words[i]!);
-			if (name === "env" && assignment) env[assignment[1]!] = assignment[2]!;
+			if (name === "env" && assignment) {
+				env[assignment[1]!] = assignment[2]!;
+				sets.push({ name: assignment[1]!, word: nodes[i], skip: assignment[1]!.length + 1, scope: "command" });
+			}
 			i += 1;
 		}
 	}
@@ -92,7 +127,7 @@ export function scriptOf({ name, args }: RunCommand): string | undefined {
  * (`bash -c`, `eval`) runs where the command does. A `[[ … ]]` test counts as the command `[[`
  * with its expression's words as arguments, like `[ … ]` does as `[`.
  */
-export function commandsIn(source: string, context: Context = {}): RunCommand[] {
+export function commandsIn(source: string, context: Context = {}, expand: Expand = {}): RunCommand[] {
 	const found: RunCommand[] = [];
 	const visit = (node: SyntaxNode, context: Context) => {
 		if ((node.type === "Statement" && node.background) || node.type === "Coproc") context = { ...context, background: true };
@@ -100,16 +135,98 @@ export function commandsIn(source: string, context: Context = {}): RunCommand[] 
 		const where = { ...(context.background ? { background: true } : {}), ...(context.loop ? { loop: context.loop, loops: context.loops } : {}) };
 		if (node.type === "TestCommand") found.push({ name: "[[", args: testWords(node.expression), text: source.slice(node.pos, node.end), env: {}, ...where });
 		if (node.type === "Command") {
-			for (const command of unwrap(node, source.slice(node.pos, node.end))) {
+			for (const command of unwrap(node, source.slice(node.pos, node.end), expand)) {
 				found.push({ ...command, ...where });
 				const script = scriptOf(command);
-				if (script !== undefined) found.push(...commandsIn(script, context));
+				if (script !== undefined) found.push(...commandsIn(script, context, expand));
 			}
 		}
 		forEachChild(node, (child) => visit(child, context));
 	};
 	visit(parse(source), context);
 	return found;
+}
+
+/**
+ * A word as the shell expands it, with `vars` for its variables; undefined when that cannot be told
+ * statically (a `$(…)`, an unknown variable, `${X:-…}`, arithmetic, brace expansion, …). `glob`:
+ * it has an unquoted glob character, so it names the paths that match it.
+ */
+export function expandWord(word: Word, vars: Readonly<Record<string, string | undefined>>): { text: string; glob: boolean } | undefined {
+	let glob = false;
+	const parts = (list: readonly WordPart[] | undefined, quoted: boolean): string | undefined => {
+		let text = "";
+		for (const part of list ?? []) {
+			const value = partValue(part, quoted);
+			if (value === undefined) return undefined;
+			text += value;
+		}
+		return text;
+	};
+	const variable = (name: string) => (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? vars[name] : undefined);
+	const partValue = (part: WordPart, quoted: boolean): string | undefined => {
+		switch (part.type) {
+			case "Literal":
+			case "SingleQuoted":
+			case "AnsiCQuoted":
+				return part.value;
+			case "DoubleQuoted":
+				return parts(part.parts as readonly WordPart[], true);
+			case "SimpleExpansion":
+				return variable(part.text.slice(1));
+			case "ParameterExpansion":
+				return part.prefix === undefined && !("operation" in part && part.operation) && !("index" in part && part.index) ? variable(part.parameter) : undefined;
+			case "Glob":
+				if (quoted) return part.text;
+				glob = true;
+				return part.text;
+			default:
+				return undefined;
+		}
+	};
+	const text = word.parts ? parts(word.parts, false) : word.value;
+	if (text === undefined) return undefined;
+	// A leading `~` (unquoted) is the home directory.
+	const first = word.parts?.[0] ?? { type: "Literal", value: word.value };
+	const tilde = first.type === "Literal" && (first.value === "~" || first.value.startsWith("~/"));
+	return { text: tilde ? join(vars.HOME ?? homedir(), text.slice(1)) : text, glob };
+}
+
+/** The value an assignment gives its variable, expanded with `vars`; undefined when that cannot be told. */
+export function assignedValue(set: Assigned, vars: Readonly<Record<string, string | undefined>>): string | undefined {
+	if (set.word === undefined) return "";
+	const expanded = expandWord(set.word, vars);
+	return expanded && !expanded.glob ? expanded.text.slice(set.skip) : undefined;
+}
+
+/** A command `source` runs, the directory it runs in (undefined once a `cd` went where that cannot be told) and the shell's variables its words expand with. */
+export interface DirCommand {
+	command: RunCommand;
+	dir: string | undefined;
+	vars: Readonly<Record<string, string | undefined>>;
+}
+
+/**
+ * Every command `source`, run in `cwd` with variables `vars`, runs, assignments without a command
+ * (name `""`) included, each with the directory it runs in and the variables it sees: literal
+ * `cd <dir>`s (`~` and known variables expanded) move it; a `cd` to an unknown place (`cd "$(…)"`,
+ * `cd -`) makes it unknown until an absolute `cd`. `X=…` and `export X=…` set a shell variable for
+ * the commands after them (unknown when their value cannot be told); `X=… cmd` only sets `cmd`'s
+ * environment (its words still expand with the shell's `X`). A `cd` or an assignment in a subshell
+ * counts as one in the shell.
+ */
+export function commandsWithDirs(source: string, cwd: string, vars: Readonly<Record<string, string | undefined>> = {}): DirCommand[] {
+	let dir: string | undefined = cwd;
+	let shell: Readonly<Record<string, string | undefined>> = vars;
+	return commandsIn(source, {}, { assignments: true }).map((command) => {
+		for (const set of command.sets ?? []) if (set.scope === "shell") shell = { ...shell, [set.name]: assignedValue(set, shell) };
+		if (command.name === "cd" || command.name === "pushd") {
+			const args = (command.words ?? []).filter((word) => word.value !== "--");
+			const target = args.length === 0 ? { text: shell.HOME ?? homedir(), glob: false } : args.length === 1 && args[0]!.value !== "-" ? expandWord(args[0]!, shell) : undefined;
+			dir = target === undefined || target.glob ? undefined : dir !== undefined || isAbsolute(target.text) ? resolve(dir ?? "/", target.text) : undefined;
+		}
+		return { command, dir, vars: shell };
+	});
 }
 
 /** Nodes whose commands run in a subshell of the shell that runs them. */

@@ -21,12 +21,15 @@ import { join } from "node:path";
 /** Where sessions' scratch directories go. */
 export const SCRATCH_ROOT = join(tmpdir(), "pi-scratch");
 
+/** The scratch directory of session `id`. */
+export const scratchDir = (id: string, root = SCRATCH_ROOT) => join(root, encodeURIComponent(id));
+
 /** `env` with `PI_SCRATCH` set to its session's directory under `root`, created (a new object; `env` is not changed). */
 export function withScratch(env: NodeJS.ProcessEnv, root = SCRATCH_ROOT): NodeJS.ProcessEnv {
 	const { PI_SCRATCH: _inherited, ...rest } = env;
 	const id = env.PI_SESSION_ID;
 	if (!id) return rest;
-	const dir = join(root, encodeURIComponent(id));
+	const dir = scratchDir(id, root);
 	try {
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
 	} catch {
