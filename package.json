@@ -19,7 +19,7 @@
     "sync-agy": "node agy/sync.ts",
     "metrics": "node extensions/metrics/cli.ts",
     "check": "node_modules/.bin/tsc --noEmit -p . && node_modules/.bin/tsc --noEmit -p workflows && npm --prefix dashboard run -s typecheck",
-    "test": "node --test 'test/**/*.test.ts' && npm --prefix dashboard test",
+    "test": "PI_MIN_FREE_GB=0 node --test 'test/**/*.test.ts' && npm --prefix dashboard test",
     "dashboard": "node dashboard/server/main.ts"
   },
   "pi": {
