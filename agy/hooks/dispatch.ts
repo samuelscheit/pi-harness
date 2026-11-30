@@ -24,6 +24,9 @@ import { queueToThread } from "../t3-mcp.ts";
 import { compileAgyRules, diffRuleSections } from "../rules.ts";
 import {
 	agyConversationId,
+	CONVERSATION_ARG,
+	CONVERSATION_TOOLS,
+	HARNESS_MCP_SERVER,
 	loadGoalState,
 	loadOwnWrites,
 	loadRulesSeen,
@@ -85,6 +88,21 @@ function unwrapTool(toolCall: HookPayload["toolCall"]): { name: string; args: Re
 		return { name: innerName, args: innerArgs };
 	}
 	return { name, args };
+}
+
+/**
+ * agy's PreToolUse `overwrite` (shallow-merged into `toolCall.args`) that writes the hooks' key into
+ * a conversation-keyed pi-harness MCP call. Outside T3 agy starts the MCP server once, without the
+ * conversation's id in its environment: it would key `goal` and `edit_blocks` on "default" (or a T3
+ * terminal's thread id) while the hooks read agy's id, so the commit guard refused `edit_blocks`
+ * writes and the turn-end hooks missed the goal. Inside T3 both key on the thread id already.
+ */
+function conversationOverwrite(toolCall: HookPayload["toolCall"], conversationId: string): Record<string, unknown> | undefined {
+	if (underT3() || toolCall?.name !== "call_mcp_tool" || toolCall.args?.ServerName !== HARNESS_MCP_SERVER) return undefined;
+	const { name, args } = unwrapTool(toolCall);
+	if (!CONVERSATION_TOOLS.has(name) || args[CONVERSATION_ARG] === conversationId) return undefined;
+	const merged = { ...args, [CONVERSATION_ARG]: conversationId };
+	return { Arguments: typeof toolCall.args.Arguments === "string" ? JSON.stringify(merged) : merged };
 }
 
 const isToolNamed = (name: string, short: string) =>
@@ -290,7 +308,8 @@ function handlePreToolUse(payload: HookPayload, dataDir: string, now: number): R
 		}
 	}
 
-	return { decision: "allow" };
+	const overwrite = conversationOverwrite(payload.toolCall, conversationId);
+	return overwrite ? { decision: "allow", overwrite } : { decision: "allow" };
 }
 
 function handlePostToolUse(payload: HookPayload, dataDir: string, now: number): Record<string, unknown> {

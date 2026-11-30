@@ -22,6 +22,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { HARNESS_ROOT } from "../extensions/lib/repository.ts";
 import { type CompiledRules, compileAgyRules } from "./rules.ts";
+import { HARNESS_MCP_SERVER } from "./state.ts";
 
 export const AGY_PLUGINS_DIRNAME = "agy-plugins";
 export const AGY_PLUGIN_NAME = "pi-harness";
@@ -96,7 +97,7 @@ export function buildAgyPlugin(options: BuildAgyPluginOptions = {}): BuildAgyPlu
 	// 4. mcp_config.json (pi-harness MCP server + vendor/pi-lens MCP server with layered config).
 	const mcpConfig = {
 		mcpServers: {
-			"pi-harness": {
+			[HARNESS_MCP_SERVER]: {
 				command: nodePath,
 				args: [join(runtimeRoot, "agy", "mcp", "server.ts")],
 			},

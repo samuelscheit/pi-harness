@@ -42,6 +42,20 @@ export function agyConversationId(hookConversationId?: string, env: NodeJS.Proce
 	return sharedConversationId(env) || hookConversationId || env.PI_HARNESS_CONVERSATION_ID || "default";
 }
 
+/** The pi-harness MCP server's name: its key in agy's MCP config and in its MCP handshake. */
+export const HARNESS_MCP_SERVER = "pi-harness";
+
+/** The argument that carries the conversation key into the pi-harness MCP tools of `CONVERSATION_TOOLS`. */
+export const CONVERSATION_ARG = "conversation_id";
+
+/**
+ * pi-harness MCP tools that key what they do on the conversation: `goal` (goal state), `edit_blocks`
+ * (own-writes for the commit guard), `note_improvement` (the note's session), `explore` (its
+ * session). Outside T3, agy starts the MCP server once without the conversation's id in its
+ * environment, so the PreToolUse hook writes the hooks' key into these calls as `CONVERSATION_ARG`.
+ */
+export const CONVERSATION_TOOLS: ReadonlySet<string> = new Set(["goal", "edit_blocks", "note_improvement", "explore"]);
+
 /** Safe filename component derived from an arbitrary conversation id. */
 export function safeId(id: string): string {
 	const cleaned = id.replace(/[^a-zA-Z0-9._-]/g, "_");

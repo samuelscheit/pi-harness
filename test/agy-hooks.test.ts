@@ -15,7 +15,7 @@ import { handleJsonRpc } from "../agy/mcp/protocol.ts";
 import { createHarnessMcpConfig } from "../agy/mcp/server.ts";
 import { type T3Mcp, queueToThread } from "../agy/t3-mcp.ts";
 import type { AskStatus } from "../extensions/goal/wait.ts";
-import { agyConversationId, loadGoalState, loadOwnWrites, loadRulesSeen, readAgySessionRecords } from "../agy/state.ts";
+import { agyConversationId, CONVERSATION_ARG, CONVERSATION_TOOLS, HARNESS_MCP_SERVER, loadGoalState, loadOwnWrites, loadRulesSeen, readAgySessionRecords } from "../agy/state.ts";
 
 let dir: string;
 let dataDir: string;
@@ -250,6 +250,79 @@ describe("agy lifecycle hooks", () => {
 			delete process.env.T3_ACP_MCP_ENDPOINT;
 			delete process.env.ANTIGRAVITY_CONVERSATION_ID;
 		}
+	});
+
+	test("in the agy CLI the hook writes the conversation into the MCP server's edits and goal, which knows none", async () => {
+		// Note 2026-11-28 02:21 UTC: agy starts the pi-harness MCP server once, without
+		// ANTIGRAVITY_CONVERSATION_ID, so it kept edit_blocks' own writes and the goal under "default".
+		initGitRepo(repoDir);
+		const opts = { dataDir, harnessRoot: harnessDir, now: 1_000 };
+		const mcp = createHarnessMcpConfig({ cwd: repoDir, dataDir, harnessRoot: harnessDir, t3Mcp: null });
+		// agy: the PreToolUse hook runs first, its `overwrite` is shallow-merged into the call's args.
+		const call = async (name: string, args: Record<string, unknown>) => {
+			const toolCall = { name: "call_mcp_tool", args: { ServerName: HARNESS_MCP_SERVER, ToolName: name, Arguments: args } };
+			process.env.ANTIGRAVITY_CONVERSATION_ID = "agy-c";
+			const pre = handleHookEvent({ hookEventName: "PreToolUse", conversationId: "agy-c", toolCall }, opts);
+			delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+			assert.equal(pre.decision, "allow");
+			const merged = { ...toolCall.args, ...(pre.overwrite as Record<string, unknown> | undefined) };
+			return ((await handleJsonRpc(mcp, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: merged.Arguments } })) as { result: { content: { text: string }[]; isError?: boolean } }).result;
+		};
+		const edited = await call("edit_blocks", { blocks: "a.txt\n<<<<<<< SEARCH\none\n=======\nmine\n>>>>>>> REPLACE\n" });
+		assert.ok(!edited.isError, edited.content[0]?.text);
+		const set = await call("goal", { action: "set", objective: "Ship the parser" });
+		assert.ok(!set.isError, set.content[0]?.text);
+
+		process.env.ANTIGRAVITY_CONVERSATION_ID = "agy-c";
+		try {
+			writeFileSync(join(repoDir, "b.txt"), "foreign\n");
+			const commit = (command: string) => handleHookEvent({ hookEventName: "PreToolUse", conversationId: "agy-c", stepIdx: 3, toolCall: { name: "run_command", args: { CommandLine: command, Cwd: repoDir } } }, opts);
+			assert.equal(commit("git commit -m mine a.txt").decision, "allow", "edit_blocks' own write commits");
+			assert.match(String(commit("git commit -am all").reason), /b\.txt/);
+			assert.match(JSON.stringify(handleHookEvent({ hookEventName: "PreInvocation", conversationId: "agy-c", lastUserInput: "go" }, opts).injectSteps), /Ship the parser/, "the goal is injected");
+			const stop = handleHookEvent({ hookEventName: "Stop", conversationId: "agy-c" }, opts);
+			assert.equal(stop.decision, "continue", "and held at the turn's end");
+			assert.match(String(stop.reason), /Ship the parser/);
+			assert.equal(loadGoalState("default", dataDir).goal, null, "nothing is kept under default");
+			assert.equal(loadOwnWrites("default", dataDir).files.size, 0);
+		} finally {
+			delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+		}
+	});
+
+	test("the hook's conversation overwrite: only conversation-keyed pi-harness calls outside T3, in the form agy sent", () => {
+		const opts = { dataDir, harnessRoot: harnessDir, now: 1_000 };
+		const pre = (args: Record<string, unknown>, conversationId = "agy-o") =>
+			handleHookEvent({ hookEventName: "PreToolUse", conversationId, toolCall: { name: "call_mcp_tool", args } }, opts).overwrite;
+		const harness = (ToolName: string, Arguments: unknown) => ({ ServerName: HARNESS_MCP_SERVER, ToolName, Arguments });
+
+		for (const tool of CONVERSATION_TOOLS) assert.deepEqual(pre(harness(tool, { cwd: "x" })), { Arguments: { cwd: "x", [CONVERSATION_ARG]: "agy-o" } }, tool);
+		assert.deepEqual(pre(harness("goal", '{"action":"show"}')), { Arguments: JSON.stringify({ action: "show", [CONVERSATION_ARG]: "agy-o" }) }, "string arguments stay a string");
+		assert.deepEqual(pre(harness("goal", undefined)), { Arguments: { [CONVERSATION_ARG]: "agy-o" } }, "no arguments");
+		assert.deepEqual(pre(harness("goal", { [CONVERSATION_ARG]: "made-up" })), { Arguments: { [CONVERSATION_ARG]: "agy-o" } }, "a model's own id is replaced");
+		assert.equal(pre(harness("goal", { [CONVERSATION_ARG]: "agy-o" })), undefined, "already right: no change notice");
+		assert.equal(pre(harness("workflow", { code: "return 1" })), undefined, "a tool that keys nothing on the conversation");
+		assert.equal(pre({ ServerName: "t3-code", ToolName: "goal", Arguments: {} }), undefined, "another server's tool");
+
+		process.env.T3CODE_THREAD_ID = "terminal-thread";
+		process.env.ANTIGRAVITY_CONVERSATION_ID = "agy-t";
+		assert.deepEqual(pre(harness("goal", {})), { Arguments: { [CONVERSATION_ARG]: "agy-t" } }, "the agy CLI in a T3 terminal: its server would key on the terminal's thread");
+		process.env.T3_ACP_MCP_ENDPOINT = "http://127.0.0.1:1/mcp";
+		try {
+			assert.equal(pre(harness("goal", {})), undefined, "inside T3 the server keys on the thread already");
+		} finally {
+			delete process.env.T3_ACP_MCP_ENDPOINT;
+			delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+		}
+	});
+
+	test("the MCP server declares the conversation argument on exactly the conversation-keyed tools", async () => {
+		const mcp = createHarnessMcpConfig({ cwd: repoDir, dataDir, harnessRoot: harnessDir, t3Mcp: null });
+		const declaring = mcp
+			.listTools()
+			.filter((tool) => CONVERSATION_ARG in ((tool.inputSchema.properties as Record<string, unknown> | undefined) ?? {}))
+			.map((tool) => tool.name);
+		assert.deepEqual(declaring.sort(), [...CONVERSATION_TOOLS].sort());
 	});
 
 	test("under T3 a turn's end brings one continuation: PostInvocation or Stop, whichever comes first", async () => {

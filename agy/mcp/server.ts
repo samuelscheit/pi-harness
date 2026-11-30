@@ -40,7 +40,7 @@ import { mcpT3, queueToThread, T3Mcp } from "../t3-mcp.ts";
 import { detachLongCalls } from "./detach.ts";
 import { isEntry } from "../entry.ts";
 import { agyArms, withheldTools } from "../experiments.ts";
-import { agyConversationId, pluginDataDir, sharedConversationId, underT3 } from "../state.ts";
+import { agyConversationId, CONVERSATION_ARG, CONVERSATION_TOOLS, HARNESS_MCP_SERVER, pluginDataDir, sharedConversationId, underT3 } from "../state.ts";
 import { type McpCallResult, type McpServerConfig, type McpToolDefinition, serveStdio } from "./protocol.ts";
 
 const WORKFLOW_API = readFileSync(new URL("../../extensions/workflow/api.d.ts", import.meta.url), "utf8").split("// ---\n")[1]?.trim() ?? "";
@@ -76,6 +76,21 @@ const withCwd = (schema: Record<string, unknown>, description: string): Record<s
 	...schema,
 	properties: { ...((schema.properties as Record<string, unknown> | undefined) ?? {}), cwd: { type: "string", description } },
 });
+
+/** A conversation-keyed tool's schema with the `CONVERSATION_ARG` agy's PreToolUse hook sets (outside T3 the server knows no conversation). */
+const withConversation = (tool: McpToolDefinition): McpToolDefinition =>
+	CONVERSATION_TOOLS.has(tool.name)
+		? {
+				...tool,
+				inputSchema: {
+					...tool.inputSchema,
+					properties: {
+						...((tool.inputSchema.properties as Record<string, unknown> | undefined) ?? {}),
+						[CONVERSATION_ARG]: { type: "string", description: "Set by the harness's hook; do not pass it." },
+					},
+				},
+			}
+		: tool;
 
 const ok = (text: string): McpCallResult => ({ content: [{ type: "text", text }] });
 const err = (text: string): McpCallResult => ({ content: [{ type: "text", text }], isError: true });
@@ -201,10 +216,6 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 						type: "string",
 						description: "Optional working directory for running the check command.",
 					},
-					conversation_id: {
-						type: "string",
-						description: "Optional conversation id override (normally inherited automatically).",
-					},
 				},
 				required: ["action"],
 				additionalProperties: false,
@@ -223,10 +234,6 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 					cwd: {
 						type: "string",
 						description: "Optional working directory for resolving relative paths.",
-					},
-					conversation_id: {
-						type: "string",
-						description: "Optional conversation id for own-writes commit tracking.",
 					},
 				},
 				required: ["blocks"],
@@ -328,12 +335,13 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 				"Optional working directory for this workflow run.",
 			),
 		}));
-		return [...staticTools, ...savedDefs, ...submitTool()].filter((tool) => !withheld.has(tool.name));
+		return [...staticTools.map(withConversation), ...savedDefs, ...submitTool()].filter((tool) => !withheld.has(tool.name));
 	};
 
 	const callTool = async (name: string, args: Record<string, unknown>): Promise<McpCallResult> => {
 		const cwd = typeof args.cwd === "string" && args.cwd.trim() ? resolve(defaultCwd, args.cwd.trim()) : defaultCwd;
-		const convId = typeof args.conversation_id === "string" && args.conversation_id.trim() ? args.conversation_id.trim() : defaultConvId();
+		const keyArg = args[CONVERSATION_ARG];
+		const convId = typeof keyArg === "string" && keyArg.trim() ? keyArg.trim() : defaultConvId();
 
 		if (withheldTools(arms()).has(name)) return err(`${name} is not available in this session.`);
 		if (name === SUBMIT_TOOL) return submit(args);
@@ -434,7 +442,7 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 	};
 
 	return {
-		name: "pi-harness",
+		name: HARNESS_MCP_SERVER,
 		version: "1.0.0",
 		listTools,
 		callTool: detachLongCalls(callTool, {
