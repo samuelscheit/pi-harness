@@ -11,7 +11,7 @@ import type { JsonObject } from "@earendil-works/pi-ai";
 import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@earendil-works/pi-ai/compat";
 import { type AgentSession, createAgentSession, DefaultResourceLoader, type ExtensionAPI, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { ask, disposeExplorers, reportArguments } from "../extensions/explore/explorer.ts";
-import explore, { type ExploreDetails, HINT, MAX_DEPTH } from "../extensions/explore/index.ts";
+import explore, { type ExploreDetails, HINT } from "../extensions/explore/index.ts";
 import { MAX_FILE_BYTES, mergeRanges, parseRangeLines, renderSelection, selectRanges } from "../extensions/explore/ranges.ts";
 import { callKind } from "../extensions/lib/call-kind.ts";
 
@@ -196,33 +196,23 @@ describe("explore runs", () => {
 		assert.equal(explorer.getHeader()?.parentSession, s.sessionManager.getSessionFile(), "the explorer's session names the caller as parent");
 	});
 
-	test("an explorer asks sub-explorers down to MAX_DEPTH; their changes reach the caller", async () => {
+	test("an explorer has no nested explore tool of its own", async () => {
 		const s = await newSession();
-		const deepest: string[] = [];
+		const replies: string[] = [];
 		respond(
 			call("explore", { question: "level 1" }),
 			call("explore", { question: "level 2" }),
-			call("explore", { question: "level 3" }),
-			// Level 3 has no explore of its own.
-			call("explore", { question: "level 4" }),
 			(context) => {
-				deepest.push(JSON.stringify(context.messages.at(-1)));
-				return call("write", { path: "src/deep.ts", content: "deep\n" });
+				replies.push(JSON.stringify(context.messages.at(-1)));
+				return call("report", { answer: "no nested explore", ranges: "" });
 			},
-			call("report", { answer: "level 3 wrote src/deep.ts", ranges: "" }),
-			call("report", { answer: "level 2 relayed", ranges: "" }),
-			call("report", { answer: "level 1 relayed", ranges: "" }),
 			say("done"),
 		);
-		await s.prompt("go deep");
+		await s.prompt("try nesting");
 		assert.equal(faux.getPendingResponseCount(), 0);
-		assert.equal(MAX_DEPTH, 3);
-		assert.match(deepest[0]!, /Tool explore not found/);
+		assert.match(replies[0]!, /Tool explore not found/);
 		const [result] = results(s);
-		assert.equal(result!.text, "level 1 relayed\n\n[The explorer changed: src/deep.ts]");
-		assert.deepEqual(result!.details!.changed, ["src/deep.ts"]);
-		assert.equal(readFileSync(join(repo, "src/deep.ts"), "utf8"), "deep\n");
-		rmSync(join(repo, "src/deep.ts"));
+		assert.equal(result!.text, "no nested explore");
 	});
 
 	test("an explorer that answers in text is asked once to call report; answering in text again, its text is the answer", async () => {

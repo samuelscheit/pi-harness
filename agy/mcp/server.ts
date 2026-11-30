@@ -424,7 +424,6 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 					sessionId: convId,
 					cwd,
 					agentDir,
-					depth: 0,
 					t3: t3 && mcpT3(t3),
 					harness: "agy",
 					...(callerModel ? { callerModel } : {}),

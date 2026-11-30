@@ -9,9 +9,8 @@
 // explorer links its session (details.childSessions): the metrics index counts a linked session's
 // whole cost once per link, so follow-ups to the same explorer do not link it again.
 //
-// Tools: read, grep, find, ls, bash (with a default timeout), edit, write, web_search, web_fetch and,
-// below MAX_DEPTH, `explore` itself: an explorer can ask sub-explorers of its own pool. The files a
-// run changes (edit, write, and the writes of bash commands per extensions/metrics/shell.ts) are
+// Tools: read, grep, find, ls, bash (with a default timeout), edit, write, web_search, web_fetch.
+// The files a run changes (edit, write, and the writes of bash commands per extensions/metrics/shell.ts) are
 // reported to the caller. The explorer ends its run with
 // `report`, whose result terminates the loop, so no closing turn is paid. An explorer that ends
 // with text instead (Haiku wrote its report as a `<report>` text block, 2026-11-22) is asked once to
@@ -19,7 +18,7 @@
 // stopped. Without a report, its last text is the answer.
 
 import { relative, resolve } from "node:path";
-import type { AgentSession, ExtensionAPI, ExtensionFactory, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, ExtensionAPI, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { shellEffect } from "../metrics/shell.ts";
 import web from "../web/index.ts";
@@ -51,7 +50,7 @@ export const systemPrompt = (reporting: string) => `You are a code explorer. Ano
 How to work:
 - Search broadly and fast: issue several independent tool calls (grep, find, ls, read, bash) in one response; follow references until you can answer.
 - Prefer grep with context and reading whole small files over many small slices.
-- You may run commands (tests, builds, scripts), search and fetch the web, change files when the question asks for a change, and ask \`explore\` (when you have it) to hand independent sub-questions to explorers of your own, in parallel. Other agents may work in the same checkout: change only what the question needs. The caller is told which files you changed.
+- You may run commands (tests, builds, scripts), search and fetch the web, and change files when the question asks for a change. Other agents may work in the same checkout: change only what the question needs. The caller is told which files you changed.
 - Answer only what was asked. Later questions may build on earlier ones: you remember what you read.
 
 ${reporting}
@@ -80,8 +79,6 @@ export interface ExplorerEnv {
 	sessionDir?: string;
 	parentSessionFile?: string;
 	maxTurns?: number;
-	/** The `explore` extension for the explorer's own sub-explorers; none at the depth limit. */
-	nested?: ExtensionFactory;
 }
 
 const state = globalThis as { __harnessExplorers?: Map<string, Pool<Explorer>> };
@@ -98,10 +95,9 @@ export function reportArguments(answer: string, ranges: string | undefined): { a
 	return { answer: answer.slice(0, leak.index).replace(/\s*<\/answer>\s*$/, "").trimEnd(), ranges: ranges?.trim() ? ranges : leak[1]!.replace(/<\/?(?:answer|parameter)[^>]*>/g, "").trim() };
 }
 
-/** A run's changes from one successful tool call: edit and write paths, the writes of a bash command, a sub-explorer's changes. */
-function changesOf(toolName: string, input: Record<string, unknown>, details: unknown, cwd: string): string[] {
+/** A run's changes from one successful tool call: edit and write paths, and the writes of a bash command. */
+function changesOf(toolName: string, input: Record<string, unknown>, cwd: string): string[] {
 	const shown = (path: string) => relative(cwd, path) || ".";
-	if (toolName === "explore") return (details as { changed?: string[] } | undefined)?.changed ?? [];
 	if ((toolName === "edit" || toolName === "write") && typeof input.path === "string") return [shown(resolve(cwd, input.path))];
 	if (toolName !== "bash" || typeof input.command !== "string") return [];
 	const effect = shellEffect(input.command, cwd);
@@ -140,7 +136,7 @@ function explorerExtension(slot: () => Explorer) {
 		});
 		pi.on("tool_result", (event, ctx) => {
 			if (event.isError) return;
-			for (const path of changesOf(event.toolName, event.input, event.details, ctx.cwd)) slot().changed.add(path);
+			for (const path of changesOf(event.toolName, event.input, ctx.cwd)) slot().changed.add(path);
 		});
 	};
 }
@@ -157,9 +153,8 @@ function createExplorer(env: ExplorerEnv, slot: () => Explorer): Promise<AgentSe
 		extensionFactories: [
 			{ name: "explorer", factory: explorerExtension(slot) },
 			{ name: "web", factory: web },
-			...(env.nested ? [{ name: "explore", factory: env.nested }] : []),
 		],
-		tools: [...EXPLORER_TOOLS, "report", ...(env.nested ? ["explore"] : [])],
+		tools: [...EXPLORER_TOOLS, "report"],
 	});
 }
 
@@ -232,15 +227,12 @@ export async function ask(sessionId: string, env: ExplorerEnv, question: string,
 	}
 }
 
-/** Stop and drop the calling session's explorers (its session ended), and their sub-explorers: dispose() emits no session_shutdown. */
+/** Stop and drop the calling session's explorers (its session ended): dispose() emits no session_shutdown. */
 export function disposeExplorers(sessionId: string): void {
 	for (const pool of takePools(pools, sessionId)) {
 		for (const e of pool.members)
 			void e.session.then(
-				(s) => {
-					disposeExplorers(s.sessionId);
-					return s.abort().finally(() => s.dispose());
-				},
+				(s) => s.abort().finally(() => s.dispose()),
 				() => undefined,
 			);
 	}

@@ -11,9 +11,6 @@
 // in-process `report` tool does. An aborted call cancels the task and drops the explorer: its
 // thread may hold a half-done run.
 //
-// Depth: the explorer's spec carries its level (`exploreDepth`); the explore extension in the
-// child's Pi reads it (index.ts depthOf), and only an explorer below MAX_DEPTH gets `explore`.
-//
 // No turn limit is enforced as in-process (t3 runs the child's loop); the prompt asks for a short
 // search instead, and the user can stop a runaway thread in t3.
 
@@ -31,7 +28,7 @@ import { parseRangeLines } from "./ranges.ts";
 export const STATE_WAIT_MS = 10_000;
 
 export const T3_SYSTEM = systemPrompt(
-	`Keep it short: at most about ${MAX_TURNS} tool turns. Then call \`submit_result\` once, as the only call of its response: it ends your run. Its \`changed\` lists only the files your sub-explorers (\`explore\`) reported changing; your own edits are tracked.`,
+	`Keep it short: at most about ${MAX_TURNS} tool turns. Then call \`submit_result\` once, as the only call of its response: it ends your run.`,
 );
 
 export const REPORT_SCHEMA = {
@@ -39,7 +36,6 @@ export const REPORT_SCHEMA = {
 	properties: {
 		answer: { type: "string", description: "The facts the caller needs, concise, with path:line references." },
 		ranges: { type: "string", description: "One range per line, most important first: `path:start-end why` (e.g. `src/a.ts:10-42 the parser`). Paths relative to the working directory or absolute. Empty when no code is needed." },
-		changed: { type: "array", items: { type: "string" }, description: "Files your sub-explorers reported changing." },
 	},
 	// `ranges` optional, as `report`'s: Haiku folds it into `answer` at times (reportArguments recovers it), and a
 	// required one failed submit_result's validation on every attempt (2026-11-23, a live t3 explorer).
@@ -59,10 +55,6 @@ export interface T3ExplorerEnv {
 	t3: T3;
 	cwd: string;
 	agentDir: string;
-	/** The calling session's level: 0 for the agent, n inside an explorer at level n. */
-	depth: number;
-	/** Whether the explorer gets `explore` of its own. */
-	nested: boolean;
 	model?: string;
 	providerInstanceId?: string;
 	t3Options?: Record<string, unknown>;
@@ -78,10 +70,9 @@ function newExplorer(sessionId: string, env: T3ExplorerEnv): T3Explorer {
 	const spec: DelegationSpec = {
 		id: randomUUID(),
 		system: T3_SYSTEM,
-		tools: [...EXPLORER_TOOLS, ...(env.nested ? ["explore"] : [])],
+		tools: [...EXPLORER_TOOLS],
 		schema: REPORT_SCHEMA as unknown as Record<string, unknown>,
 		callerSessionId: sessionId,
-		exploreDepth: env.depth + 1,
 	};
 	writeSpec(delegationsDir(env.agentDir), spec);
 	return { busy: true, linked: false, spec, runs: 0 };
@@ -126,7 +117,7 @@ export async function askT3(sessionId: string, env: T3ExplorerEnv, question: str
 			return done;
 		};
 		let done = await run(question);
-		const result = () => (done.result ?? {}) as { answer?: unknown; ranges?: unknown; changed?: unknown };
+		const result = () => (done.result ?? {}) as { answer?: unknown; ranges?: unknown };
 		const reported = () => reportArguments(String(result().answer ?? ""), typeof result().ranges === "string" ? (result().ranges as string) : undefined);
 		let parsed = parseRangeLines(reported().ranges);
 		// A malformed line is sent back once: fixing it costs one run, a lost range costs the caller a read.
@@ -136,11 +127,10 @@ export async function askT3(sessionId: string, env: T3ExplorerEnv, question: str
 		}
 		const base = canonical(env.cwd);
 		const own = (done.wrote ?? []).map((path) => relative(base, path) || ".");
-		const sub = Array.isArray(result().changed) ? (result().changed as unknown[]).filter((p): p is string => typeof p === "string") : [];
 		const link = !explorer.linked;
 		explorer.linked = true;
 		return {
-			report: { answer: reported().answer || "(the explorer gave no answer)", ranges: parsed.ranges, changed: [...new Set([...own, ...sub])] },
+			report: { answer: reported().answer || "(the explorer gave no answer)", ranges: parsed.ranges, changed: [...new Set(own)] },
 			sessionId: done.sessionId,
 			explorer: explorer.child!.link ?? explorer.child!.threadId!,
 			link,

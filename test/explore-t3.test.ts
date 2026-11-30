@@ -10,9 +10,9 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { EXPLORER_TOOLS } from "../extensions/explore/explorer.ts";
-import explore, { type ExploreDetails, MAX_DEPTH } from "../extensions/explore/index.ts";
+import explore, { type ExploreDetails } from "../extensions/explore/index.ts";
 import { disposeT3Explorers, T3_SYSTEM } from "../extensions/explore/t3-explorer.ts";
-import { type DelegationSpec, delegationMessage, delegationsDir, parseMarker, readSpec, writeSpec } from "../extensions/workflow/delegation.ts";
+import { delegationsDir, parseMarker, readSpec } from "../extensions/workflow/delegation.ts";
 import { T3_DELEGATE } from "../extensions/workflow/t3.ts";
 import { type ChildRun, fakeT3 as fakeT3In } from "./fixtures/fake-t3.ts";
 
@@ -29,10 +29,10 @@ afterEach(() => rmSync(dir, { recursive: true, force: true }));
 const fakeT3 = (runs: ChildRun[]) => fakeT3In(dir, runs);
 
 /** The explore tool as registered, and a context for it inside t3 (or outside, without delegate_task). */
-function exploreTool(depth?: number) {
+function exploreTool() {
 	let tool: { execute: (...args: unknown[]) => Promise<{ content: { text: string }[]; details: ExploreDetails }> } | undefined;
 	const pi = { registerTool: (t: never) => (tool = t), on: () => undefined, getActiveTools: () => [] } as unknown as ExtensionAPI;
-	explore(pi, { agentDir: dir, ...(depth !== undefined ? { depth } : {}), modelRuntime: async () => assert.fail("no in-process explorer inside t3") });
+	explore(pi, { agentDir: dir, modelRuntime: async () => assert.fail("no in-process explorer inside t3") });
 	return tool!;
 }
 
@@ -51,7 +51,7 @@ describe("explore in t3", () => {
 	test("the explorer starts as a pi child task; its result renders as ranges; a follow-up goes to the same thread", async () => {
 		const t3 = fakeT3([
 			{ result: { answer: "cost() is in src/b.ts:1.", ranges: "src/b.ts:1-3 definition" }, wrote: [join(repo, "src/new.ts")] },
-			{ result: { answer: "It returns 1.", ranges: "src/b.ts:1-3", changed: ["src/sub.ts"] } },
+			{ result: { answer: "It returns 1.", ranges: "src/b.ts:1-3" } },
 		]);
 		const tool = exploreTool();
 		const ctx = context(t3.executeTool);
@@ -66,9 +66,8 @@ describe("explore in t3", () => {
 		assert.equal(start!.args.schema, undefined, "the spec is prepared already: t3 gets no harness keys");
 		const spec = readSpec(delegationsDir(dir), parseMarker(String(start!.args.task))!.id)!;
 		assert.equal(spec.system, T3_SYSTEM);
-		assert.deepEqual(spec.tools, [...EXPLORER_TOOLS, "explore"]);
-		assert.equal(spec.exploreDepth, 1);
-		assert.deepEqual(Object.keys((spec.schema as { properties: object }).properties), ["answer", "ranges", "changed"]);
+		assert.deepEqual(spec.tools, EXPLORER_TOOLS);
+		assert.deepEqual(Object.keys((spec.schema as { properties: object }).properties), ["answer", "ranges"]);
 
 		const second = await run(tool, ctx, "And what does it return?");
 		assert.equal(t3.named("delegate_task").length, 1, "the idle explorer is reused");
@@ -77,7 +76,7 @@ describe("explore in t3", () => {
 		assert.match(String(send!.args.message), /run 2\n\nAnd what does it return\?$/);
 		assert.equal(second.details.explorer, first.details.explorer);
 		assert.deepEqual(second.details.childSessions, [], "linked once");
-		assert.deepEqual(second.details.changed, ["src/sub.ts"], "changes are per run; sub-explorers' come from the result");
+		assert.deepEqual(second.details.changed, [], "changes are per run");
 	});
 
 	test("malformed range lines are sent back once; still malformed, they are dropped", async () => {
@@ -122,18 +121,6 @@ describe("explore in t3", () => {
 		const out = await run(tool, ctx, "q2");
 		assert.equal(out.content[0]!.text, "next");
 		assert.equal(t3.named("delegate_task").length, 2, "the aborted thread is not reused");
-	});
-
-	test("depth: a t3 explorer child reads its level from its spec; at the limit its explorer gets no explore", async () => {
-		// The calling session is itself an explorer child at MAX_DEPTH - 1: its first message names its spec.
-		const own: DelegationSpec = { id: "parent-spec", exploreDepth: MAX_DEPTH - 1 };
-		writeSpec(delegationsDir(dir), own);
-		const entries = [{ type: "message", message: { role: "user", content: [{ type: "text", text: delegationMessage(own, 1, "question") }] } }];
-		const t3 = fakeT3([{ result: { answer: "a", ranges: "" } }]);
-		await run(exploreTool(), context(t3.executeTool, entries), "q");
-		const spec = readSpec(delegationsDir(dir), parseMarker(String(t3.named("delegate_task")[0]!.args.task))!.id)!;
-		assert.deepEqual(spec.tools, EXPLORER_TOOLS);
-		assert.equal(spec.exploreDepth, MAX_DEPTH);
 	});
 
 	test("outside t3 the in-process explorer runs", async () => {
