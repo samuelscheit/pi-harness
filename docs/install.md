@@ -72,6 +72,7 @@ Patches to Pi, all candidates for upstream:
 - **`ctx.ui.questions`**: one dialog with several questions, used by `ask_user`.
 - **`pi.setBackgroundWork()`** and the `background_work` event: extensions report pending work, so a front end keeps the session loaded.
 - **Dialog `dismiss`**: Pi tells the front end when an abort signal or a timeout closes a dialog.
+- **No retry without a usable gateway account** (`packages/ai/src/utils/retry.ts`): a gateway's `503 api_error` saying all its accounts are disabled, or that their credentials failed validation, counts as a lasting limit, not an outage. Read as transient, it took the slow retry tier, and an explorer hung about 15 minutes before it failed. Tests: `retry.test.ts`, the harness's `explore.test.ts`.
 - **Cache warming and cold compaction**: a one-hour cache miss is priced at the one-hour write rate, compaction entries record their reason, and `cache_warming` events are emitted.
 
 ## Adapting it to another setup

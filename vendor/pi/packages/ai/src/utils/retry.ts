@@ -32,6 +32,14 @@ const NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN = buildProviderErrorPattern([
 	// Zhipu/Z.ai (open.bigmodel.cn) error code 1308: the plan's usage limit is
 	// reached, sent as HTTP 429. It resets after hours, not seconds (#11537).
 	'"code"\\s*:\\s*"?1308(?![0-9])',
+
+	// A gateway with no account it may use: all are switched off, or their credentials are
+	// rejected. Sent as a 503 api_error ("All Claude Code accounts are disabled; enable one in
+	// the Providers tab", "all adapters failed for alias '…': credential validation failed"),
+	// which read as transient took the slow tier: an explorer then hung ~15 minutes before it
+	// failed (2026-11-29). Only someone changing the gateway's setup fixes it.
+	"accounts? (?:are |is )?disabled",
+	"credential validation failed",
 ]);
 
 const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([

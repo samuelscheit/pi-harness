@@ -204,6 +204,25 @@ describe("provider retry classification", () => {
 		).toBe(false);
 	});
 
+	it.each([
+		'503 {"type":"error","error":{"type":"api_error","message":"All Claude Code accounts are disabled; enable one in the Providers tab"},"detail":"All Claude Code accounts are disabled; enable one in the Providers tab"}',
+		'503 {"type":"error","error":{"type":"api_error","message":"All Antigravity accounts are disabled; enable one in the Providers tab"}}',
+		"503 Your account is disabled",
+		`503 {"type":"error","error":{"type":"api_error","message":"all adapters failed for alias 'claude-haiku-5-5': credential validation failed"}}`,
+	])("keeps a gateway without a usable account non-retryable: %s", (errorMessage) => {
+		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(false);
+	});
+
+	it.each([
+		// A gateway's own cooldown is a rate limit: retried, on the fast tier only (scheduleRetry).
+		`429 {"type":"error","error":{"type":"rate_limit_error","message":"all adapters failed for alias 'claude-opus-5-5': All Claude Code accounts are in rate-limit cooldown until 2026-11-30T00:00:00Z"}}`,
+		// "disabled" elsewhere in a transient error does not make it permanent.
+		'503 {"type":"error","error":{"type":"api_error","message":"Streaming disabled while the upstream restarts"}}',
+		"503 Service Unavailable: accounts service restarting",
+	])("still retries transient errors that mention accounts: %s", (errorMessage) => {
+		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
+	});
+
 	it("keeps the ChatGPT subscription usage limit non-retryable", () => {
 		const errorMessage =
 			'OpenAI API error (429): {"code":"subscription_sharing_usage_limit_exceeded","message":"Usage limit reached."}';
@@ -381,6 +400,15 @@ describe("scheduleRetry", () => {
 	it("schedules nothing for non-retryable errors, a disabled policy or zero retries", () => {
 		expect(scheduleRetry(policy, 1, errorMessage("400 invalid request: timeout must be positive"))).toBeUndefined();
 		expect(scheduleRetry(policy, 1, errorMessage("insufficient_quota"))).toBeUndefined();
+		expect(
+			scheduleRetry(
+				policy,
+				1,
+				errorMessage(
+					'503 {"type":"error","error":{"type":"api_error","message":"All Claude Code accounts are disabled; enable one in the Providers tab"}}',
+				),
+			),
+		).toBeUndefined();
 		expect(scheduleRetry(policy, 1, fauxAssistantMessage("ok"))).toBeUndefined();
 		expect(scheduleRetry(policy, 1, fauxAssistantMessage("", { stopReason: "aborted" }))).toBeUndefined();
 		expect(scheduleRetry({ ...policy, enabled: false }, 1, errorMessage("terminated"))).toBeUndefined();

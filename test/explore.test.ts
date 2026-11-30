@@ -271,6 +271,18 @@ describe("explore runs", () => {
 		assert.equal(failed.error, true);
 		assert.match(failed.text, /The explorer failed: invalid request: bad schema/);
 
+		// A gateway without a usable account fails at once: the explorer's retries (enabled, 3) would
+		// take the next response and wait out the slow tier, ~15 minutes (2026-11-29).
+		const disabled = '503 {"type":"error","error":{"type":"api_error","message":"All Claude Code accounts are disabled; enable one in the Providers tab"}}';
+		const started = Date.now();
+		respond(call("explore", { question: "Find b." }), fauxAssistantMessage("", { stopReason: "error", errorMessage: disabled }), say("the gateway has no account"));
+		await s.prompt("again");
+		const noAccount = results(s)[1]!;
+		assert.equal(noAccount.error, true);
+		assert.match(noAccount.text, /The explorer failed: 503 .*All Claude Code accounts are disabled/);
+		assert.equal(faux.getPendingResponseCount(), 0, "no retry took a response");
+		assert.ok(Date.now() - started < 1500, "no retry wait");
+
 		const env = { cwd: repo, agentDir: dir, runtime, model: "faux/faux-1" };
 		const aborted = new AbortController();
 		aborted.abort(new Error("stop"));
