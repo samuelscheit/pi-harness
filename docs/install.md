@@ -9,6 +9,71 @@ The installer reproduces the author's setup. It is not a general-purpose install
 - **A model gateway** that speaks the Anthropic Messages API, and lists models at `/v1/models` with the bearer token. The author's gateway also serves non-Claude models through the OpenAI Responses API, and passes through Anthropic server tools (web search and fetch).
 - **[T3 Code](https://github.com/pingdotgg/t3code) (Nightly)**, optional. It is the front end the harness is built around: delegation, threads, scheduled tasks. Pi's terminal UI works as well, without those features.
 
+## New machine, step by step
+
+The installer covers the harness itself. Everything around it is set up by hand, in this order.
+
+1. **Base tools.** Install the Xcode command line tools and Homebrew, then:
+
+   ```sh
+   brew install git gh ripgrep fd jq poppler gnu-sed ast-grep
+   gh auth login
+   ```
+
+   `poppler` provides `pdftotext` for `web_fetch` on PDFs (`PDFTOTEXT_BIN` overrides the path). `gnu-sed` is there for the shell PATH in step 3.
+
+2. **Node.js 24 or later and Bun.** Install Node with nvm (`nvm install 26`) and Bun (`curl -fsSL https://bun.sh/install | bash`). The installer bakes the Node path into the patch-t3 LaunchAgent and the post-commit hook, so re-run it after switching Node versions.
+
+3. **Shell environment** (`~/.zshrc`):
+
+   ```sh
+   export ANTHROPIC_BASE_URL=https://your-gateway.example
+   export ANTHROPIC_AUTH_TOKEN=…
+   export PATH="$HOME/.local/bin:$PATH"                          # agy, t3, tool
+   export PATH="/opt/homebrew/opt/gnu-sed/libexec/gnubin:$PATH"  # GNU sed for agents
+   ```
+
+   Agents run commands in a non-interactive `/bin/bash` that inherits T3 Code's environment, and T3 reads it once at launch. **Quit and reopen T3 after every change here**, or agents keep the old PATH (for example BSD `sed`, where `sed -i 's/…/'` fails with "extra characters at the end of p command").
+
+4. **Apps.** Install [T3 Code](https://github.com/pingdotgg/t3code) Nightly into `/Applications/T3 Code (Nightly).app` (the patch LaunchAgent expects exactly this path). For Gemini models as delegates, install Antigravity and its `agy` CLI into `~/.local/bin/agy`, and open the Antigravity provider once in T3, so that `~/.t3/userdata/providers/antigravity/*` exists before the installer registers the plugin there.
+
+5. **Browser CLI `fabric`** (optional, for `persistent-browser` and web pages that need a real browser): link the CLI from its repository onto the PATH, e.g. `ln -s <browser repo>/apps/cli/src/cli.ts ~/.bun/bin/fabric`. `FABRIC_BIN` and `FABRIC_ENDPOINT` (default `http://127.0.0.1:9222`) override the defaults.
+
+6. **Clone and install the harness**, on a branch (deploys follow the current branch):
+
+   ```sh
+   git clone https://github.com/samuelscheit/pi-harness.git && cd pi-harness
+   node scripts/install.mjs
+   ```
+
+   See [What it does](#what-it-does) below.
+
+7. **Skills** live in `~/.agents/skills` and are installed with the [skills CLI](https://github.com/vercel-labs/skills), which records each source in `~/.agents/.skill-lock.json`. Re-add each source: `npx skills add mattpocock/skills`, and the same for `addyosmani/agent-skills`, `firecrawl/skills`, `emilkowalski/skills`, `jakubkrehel/skills`, `dickwu/apple-design-skill`, `dmmulroy/anti-slop` and `caldoai/skills`. Then delete the skills you do not use. Or copy `~/.agents` from the old machine as a whole.
+
+8. **Nightly dreaming.** In T3, create a scheduled task in the harness project: daily at 03:00, prompt `Read scripts/dream/task.md and follow it.` The prompt lives in [scripts/dream/task.md](../scripts/dream/task.md), so changing it is a commit. See [self-improvement.md](self-improvement.md).
+
+9. **SSH and deploy targets.** Copy `~/.ssh/config` and its keys. The `deployment` skill expects the deploy host's alias from that config.
+
+10. **State worth carrying over** (optional): `~/.pi/agent/sessions` (the history that metrics, experiments and dreaming read), and the repository's git-ignored `.agents/dreams` (the dreaming ledger and read position; without it the first run reads every session again). `~/.pi/agent/metrics.db` is an index over the session files and is rebuilt from them.
+
+### Checking the setup
+
+```sh
+pi --version                                                  # the harness build
+readlink ~/.pi/agent/harness/current                          # latest commit's release
+launchctl print gui/$(id -u)/com.pi-harness.patch-t3 | head -3
+tail ~/.pi/agent/logs/patch-t3.log                            # patches applied
+ls -l ~/.local/bin/tool                                       # → harness/current/agy/bin/tool.ts
+npm test                                                      # the harness suite
+```
+
+Then, in T3, start a Pi thread and check that:
+
+- in bash, `type sed` shows GNU sed and `tool --help` lists the tools,
+- `ask_user` shows a question card,
+- `delegate_task` starts a child,
+- the dashboard opens at `http://localhost:4317` (Pi starts it, no LaunchAgent needed).
+
 ## Running it
 
 ```sh

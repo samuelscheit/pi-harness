@@ -19,7 +19,7 @@ The tool's guidance tells the agent to use it when the user corrects it or repea
 
 ## Dreaming
 
-[`scripts/dream`](../scripts/dream/run.ts) runs nightly at 03:00 as a T3 Code scheduled task:
+[`scripts/dream`](../scripts/dream/run.ts) runs nightly at 03:00 as a T3 Code scheduled task whose prompt is [`scripts/dream/task.md`](../scripts/dream/task.md) (setup: [install.md](install.md#new-machine-step-by-step)):
 
 ```sh
 node scripts/dream/run.ts [--dry-run] [--since <ISO date>]
