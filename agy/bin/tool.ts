@@ -52,7 +52,7 @@ const READ: CliTool = {
 
 const EDIT: CliTool = {
 	name: "edit",
-	description: `Apply SEARCH/REPLACE blocks for several files from stdin, atomically: \`tool edit - <<'EOF'\`.\n\n${EDIT_BLOCKS_HELP}`,
+	description: `Apply SEARCH/REPLACE blocks for several files from stdin, per-file atomically: \`tool edit - <<'EOF'\`.\n\n${EDIT_BLOCKS_HELP}`,
 	parameters: { type: "object", properties: {} },
 	run: async () => text("use `tool edit -` with the blocks on stdin", true),
 };

@@ -82,7 +82,7 @@ Why: tool calls in one response run in parallel, so dependent steps cost one mod
 
 ### `tool edit -`
 
-[`edit-blocks.ts`](../extensions/bash/edit-blocks.ts) accepts SEARCH/REPLACE blocks (aider's format) for several files on stdin, checks every block with Pi's own matching before writing any file, then applies each file as one `edit` call. That way pi-lens checks it and the metrics count it.
+[`edit-blocks.ts`](../extensions/bash/edit-blocks.ts) accepts SEARCH/REPLACE blocks (aider's format) for several files on stdin, validates each file atomically with tolerant matching (`edit-match.ts`), applies every valid file as one `edit` call, and leaves only failing files unchanged with nearest-match diagnostics. That way pi-lens checks it and the metrics count it.
 
 ```sh
 tool edit - <<'EOF' && npm test

@@ -9,6 +9,7 @@ import { beforeEach, describe, test } from "node:test";
 import { createEditTool } from "@earendil-works/pi-coding-agent";
 import { execFileSync } from "node:child_process";
 import { conflictLines, EditBlocksError, editOf, parseEditBlocks, pathOf, runEditBlocks } from "../extensions/bash/edit-blocks.ts";
+import { applyEditBlocks } from "../agy/edit-runtime.ts";
 
 const block = (search: string, replace: string) => `<<<<<<< SEARCH\n${search}\n=======\n${replace}\n>>>>>>> REPLACE`;
 const hunk = (ours: string, theirs: string, sha = "1a2b3c4 (fix land)") => `<<<<<<< HEAD\n${ours}\n=======\n${theirs}\n>>>>>>> ${sha}`;
@@ -195,15 +196,99 @@ describe("runEditBlocks", () => {
 		assert.equal(readFileSync(file("a.ts"), "utf8"), "const a = 1;\nconst b = 2;\n");
 	});
 
-	test("one block not matching changes no file and names every failing one", async () => {
+	test("per-file atomic: valid files are applied, failing files stay unchanged and every failing file is named", async () => {
 		const stdin = ["a.ts", block("const a = 1;", "const a = 10;"), "b.ts", block("nope", "y"), "missing.ts", block("a", "b")].join("\n");
 		const response = await runEditBlocks(ctx(), stdin, dir, signal);
 		assert.equal(response.code, 1);
-		assert.match(response.stderr, /^tool edit: nothing changed, 2 of 3 files do not match:\n.*b\.ts: .*\n.*missing\.ts: Could not edit file/);
+		assert.match(response.stdout, /Successfully replaced 1 block\(s\) in .*a\.ts/);
+		assert.match(response.stderr, /^tool edit: applied 1 of 3 files \(.*a\.ts\); 2 failed \(unchanged\) — retry only the failed file\(s\):\n.*b\.ts: .*\n.*missing\.ts: Could not edit file/);
 		assert.match(response.stderr, /missing\.ts: .*\(no such file: a path line holds only the file's path, relative to the shell's current directory or the repository root\)\n$/);
 		assert.doesNotMatch(response.stderr, /b\.ts: [^\n]*no such file/, "an existing file that does not match gets no path hint");
-		assert.equal(readFileSync(file("a.ts"), "utf8"), "const a = 1;\nconst b = 2;\n");
+		assert.equal(readFileSync(file("a.ts"), "utf8"), "const a = 10;\nconst b = 2;\n", "valid file was applied");
+		assert.equal(readFileSync(file("b.ts"), "utf8"), "export const x = 'x';\r\n", "failing file stayed unchanged");
+		assert.deepEqual(calls, [`edit ${file("a.ts")}`]);
+	});
+
+	test("within-file atomic: if one of two blocks in a file fails, that file stays untouched and all failing blocks are reported", async () => {
+		writeFileSync(
+			file("aspic.lf"),
+			[
+				"-- header comment",
+				"-- rule explanation",
+				"rule_a(X) :- body_a(X).",
+				"rule_b(X) :- body_b(X).",
+				"rule_c(X) :- body_c(X).",
+			].join("\n") + "\n",
+		);
+		const stdin = [
+			"aspic.lf",
+			block("rule_a(X) :- body_a(X).", "rule_a(X) :- body_a_new(X)."),
+			block("%% rule explanation\nrule_a(X) :- body_a(X).", "updated"),
+			block("rule_c(X) :- body_c_typo(X).", "rule_c(X) :- body_c_new(X)."),
+		].join("\n");
+		const response = await runEditBlocks(ctx(), stdin, dir, signal);
+		assert.equal(response.code, 1);
+		assert.match(response.stderr, /nothing changed, 1 of 1 files do not match/);
+		// Both edits[1] and edits[2] reported in the same turn, with nearest-match diagnostics!
+		assert.match(response.stderr, /Could not find edits\[1\]/);
+		assert.match(response.stderr, /closest match at lines 2-3/);
+		assert.match(response.stderr, /2 \| file:\s+-- rule explanation/);
+		assert.match(response.stderr, /\| search: %% rule explanation/);
+		assert.match(response.stderr, /Could not find edits\[2\]/);
+		assert.match(response.stderr, /closest match at line 5/);
+		assert.match(response.stderr, /5 \| file:\s+rule_c\(X\) :- body_c\(X\)\./);
+		// File was untouched because edits[1] & edits[2] failed.
+		assert.match(readFileSync(file("aspic.lf"), "utf8"), /rule_a\(X\) :- body_a\(X\)\./);
 		assert.deepEqual(calls, []);
+	});
+
+	test("tolerant matching: indentation mismatch is matched uniquely and replacement indentation is adjusted", async () => {
+		writeFileSync(
+			file("indent.ts"),
+			[
+				"function outer() {",
+				"    if (ok) {",
+				"        const x = 1;",
+				"        return x + 1;",
+				"    }",
+				"}",
+			].join("\n") + "\n",
+		);
+		// SEARCH has 2-space indent instead of 8-space indent.
+		const stdin = [
+			"indent.ts",
+			block("  const x = 1;\n  return x + 1;", "  const x = 2;\n  if (x > 0) {\n    return x + 2;\n  }"),
+		].join("\n");
+		const response = await runEditBlocks(ctx(), stdin, dir, signal);
+		assert.equal(response.code, 0, response.stderr);
+		assert.equal(
+			readFileSync(file("indent.ts"), "utf8"),
+			[
+				"function outer() {",
+				"    if (ok) {",
+				"        const x = 2;",
+				"        if (x > 0) {",
+				"          return x + 2;",
+				"        }",
+				"    }",
+				"}",
+			].join("\n") + "\n",
+		);
+	});
+
+	test("tolerant matching: indent-tolerant match works even when trimmed line is a substring of another line", async () => {
+		writeFileSync(file("sub.ts"), "foo()\n  bar(foo())\n");
+		const response = await runEditBlocks(ctx(), ["sub.ts", block("  foo()", "  baz()")].join("\n"), dir, signal);
+		assert.equal(response.code, 0, response.stderr);
+		assert.equal(readFileSync(file("sub.ts"), "utf8"), "baz()\n  bar(foo())\n");
+	});
+
+	test("tolerant matching: ambiguous indent-tolerant match is refused with line numbers", async () => {
+		writeFileSync(file("dup.ts"), "  const x = 1;\n    const x = 1;\n");
+		const response = await runEditBlocks(ctx(), ["dup.ts", block("const x = 1;", "const x = 2;")].join("\n"), dir, signal);
+		assert.equal(response.code, 1);
+		assert.match(response.stderr, /Found 2 occurrences .* at lines 1, 2/);
+		assert.equal(readFileSync(file("dup.ts"), "utf8"), "  const x = 1;\n    const x = 1;\n");
 	});
 
 	test("an empty REPLACE deletes whole lines with their line breaks; one empty line leaves a blank line", async () => {
@@ -327,5 +412,42 @@ describe("runEditBlocks", () => {
 		assert.match(response.stdout, /a\.ts/);
 		assert.match(response.stderr, new RegExp(`b\\.ts: .*\\nchanged: ${file("a.ts").replace(/[.]/g, "\\.")}; not attempted: none\\n$`));
 		assert.equal(readFileSync(file("a.ts"), "utf8"), "const a = 10;\nconst b = 2;\n");
+	});
+});
+
+describe("applyEditBlocks (agy/edit-runtime)", () => {
+	let dir: string;
+	const file = (name: string) => join(dir, name);
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), "agy-edit-blocks-"));
+	});
+
+	test("applies fuzzy Unicode-dash/smart-quote edits, BOM+CRLF preservation, and simultaneous multi-block edits without crashing", async () => {
+		// File has BOM, CRLF, em-dash, and smart quotes.
+		writeFileSync(file("u.txt"), "\uFEFFconst msg = \u201Chello \u2014 world\u201D;\r\nconst a = 1;\r\nconst b = 2;\r\n");
+		// SEARCH uses ASCII quotes & hyphen; also swap a=1 -> b=2 and b=2 -> a=1 simultaneously.
+		const input = [
+			"u.txt",
+			block('const msg = "hello - world";', 'const msg = "hi";'),
+			block("const a = 1;", "const b = 2;"),
+			block("const b = 2;", "const a = 1;"),
+		].join("\n");
+		const res = await applyEditBlocks(input, { cwd: dir });
+		assert.equal(res.code, 0, res.stderr);
+		assert.deepEqual(res.changed, [file("u.txt")]);
+		assert.equal(readFileSync(file("u.txt"), "utf8"), '\uFEFFconst msg = "hi";\r\nconst b = 2;\r\nconst a = 1;\r\n');
+	});
+
+	test("per-file atomic: applies valid files, leaves failing files unchanged, returns changed list and nearest-match diagnostics", async () => {
+		writeFileSync(file("ok.ts"), "export const a = 1;\n");
+		writeFileSync(file("bad.ts"), "export const b = 2;\n");
+		const input = ["ok.ts", block("const a = 1;", "const a = 99;"), "bad.ts", block("const b = 200;", "const b = 300;")].join("\n");
+		const res = await applyEditBlocks(input, { cwd: dir });
+		assert.equal(res.code, 1);
+		assert.deepEqual(res.changed, [file("ok.ts")]);
+		assert.equal(readFileSync(file("ok.ts"), "utf8"), "export const a = 99;\n");
+		assert.equal(readFileSync(file("bad.ts"), "utf8"), "export const b = 2;\n");
+		assert.match(res.stderr, /applied 1 of 2 files/);
+		assert.match(res.stderr, /closest match at line 1/);
 	});
 });

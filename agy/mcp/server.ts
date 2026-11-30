@@ -223,7 +223,7 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 		},
 		{
 			name: "edit_blocks",
-			description: `Apply atomic multi-file SEARCH/REPLACE blocks checked with Pi's matcher before writing any file (and tracked for own-writes commit safety).\n\n${EDIT_BLOCKS_HELP}`,
+			description: `Apply per-file atomic multi-file SEARCH/REPLACE blocks (valid files are applied; failing files stay unchanged with nearest-match diagnostics, tracked for own-writes commit safety).\n\n${EDIT_BLOCKS_HELP}`,
 			inputSchema: {
 				type: "object",
 				properties: {
