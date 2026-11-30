@@ -16,7 +16,7 @@ export interface Pool<T extends Member> {
 	waiting: (() => void)[];
 }
 
-export const poolKey = (sessionId: string, cwd: string) => `${sessionId}\0${cwd}`;
+export const poolKey = (sessionId: string, cwd: string, target?: string) => (target ? `${sessionId}\0${cwd}\0${target}` : `${sessionId}\0${cwd}`);
 
 /** The pool of `key` in `pools`, created empty. */
 export const poolOf = <T extends Member>(pools: Map<string, Pool<T>>, key: string): Pool<T> => pools.get(key) ?? pools.set(key, { members: [], waiting: [] }).get(key)!;

@@ -176,7 +176,7 @@ const textOf = (message: { content: unknown }) =>
 
 /** Ask an explorer of the calling session one question; resolves with its report, its session id and whether this call links it. */
 export async function ask(sessionId: string, env: ExplorerEnv, question: string, signal?: AbortSignal): Promise<{ report: Report; sessionId: string; link: boolean; turns: number }> {
-	const pool = poolOf(pools, poolKey(sessionId, env.cwd));
+	const pool = poolOf(pools, poolKey(sessionId, env.cwd, env.model));
 	const explorer = await acquire(pool, () => newExplorer(pool, env), signal);
 	explorer.report = undefined;
 	explorer.changed = new Set();

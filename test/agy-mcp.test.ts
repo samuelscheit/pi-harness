@@ -257,7 +257,7 @@ describe("explore over MCP", () => {
 			assert.equal(await ask(11, "Where is cost?"), "cost() is in src/b.ts:1.\n\nsrc/b.ts:1-3 (definition)\n```\nexport function cost() {\n\treturn 1;\n}\n```");
 			const [start] = t3.named("delegate_task");
 			assert.equal(start!.args.title, "explore: Where is cost?");
-			assert.deepEqual(start!.args.target, { providerInstanceId: "pi", model: "anthropic/claude-haiku-5-5", options: { thinking: "low" } });
+			assert.deepEqual(start!.args.target, { providerInstanceId: "antigravity", model: "gemini-4-hydrogen", options: { thought_level: "low" } });
 			assert.equal(await ask(12, "What does it return?"), "It returns 1.");
 			assert.equal(t3.named("delegate_task").length, 1, "the idle explorer is reused");
 			assert.equal(t3.named("t3_thread_send")[0]!.args.threadId, "thread-1");

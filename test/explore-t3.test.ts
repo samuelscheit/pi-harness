@@ -141,4 +141,21 @@ describe("explore in t3", () => {
 		const ctx = { ...context(() => assert.fail("no t3 call")), tools: [{ name: "read" }] };
 		await assert.rejects(run(tool, ctx, "q"), /no in-process explorer inside t3/);
 	});
+
+	test("routes by caller model and supports per-call model override with separate pools", async () => {
+		const t3 = fakeT3([
+			{ result: { answer: "from openai route", ranges: "" } },
+			{ result: { answer: "from agy override", ranges: "" } },
+		]);
+		const tool = exploreTool();
+		const ctx = { ...context(t3.executeTool), model: { provider: "openai", id: "gpt-5.4" } };
+		const first = await tool.execute("call-1", { question: "q1" }, undefined, undefined, ctx);
+		assert.equal(first.content[0]!.text, "from openai route");
+		const second = await tool.execute("call-2", { question: "q2", model: "antigravity/gemini-4-hydrogen" }, undefined, undefined, ctx);
+		assert.equal(second.content[0]!.text, "from agy override");
+		const starts = t3.named("delegate_task");
+		assert.equal(starts.length, 2, "different model targets use separate pool entries");
+		assert.deepEqual(starts[0]!.args.target, { providerInstanceId: "pi", model: "gateway/gpt-6-luna", options: { thinking: "low" } });
+		assert.deepEqual(starts[1]!.args.target, { providerInstanceId: "antigravity", model: "gemini-4-hydrogen", options: { thought_level: "low" } });
+	});
 });

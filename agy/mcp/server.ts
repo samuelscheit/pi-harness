@@ -40,7 +40,7 @@ import { mcpT3, queueToThread, T3Mcp } from "../t3-mcp.ts";
 import { detachLongCalls } from "./detach.ts";
 import { isEntry } from "../entry.ts";
 import { agyArms, withheldTools } from "../experiments.ts";
-import { agyConversationId, CONVERSATION_ARG, CONVERSATION_TOOLS, HARNESS_MCP_SERVER, pluginDataDir, sharedConversationId, underT3 } from "../state.ts";
+import { agyConversationId, CONVERSATION_ARG, CONVERSATION_TOOLS, HARNESS_MCP_SERVER, pluginDataDir, readAgySessionRecords, sharedConversationId, underT3 } from "../state.ts";
 import { type McpCallResult, type McpServerConfig, type McpToolDefinition, serveStdio } from "./protocol.ts";
 
 const WORKFLOW_API = readFileSync(new URL("../../extensions/workflow/api.d.ts", import.meta.url), "utf8").split("// ---\n")[1]?.trim() ?? "";
@@ -417,8 +417,20 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 			const budget = typeof args.budget_tokens === "number" ? Math.min(60_000, Math.max(500, Math.round(args.budget_tokens))) : DEFAULT_BUDGET;
 			// As in Pi: inside t3 a t3 child thread the user can watch, else an in-process session.
 			const t3 = t3Mcp();
+			const callerModel = readAgySessionRecords(dataDir).get(convId)?.modelName;
+			const modelOverride = typeof args.model === "string" ? args.model.trim() || undefined : undefined;
 			const { report, turns } = await askExplorer(
-				{ sessionId: convId, cwd, agentDir, depth: 0, t3: t3 && mcpT3(t3), options: { modelRuntime: getRuntime, ...(options.exploreModel ? { model: options.exploreModel } : {}) } },
+				{
+					sessionId: convId,
+					cwd,
+					agentDir,
+					depth: 0,
+					t3: t3 && mcpT3(t3),
+					harness: "agy",
+					...(callerModel ? { callerModel } : {}),
+					...(modelOverride ? { modelOverride } : {}),
+					options: { modelRuntime: getRuntime, ...(options.exploreModel ? { model: options.exploreModel } : {}) },
+				},
 				exploreQuestion(question, paths),
 			);
 			// No dedupe of earlier ranges: the server cannot see when Antigravity compacts the conversation.

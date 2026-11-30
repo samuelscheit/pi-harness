@@ -23,6 +23,7 @@ import { canonical } from "../lib/workspace.ts";
 import { type DelegationSpec, type DelegationState, delegationMessage, delegationsDir, readSpec, readState, removeDelegation, touchSpec, writeSpec } from "../workflow/delegation.ts";
 import { type T3, T3Child } from "../workflow/t3.ts";
 import { EXPLORER_MODEL, EXPLORER_TOOLS, MAX_TURNS, type Report, reportArguments, systemPrompt } from "./explorer.ts";
+import { targetKey } from "./model.ts";
 import { acquire, type Pool, poolKey, poolOf, release, remove, takePools } from "./pool.ts";
 import { parseRangeLines } from "./ranges.ts";
 
@@ -63,6 +64,8 @@ export interface T3ExplorerEnv {
 	/** Whether the explorer gets `explore` of its own. */
 	nested: boolean;
 	model?: string;
+	providerInstanceId?: string;
+	t3Options?: Record<string, unknown>;
 	stateWaitMs?: number;
 }
 
@@ -98,7 +101,10 @@ async function finalState(dir: string, id: string, n: number, waitMs: number, si
 /** Ask a t3 explorer of the calling session one question; resolves like explorer.ts `ask`, `turns` counting the thread's runs. */
 export async function askT3(sessionId: string, env: T3ExplorerEnv, question: string, signal: AbortSignal = new AbortController().signal): Promise<{ report: Report; sessionId: string; explorer: string; link: boolean; turns: number }> {
 	const dir = delegationsDir(env.agentDir);
-	const pool = poolOf(pools, poolKey(sessionId, env.cwd));
+	const providerInstanceId = env.providerInstanceId ?? "pi";
+	const model = env.model ?? EXPLORER_MODEL;
+	const t3Options = env.t3Options ?? { thinking: "low" };
+	const pool = poolOf(pools, poolKey(sessionId, env.cwd, targetKey({ providerInstanceId, model })));
 	const explorer = await acquire(pool, () => newExplorer(sessionId, env), signal);
 	let usable = true;
 	const cancel = () => explorer.child?.cancel("the explore call was aborted");
@@ -111,7 +117,7 @@ export async function askT3(sessionId: string, env: T3ExplorerEnv, question: str
 			// The child reads its spec on every run; the sweep of day-old files may have taken it.
 			if (readSpec(dir, explorer.spec.id)) touchSpec(dir, explorer.spec.id);
 			else writeSpec(dir, explorer.spec);
-			explorer.child ??= new T3Child(env.t3, { title: `explore: ${headline(question).slice(0, 60)}`, role: "research", target: { providerInstanceId: "pi", model: env.model ?? EXPLORER_MODEL, options: { thinking: "low" } } });
+			explorer.child ??= new T3Child(env.t3, { title: `explore: ${headline(question).slice(0, 60)}`, role: "research", target: { providerInstanceId, model, options: t3Options } });
 			await explorer.child.run(delegationMessage(explorer.spec, n, message), `${explorer.spec.id}-run-${n}`, signal, () => undefined);
 			const done = await finalState(dir, explorer.spec.id, n, env.stateWaitMs ?? STATE_WAIT_MS, signal);
 			signal.throwIfAborted();

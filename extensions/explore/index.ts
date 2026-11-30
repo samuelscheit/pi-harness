@@ -22,6 +22,7 @@ import { shellEffect } from "../metrics/shell.ts";
 import { delegationsDir, parseMarker, readSpec } from "../workflow/delegation.ts";
 import { contextT3, type T3 } from "../workflow/t3.ts";
 import { ask, disposeExplorers, EXPLORER_MODEL, type Report } from "./explorer.ts";
+import { type ExploreHarness, resolveExplorerTarget } from "./model.ts";
 import { renderSelection, type Selection, type Shown, selectRanges } from "./ranges.ts";
 import { askT3, disposeT3Explorers } from "./t3-explorer.ts";
 
@@ -43,6 +44,7 @@ export const EXPLORE_PARAMETERS = Type.Object({
 	question: Type.String({ description: "One specific question, with what you need it for (e.g. 'Where is the session's cost computed and which callers pass it to the UI? I need to add a currency field.')." }),
 	paths: Type.Optional(Type.Array(Type.String(), { description: "Files or directories to start from, if you know them." })),
 	budget_tokens: Type.Optional(Type.Integer({ minimum: 500, maximum: 60_000, description: `Most tokens of code ranges to return, default ${DEFAULT_BUDGET}.` })),
+	model: Type.Optional(Type.String({ description: "Optional model override for this explorer call (e.g. 'anthropic/claude-haiku-5-5', 'antigravity/gemini-4-hydrogen', 'gateway/gpt-6-luna')." })),
 });
 
 export const exploreQuestion = (question: string, paths?: readonly string[]) => (paths?.length ? `${question}\n\nStart from: ${paths.join(", ")}` : question);
@@ -93,15 +95,43 @@ export interface ExplorerCall {
 	options: ExploreOptions;
 	/** The in-process explorer's session is stored next to the caller's, when it has one. */
 	session?: { sessionDir: string; parentSessionFile: string };
+	/** Active harness (`pi` or `agy`) used for default explorer model selection. */
+	harness?: ExploreHarness;
+	/** Calling session's model (e.g. `anthropic/claude-opus-5-5`, `openai/gpt-5.4`, `gemini-4-neon`). */
+	callerModel?: string;
+	/** Per-call model override from the `explore` tool's `model` parameter. */
+	modelOverride?: string;
 }
 
 /** Ask one question of the caller's explorer: a t3 child thread inside t3, an in-process session elsewhere. Pi's tool and agy's MCP server both call this. */
 export async function askExplorer(call: ExplorerCall, question: string, signal?: AbortSignal): Promise<{ report: Report; sessionId: string; explorer: string; link: boolean; turns: number }> {
 	const { sessionId, cwd, agentDir, depth, options } = call;
 	const nestedAllowed = depth + 1 < MAX_DEPTH;
-	if (call.t3) return askT3(sessionId, { t3: call.t3, cwd, agentDir, depth, nested: nestedAllowed, ...(options.model ? { model: options.model } : {}) }, question, signal);
+	const target = resolveExplorerTarget({
+		harness: call.harness,
+		callerModel: call.callerModel,
+		overrideModel: call.modelOverride ?? options.model,
+	});
+	if (call.t3) {
+		return askT3(
+			sessionId,
+			{
+				t3: call.t3,
+				cwd,
+				agentDir,
+				depth,
+				nested: nestedAllowed,
+				model: target.model,
+				providerInstanceId: target.providerInstanceId,
+				t3Options: target.t3Options,
+			},
+			question,
+			signal,
+		);
+	}
 	const runtime = await (options.modelRuntime ?? defaultRuntime)();
 	signal?.throwIfAborted();
+	const inProcessModel = target.providerInstanceId === "pi" ? target.model : EXPLORER_MODEL;
 	const nested = nestedAllowed ? (child: ExtensionAPI) => explore(child, { ...options, agentDir, depth: depth + 1 }) : undefined;
 	const result = await ask(
 		sessionId,
@@ -109,7 +139,7 @@ export async function askExplorer(call: ExplorerCall, question: string, signal?:
 			cwd,
 			agentDir,
 			runtime,
-			model: options.model ?? EXPLORER_MODEL,
+			model: inProcessModel,
 			...(options.maxTurns ? { maxTurns: options.maxTurns } : {}),
 			...(nested ? { nested } : {}),
 			...(call.session ?? {}),
@@ -185,6 +215,7 @@ export default function explore(pi: ExtensionAPI, options: ExploreOptions = {}) 
 		async execute(_callId, params, signal, _onUpdate, ctx) {
 			const session = ctx.sessionManager;
 			const parentSessionFile = session.getSessionFile();
+			const callerModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
 			const asked = await askExplorer(
 				{
 					sessionId: session.getSessionId(),
@@ -193,6 +224,9 @@ export default function explore(pi: ExtensionAPI, options: ExploreOptions = {}) 
 					depth: depthOf(ctx),
 					t3: contextT3(ctx, agentDir),
 					options,
+					harness: "pi",
+					...(callerModel ? { callerModel } : {}),
+					...(params.model?.trim() ? { modelOverride: params.model.trim() } : {}),
 					...(parentSessionFile ? { session: { sessionDir: session.getSessionDir(), parentSessionFile } } : {}),
 				},
 				exploreQuestion(params.question, params.paths),
