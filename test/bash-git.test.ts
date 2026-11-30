@@ -157,7 +157,9 @@ describe("workDirs", () => {
 
 	test("after a `cd` that cannot be resolved, only absolute targets count", () => {
 		assert.deepEqual(workDirs('cd "$X" && git -C rel status && git -C /abs status && cd sub && cd /back && cd on', "/w"), ["/w", "/abs", "/back", "/back/on"]);
-		assert.deepEqual(workDirs("cd && git -C $D status", "/w"), ["/w"]);
+		// `cd` alone goes home, as in bash; `-C $D` stays unknown.
+		assert.deepEqual(workDirs("cd && git -C $D status", "/w"), ["/w", homedir()]);
+		assert.deepEqual(workDirs("cd - && git -C rel status", "/w"), ["/w"]);
 	});
 });
 
