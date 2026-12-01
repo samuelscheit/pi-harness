@@ -17,9 +17,9 @@
 // pipefail any failing command fails the pipeline, so a filter at its end (even `grep`) can only
 // add a condition, never hide a failure.
 
-import { forEachChild, parse, type Pipeline, type Statement, type SyntaxNode } from "../../vendor/pi-lens/node_modules/unbash/dist/parser.js";
+import { forEachChild, type Pipeline, type Statement, type SyntaxNode } from "../../vendor/pi-lens/node_modules/unbash/dist/parser.js";
 import { clip } from "../background/jobs.ts";
-import { gitCommand, type RunCommand, refusalText, scriptOf, unwrap } from "./commands.ts";
+import { gitCommand, parseBash, type RunCommand, refusalText, scriptOf, unwrap } from "./commands.ts";
 
 /** Commands whose exit status is their own, not that of what they read. */
 const FILTERS = new Set([
@@ -177,7 +177,7 @@ export function gatedPublishes(source: string): { pipelines: string[]; commands:
 					// `eval` runs in this shell; `bash -c` starts a new one with only the options it is given.
 					const inner = command.name === "eval" ? options : { pipefail: false, errexit: false };
 					if (command.name !== "eval") applyOptions(command.args, inner);
-					walk(parse(script), gates, inner, script);
+					walk(parseBash(script), gates, inner, script);
 				}
 				return;
 			}
@@ -186,7 +186,7 @@ export function gatedPublishes(source: string): { pipelines: string[]; commands:
 		}
 	};
 
-	walk(parse(source), [], { pipefail: false, errexit: false }, source);
+	walk(parseBash(source), [], { pipefail: false, errexit: false }, source);
 	return { pipelines: [...pipelines], commands: [...commands], publish: [...publish] };
 }
 

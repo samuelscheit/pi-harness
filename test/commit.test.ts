@@ -9,7 +9,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
-import { changeEnds, changeStarts, commitRefusal, dropSessionFiles, fileBlob, sessionFiles } from "../extensions/bash/commit.ts";
+import { captureWorktreeBaseline, changeEnds, changeStarts, commitRefusal, dropSessionFiles, fileBlob, recordWorktreeChanges, sessionFiles } from "../extensions/bash/commit.ts";
 
 let repo: string;
 let session: string;
@@ -210,5 +210,48 @@ describe("the refusal", () => {
 		const text = refusal("git add -A && git commit -m x")!;
 		assert.equal(text.match(/^- `f\d+\.ts`/gm)?.length, 20);
 		assert.match(text, /^- … and 5 more$/m);
+	});
+});
+
+describe("worktree baseline own-writes tracking for saved workflows", () => {
+	test("records clean workflow edits and new files while never whitewashing pre-existing foreign edits", () => {
+		// Pre-existing state before workflow runs:
+		// - a.ts: clean against HEAD
+		// - b.ts: pre-existing foreign edit (workflow will also touch it)
+		// - sub/c.ts: pre-existing foreign edit (workflow will NOT touch it)
+		// - own-prev.ts: cleanly created by this session earlier, then updated by workflow
+		// - hijacked.ts: cleanly created by this session earlier, then modified by foreign agent, then touched by workflow
+		other("b.ts", "foreign-before\n");
+		other("sub/c.ts", "foreign-untouched\n");
+		own("own-prev.ts", "mine-v1\n");
+		own("hijacked.ts", "mine-v1\n");
+		other("hijacked.ts", "foreign-in-between\n");
+
+		const baseline = captureWorktreeBaseline(files(), repo);
+		assert.ok(baseline);
+
+		// Simulate saved workflow changing files directly (e.g. via shell codemod).
+		writeFileSync(join(repo, "a.ts"), "codemod-a\n");
+		writeFileSync(join(repo, "new-wf.ts"), "codemod-new\n");
+		writeFileSync(join(repo, "own-prev.ts"), "mine-v2\n");
+		writeFileSync(join(repo, "b.ts"), "foreign-before\ncodemod-b\n");
+		writeFileSync(join(repo, "hijacked.ts"), "foreign-in-between\ncodemod-h\n");
+
+		const res = recordWorktreeChanges(files(), baseline);
+		assert.equal(res.recorded.length, 3);
+		assert.equal(res.foreign.length, 2);
+
+		// Clean workflow edits and previously owned edits are allowed to commit.
+		assert.equal(refusal("git commit --only a.ts -m x"), undefined);
+		assert.equal(refusal("git add new-wf.ts own-prev.ts && git commit -m x"), undefined);
+
+		// Pre-existing foreign edits MUST remain blocked (even when the workflow also edited them!).
+		assert.deepEqual(refused("git commit --only b.ts -m x"), ["b.ts: had uncommitted changes before your first edit"]);
+		assert.deepEqual(refused("git commit --only sub/c.ts -m x"), ["sub/c.ts: not changed by your edit or write tools in this session"]);
+		assert.deepEqual(refused("git add hijacked.ts && git commit -m x"), ["hijacked.ts: changed by someone else between your edits"]);
+
+		// A later foreign edit after the workflow ended is still caught.
+		other("a.ts", "foreign-after\n");
+		assert.deepEqual(refused("git commit --only a.ts -m x"), ["a.ts: changed since your last edit (by another agent or a command)"]);
 	});
 });

@@ -16,9 +16,11 @@ import { fakeT3 } from "./fixtures/fake-t3.ts";
 import { hashArm } from "../extensions/lib/experiments.ts";
 import { detachLongCalls } from "../agy/mcp/detach.ts";
 import { handleJsonRpc } from "../agy/mcp/protocol.ts";
-import { createHarnessMcpConfig } from "../agy/mcp/server.ts";
+import { handleHookEvent } from "../agy/hooks/dispatch.ts";
+import { createHarnessMcpConfig, resolveLocalToolName } from "../agy/mcp/server.ts";
 import { loadOwnWrites } from "../agy/state.ts";
 import { delegationsDir, readState, writeSpec } from "../extensions/workflow/delegation.ts";
+import { clampWaitMs, MAX_WAIT_MS } from "../extensions/workflow/run.ts";
 import { HARNESS_ROOT } from "../extensions/lib/repository.ts";
 
 let dir: string;
@@ -529,5 +531,207 @@ describe("standalone tool CLI", () => {
 		assert.match(out, /sample\.txt/);
 		assert.equal(readFileSync(target, "utf8"), "ALPHA\nbeta\n");
 		assert.ok(loadOwnWrites("cli-edit-conv", dataDir).files.has(target));
+	});
+});
+
+describe("workflow waitMs, executeTool, and saved-workflow own-writes over MCP", () => {
+	const call = (config: ReturnType<typeof createHarnessMcpConfig>, id: number, name: string, args: Record<string, unknown>) =>
+		handleJsonRpc(config, { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }) as Promise<{
+			result: { content: { text: string }[]; isError?: boolean };
+		}>;
+
+	const makeRuntime = async () => ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null });
+
+	test("clampWaitMs clamps to 0..MAX_WAIT_MS and ignores missing/non-finite values", () => {
+		assert.equal(clampWaitMs(undefined), undefined);
+		assert.equal(clampWaitMs("500"), undefined);
+		assert.equal(clampWaitMs(Number.NaN), undefined);
+		assert.equal(clampWaitMs(-100), 0);
+		assert.equal(clampWaitMs(0), 0);
+		assert.equal(clampWaitMs(250.6), 251);
+		assert.equal(clampWaitMs(999_999), MAX_WAIT_MS);
+	});
+
+	test("workflow with waitMs returns synchronously when fast and falls back to background when slow", async () => {
+		const agentDir = join(dir, "agent");
+		const runtime = await makeRuntime();
+		const delivered: string[] = [];
+		let wake: (() => void) | undefined;
+		const nextDelivery = () => new Promise<void>((resolve) => (delivered.length ? resolve() : (wake = resolve)));
+		const config = createHarnessMcpConfig({
+			cwd: repoDir,
+			dataDir,
+			agentDir,
+			harnessRoot: dir,
+			conversationId: "mcp-waitms",
+			detachAfterMs: 30,
+			modelRuntime: async () => runtime,
+			deliver: async (msg) => {
+				delivered.push(msg);
+				wake?.();
+			},
+		});
+
+		// Fast script with waitMs: 5000 finishes synchronously even though default detachAfterMs is 30 ms.
+		const fast = await call(config, 1, "workflow", {
+			code: "await shell('sleep 0.08'); return { ok: true, sum: 42 };",
+			budget: 0.1,
+			waitMs: 5000,
+		});
+		assert.ok(!fast.result.isError, fast.result.content[0]?.text);
+		assert.match(fast.result.content[0]!.text, /sum: 42/);
+		assert.doesNotMatch(fast.result.content[0]!.text, /moved to the background/);
+		assert.equal(delivered.length, 0);
+
+		// Slow script exceeding waitMs: 50 falls back seamlessly to background and delivers when done.
+		const t0 = Date.now();
+		const slow = await call(config, 2, "workflow", {
+			code: "await shell('sleep 0.35'); return 'slow-finished';",
+			budget: 0.1,
+			waitMs: 50,
+		});
+		assert.ok(Date.now() - t0 < 300, "returned background notice before slow script finished");
+		assert.ok(!slow.result.isError, slow.result.content[0]?.text);
+		assert.match(slow.result.content[0]!.text, /moved to the background \(call workflow-[0-9a-f]{8}\)/);
+
+		await nextDelivery();
+		assert.equal(delivered.length, 1);
+		assert.match(delivered[0]!, /slow-finished/);
+	});
+
+	test("makeRunEnv wires executeTool with canonical name resolution and actionable errors for external MCP tools", async () => {
+		const local = new Set(["edit_blocks", "note_improvement", "goal", "explore", "fix_loop"]);
+		assert.deepEqual(resolveLocalToolName("edit_blocks", local), { local: "edit_blocks" });
+		assert.deepEqual(resolveLocalToolName("mcp__pi-harness__edit_blocks", local), { local: "edit_blocks" });
+		assert.deepEqual(resolveLocalToolName("mcp_pi-harness_edit_blocks", local), { local: "edit_blocks" });
+		assert.deepEqual(resolveLocalToolName("mcp__pi-lens__pilens_diagnostics", local), { externalServer: "pi-lens" });
+		assert.deepEqual(resolveLocalToolName("mcp_t3-code_t3_thread_list", local), { externalServer: "t3-code" });
+		assert.deepEqual(resolveLocalToolName("nonexistent", local), {});
+
+		const agentDir = join(dir, "agent");
+		const runtime = await makeRuntime();
+		const file = join(repoDir, "target.txt");
+		writeFileSync(file, "alpha\nbeta\n");
+
+		const config = createHarnessMcpConfig({
+			cwd: repoDir,
+			dataDir,
+			agentDir,
+			harnessRoot: dir,
+			conversationId: "mcp-exec-tool",
+			modelRuntime: async () => runtime,
+		});
+
+		// Bare `tools.edit_blocks` + Antigravity `tools["mcp_pi-harness_edit_blocks"]` + Pi `tools["mcp__pi-harness__note_improvement"]`.
+		const okRes = await call(config, 1, "workflow", {
+			code: `
+				const r1 = await tools.edit_blocks({
+					blocks: "target.txt\\n<<<<<<< SEARCH\\nalpha\\n=======\\nALPHA\\n>>>>>>> REPLACE"
+				});
+				const r2 = await tools["mcp_pi-harness_edit_blocks"]({
+					blocks: "target.txt\\n<<<<<<< SEARCH\\nbeta\\n=======\\nBETA\\n>>>>>>> REPLACE"
+				});
+				const r3 = await tools["mcp__pi-harness__note_improvement"]({
+					scope: "project",
+					observation: "obs",
+					proposal: "prop"
+				});
+				return { r1, r2, r3 };
+			`,
+			budget: 0.1,
+			waitMs: 5000,
+		});
+		assert.ok(!okRes.result.isError, okRes.result.content[0]?.text);
+		assert.equal(readFileSync(file, "utf8"), "ALPHA\nBETA\n");
+		assert.ok(existsSync(join(repoDir, ".agents", "improvements.md")));
+		assert.ok(loadOwnWrites("mcp-exec-tool", dataDir).files.has(file), "nested edit_blocks tracked own-writes under session conversationId");
+
+		// External MCP server tool returns an actionable error listing available local tools.
+		const extRes = await call(config, 2, "workflow", {
+			code: `await tools["mcp__pi-lens__pilens_diagnostics"]({});`,
+			budget: 0.1,
+			waitMs: 5000,
+		});
+		assert.equal(extRes.result.isError, true);
+		assert.match(extRes.result.content[0]!.text, /external MCP server "pi-lens"/);
+		assert.match(extRes.result.content[0]!.text, /Available local tools:.*edit_blocks/);
+
+		// Unknown local tool also lists available local tools.
+		const unkRes = await call(config, 3, "workflow", {
+			code: `await tools.does_not_exist({});`,
+			budget: 0.1,
+			waitMs: 5000,
+		});
+		assert.equal(unkRes.result.isError, true);
+		assert.match(unkRes.result.content[0]!.text, /Unknown local tool "does_not_exist"/);
+		assert.match(unkRes.result.content[0]!.text, /Available local tools:.*edit_blocks/);
+	});
+
+	test("saved project workflow records clean file edits in own-writes and never whitewashes pre-existing foreign edits", async () => {
+		const agentDir = join(dir, "agent");
+		const runtime = await makeRuntime();
+		const git = (...args: string[]) =>
+			execFileSync("git", ["-C", repoDir, ...args], {
+				encoding: "utf8",
+				env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" },
+			});
+		git("init", "-q", "-b", "main");
+		writeFileSync(join(repoDir, "clean.txt"), "before\n");
+		writeFileSync(join(repoDir, "foreign-touched.txt"), "orig\n");
+		writeFileSync(join(repoDir, "foreign-untouched.txt"), "orig\n");
+		mkdirSync(join(repoDir, ".pi", "workflows"), { recursive: true });
+		writeFileSync(
+			join(repoDir, ".pi", "workflows", "mini_codemod.ts"),
+			[
+				'export const meta = { description: "Test codemod", budget: 0.1, parameters: { type: "object", properties: {} } };',
+				"export default async function () {",
+				"  await shell(\"printf 'after\\n' > clean.txt && printf 'new\\n' > created.txt && printf 'codemod\\n' >> foreign-touched.txt\");",
+				"  return 'codemod-ok';",
+				"}",
+			].join("\n"),
+		);
+		git("add", "-A");
+		git("commit", "-qm", "init");
+
+		// Simulate pre-existing foreign edits by another agent before the workflow runs.
+		writeFileSync(join(repoDir, "foreign-touched.txt"), "foreign\n");
+		writeFileSync(join(repoDir, "foreign-untouched.txt"), "foreign\n");
+
+		const convId = "mcp-saved-wf-own";
+		const config = createHarnessMcpConfig({
+			cwd: repoDir,
+			dataDir,
+			agentDir,
+			harnessRoot: dir,
+			conversationId: convId,
+			modelRuntime: async () => runtime,
+		});
+
+		const res = await call(config, 1, "mini_codemod", { cwd: repoDir, waitMs: 5000 });
+		assert.ok(!res.result.isError, res.result.content[0]?.text);
+		assert.match(res.result.content[0]!.text, /codemod-ok/);
+
+		const preCommit = (cmd: string) =>
+			handleHookEvent(
+				{
+					hookEventName: "PreToolUse",
+					conversationId: convId,
+					toolCall: { id: `tc-${cmd}`, name: "run_command", args: { CommandLine: cmd, Cwd: repoDir } },
+				},
+				{ dataDir, harnessRoot: dir },
+			);
+
+		// Legitimate workflow edits (clean tracked file + newly created file) commit cleanly.
+		assert.equal(preCommit("git commit --only clean.txt -m ok").decision, "allow");
+		assert.equal(preCommit("git add created.txt && git commit -m ok").decision, "allow");
+
+		// Pre-existing foreign edits stay strictly blocked, whether touched by the workflow or not.
+		const blockedTouched = preCommit("git commit --only foreign-touched.txt -m nope");
+		assert.equal(blockedTouched.decision, "deny");
+		assert.match(String(blockedTouched.reason), /foreign-touched\.txt.*had uncommitted changes before your first edit/);
+
+		const blockedUntouched = preCommit("git commit --only foreign-untouched.txt -m nope");
+		assert.equal(blockedUntouched.decision, "deny");
+		assert.match(String(blockedUntouched.reason), /foreign-untouched\.txt/);
 	});
 });

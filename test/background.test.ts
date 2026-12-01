@@ -375,4 +375,61 @@ describe("long tool calls move to the background", () => {
 		assert.ok(result?.role === "toolResult" && result.isError);
 		assert.equal(jobsOf(s).size, 0);
 	});
+
+	test("workflow with waitMs completes synchronously when fast and falls back to background when slow", async () => {
+		const cwd = mkdtempSync(join(dir, "repo-wf-"));
+		const settingsManager = SettingsManager.inMemory({});
+		const wfTool = (pi: ExtensionAPI) => {
+			pi.registerTool({
+				name: "workflow",
+				label: "workflow",
+				description: "Simulated workflow tool.",
+				parameters: Type.Object({ ms: Type.Number(), text: Type.String(), waitMs: Type.Optional(Type.Number()) }),
+				async execute(_id, params, signal, onUpdate) {
+					onUpdate?.({ content: [{ type: "text", text: `Run ${params.text}` }], details: undefined });
+					await sleep(params.ms, signal);
+					return { content: [{ type: "text", text: `done: ${params.text}` }], details: { text: params.text } };
+				},
+			});
+		};
+		const resourceLoader = new DefaultResourceLoader({
+			cwd,
+			agentDir: dir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noContextFiles: true,
+			extensionFactories: [(pi: ExtensionAPI) => background(pi, { detachAfterMs: DETACH_MS, logRoot: join(dir, "logs"), backgroundTools: ["workflow"] }), wfTool],
+		});
+		await resourceLoader.reload();
+		const { session: s } = await createAgentSession({
+			cwd,
+			agentDir: dir,
+			model: runtime.getModel("faux", "faux-1"),
+			modelRuntime: runtime,
+			resourceLoader,
+			sessionManager: SessionManager.create(cwd, join(dir, "sessions")),
+			settingsManager,
+		});
+		await s.bindExtensions({ onError: (error) => extensionErrors.push(`${error.event}: ${error.error}`) });
+		open.push(s);
+
+		// Fast run within waitMs returns directly in the same turn with no background job.
+		respond(call("workflow", { ms: 20, text: "fast", waitMs: 2000 }), fauxAssistantMessage("Fast done."));
+		await s.prompt("fast");
+		assert.equal(toolTexts(s)[0], "done: fast");
+		assert.equal(jobsOf(s).size, 0);
+		assert.equal(reports(s).length, 0);
+
+		// Slow run exceeding waitMs falls back to background and delivers result when finished.
+		respond(call("workflow", { ms: 250, text: "slow", waitMs: 60 }), fauxAssistantMessage("Moved."), fauxAssistantMessage("Slow done."));
+		const t0 = Date.now();
+		await s.prompt("slow");
+		assert.ok(Date.now() - t0 < 230, "returned to background before slow run finished");
+		assert.match(toolTexts(s)[1]!, /moved to the background and keeps running/);
+		assert.equal(jobsOf(s).size, 1);
+		await until("slow workflow wake", settled(s, "Slow done."));
+		assert.match(textOf(reports(s)[0]!.content), /done: slow$/);
+		assert.equal(jobsOf(s).size, 0);
+	});
 });

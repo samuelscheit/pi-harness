@@ -47,6 +47,51 @@ interface Expand {
 	assignments?: boolean;
 }
 
+type ParsedBash = ReturnType<typeof parse>;
+const PARSE_CACHE_MAX = 8;
+const parseCache = new Map<string, ParsedBash>();
+const commandsCache = new Map<string, RunCommand[]>();
+let parseCount = 0;
+
+function lruGet<V>(cache: Map<string, V>, key: string): V | undefined {
+	const value = cache.get(key);
+	if (value === undefined) return undefined;
+	cache.delete(key);
+	cache.set(key, value);
+	return value;
+}
+
+function lruSet<V>(cache: Map<string, V>, key: string, value: V): void {
+	if (cache.has(key)) cache.delete(key);
+	else if (cache.size >= PARSE_CACHE_MAX) {
+		const oldest = cache.keys().next().value;
+		if (oldest !== undefined) cache.delete(oldest);
+	}
+	cache.set(key, value);
+}
+
+/**
+ * Parse a bash command line with unbash, sharing a tiny bounded LRU cache across all guards so
+ * PreToolUse / tool_call hooks parse a large inline command once instead of once per guard.
+ */
+export function parseBash(source: string): ParsedBash {
+	const cached = lruGet(parseCache, source);
+	if (cached) return cached;
+	parseCount += 1;
+	const ast = parse(source);
+	lruSet(parseCache, source, ast);
+	return ast;
+}
+
+/** Parse statistics for tests and diagnostics. */
+export const bashParseStats = () => ({ parses: parseCount });
+
+/** Clear cached ASTs and command lists (tests). */
+export function clearParseCache(): void {
+	parseCache.clear();
+	commandsCache.clear();
+}
+
 /** Builtins whose assignment arguments set shell variables. */
 const DECLARES = new Set(["export", "declare", "typeset", "local", "readonly"]);
 
@@ -80,7 +125,8 @@ export function unwrap(command: Command, text: string, { assignments = false }: 
 	if (nodes.length === 0) return assignments && sets.length > 0 ? [{ name: "", args: [], words: [], sets, text, env }] : [];
 	let i = 0;
 	while (i < words.length) {
-		const name = words[i]!.replace(/^.*\//, "");
+		const slash = words[i]!.lastIndexOf("/");
+		const name = slash >= 0 ? words[i]!.slice(slash + 1) : words[i]!;
 		const declared: Assigned[] = DECLARES.has(name) && i === 0 ? command.args.flatMap((arg) => (arg.type === "Assignment" ? [{ name: arg.name, word: arg.value?.type === "Word" ? arg.value : undefined, skip: 0, scope: "shell" as const }] : [])) : [];
 		found.push({ name, args: words.slice(i + 1), words: nodes.slice(i + 1), sets: [...sets, ...declared], text, env: { ...env }, ...(stdin === undefined ? {} : { stdin }) });
 		if (!WRAPPERS.has(name)) break;
@@ -128,6 +174,12 @@ export function scriptOf({ name, args }: RunCommand): string | undefined {
  * with its expression's words as arguments, like `[ … ]` does as `[`.
  */
 export function commandsIn(source: string, context: Context = {}, expand: Expand = {}): RunCommand[] {
+	const topLevel = !context.background && context.loop === undefined && !context.loops?.length;
+	const cacheKey = topLevel ? `${expand.assignments ? "1" : "0"}\0${source}` : undefined;
+	if (cacheKey !== undefined) {
+		const cached = lruGet(commandsCache, cacheKey);
+		if (cached) return [...cached];
+	}
 	const found: RunCommand[] = [];
 	const visit = (node: SyntaxNode, context: Context) => {
 		if ((node.type === "Statement" && node.background) || node.type === "Coproc") context = { ...context, background: true };
@@ -143,8 +195,9 @@ export function commandsIn(source: string, context: Context = {}, expand: Expand
 		}
 		forEachChild(node, (child) => visit(child, context));
 	};
-	visit(parse(source), context);
-	return found;
+	visit(parseBash(source), context);
+	if (cacheKey !== undefined) lruSet(commandsCache, cacheKey, found);
+	return [...found];
 }
 
 /**
@@ -249,7 +302,7 @@ export function startsSubshellJobs(source: string): boolean {
 		const inner = nested || SUBSHELLS.has(node.type) || (node.type === "Pipeline" && node.commands.length > 1);
 		forEachChild(node, (child) => visit(child, inner));
 	};
-	visit(parse(source), false);
+	visit(parseBash(source), false);
 	return found;
 }
 

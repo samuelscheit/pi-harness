@@ -37,7 +37,8 @@ import { extendDelegateTool } from "./delegate-tool.ts";
 import { delegationsDir, sweepDelegations } from "./delegation.ts";
 
 import { HARNESS_WORKFLOWS, type Library, loadWorkflows, problemText, projectWorkflowsDir, type SavedWorkflow, savedRun, type WorkflowProblem } from "./library.ts";
-import { INLINE_FILE, type ResumeRequest, type RunEnv, resumeWorkflow, runWorkflow, type ToolOutcome, type WorkflowDetails, type WorkflowResult } from "./run.ts";
+import { captureWorktreeBaseline, recordWorktreeChanges, sessionFiles } from "../bash/commit.ts";
+import { INLINE_FILE, MAX_WAIT_MS, type ResumeRequest, type RunEnv, resumeWorkflow, runWorkflow, type ToolOutcome, type WorkflowDetails, type WorkflowResult } from "./run.ts";
 import { sessionJobs } from "../background/jobs.ts";
 import { reportWork } from "../background/work.ts";
 import { ParentTurn, type ParentTurnOptions, parentTurn, WAKE_MESSAGE, WAKE_TEXT } from "./parent-turn.ts";
@@ -250,6 +251,13 @@ export default function workflow(pi: ExtensionAPI, options: WorkflowExtensionOpt
 			delegates: Type.Optional(Type.Array(Type.String(), { description: "With steer: only these delegates, each named by its title (or a part of it), thread id or label (`delegate 2`); default all running ones." })),
 			stop: Type.Optional(Type.String({ description: "The id of a running run: stop it, keeping its journal for a resume." })),
 			stopChildren: Type.Optional(Type.Boolean({ description: "With stop: cancel its agents too (default: they keep running and their results are recorded)." })),
+			waitMs: Type.Optional(
+				Type.Number({
+					minimum: 0,
+					maximum: MAX_WAIT_MS,
+					description: `Optional synchronous wait window in ms (0..${MAX_WAIT_MS}): stay in the foreground up to this long so fast deterministic runs return in the same turn, then move to the background if still running.`,
+				}),
+			),
 		}),
 		execute: async (callId, params, signal, onUpdate, ctx) => {
 			const modes = [params.code !== undefined && params.resume === undefined, params.resume !== undefined, params.show !== undefined, params.stop !== undefined, params.status !== undefined, params.steer !== undefined].filter(Boolean).length;
@@ -288,7 +296,16 @@ export default function workflow(pi: ExtensionAPI, options: WorkflowExtensionOpt
 			promptGuidelines: saved.meta.guidelines,
 			// SAFETY: Pi validates arguments against any JSON Schema (pi-schema), not only TypeBox values; metaProblem checked it is an object schema.
 			parameters: saved.meta.parameters as unknown as TSchema,
-			execute: async (callId, params, signal, onUpdate, ctx) => run(callId, { kind: "new", ...(await savedRun(saved, params as Record<string, unknown>, ctx.cwd)) }, signal, onUpdate, ctx),
+			execute: async (callId, params, signal, onUpdate, ctx) => {
+				const start = await savedRun(saved, params as Record<string, unknown>, ctx.cwd);
+				const files = sessionFiles(ctx.sessionManager.getSessionId());
+				const baseline = captureWorktreeBaseline(files, start.cwd);
+				try {
+					return await run(callId, { kind: "new", ...start }, signal, onUpdate, ctx);
+				} finally {
+					if (baseline) recordWorktreeChanges(files, baseline);
+				}
+			},
 		});
 	};
 

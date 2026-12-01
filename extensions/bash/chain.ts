@@ -12,9 +12,9 @@
 // backgrounds only `long`, `( a && b ) &` the whole chain on purpose. Text in quotes, comments and
 // heredoc bodies is not parsed as commands; `&>`, `>&`, `2>&1` and `|&` are not a `&` terminator.
 
-import { type AndOr, forEachChild, parse, type SyntaxNode } from "../../vendor/pi-lens/node_modules/unbash/dist/parser.js";
+import { type AndOr, forEachChild, type SyntaxNode } from "../../vendor/pi-lens/node_modules/unbash/dist/parser.js";
 import { clip } from "../background/jobs.ts";
-import { refusalText, scriptOf, unwrap } from "./commands.ts";
+import { parseBash, refusalText, scriptOf, unwrap } from "./commands.ts";
 
 /** A backgrounded chain: the statement as written, and the same with only its last command in the background. */
 export interface BackgroundedChain {
@@ -35,7 +35,7 @@ export function backgroundedChains(source: string): BackgroundedChain[] {
 		}
 		forEachChild(node, visit);
 	};
-	visit(parse(source));
+	visit(parseBash(source));
 	return found;
 }
 

@@ -24,9 +24,9 @@
 // and a brace group their last statement's, `x=$(…)` its substitution's; `cmd $(check)`, a
 // background job and a loop body lose it. Functions are not followed (their body runs later).
 
-import { type Command, forEachChild, parse, type Statement, type SyntaxNode } from "../../vendor/pi-lens/node_modules/unbash/dist/parser.js";
+import { type Command, forEachChild, type Statement, type SyntaxNode } from "../../vendor/pi-lens/node_modules/unbash/dist/parser.js";
 import { clip } from "../background/jobs.ts";
-import { type RunCommand, refusalText, scriptOf, unwrap } from "./commands.ts";
+import { parseBash, type RunCommand, refusalText, scriptOf, unwrap } from "./commands.ts";
 import { applyOptions, type Options, publishes } from "./gate.ts";
 
 /** Tools that are a check whatever their arguments. */
@@ -311,17 +311,17 @@ export function ungatedPublishes(source: string): { checks: string[]; commands: 
 			if (script === undefined) continue;
 			// `eval` runs in this shell; `bash -c` starts a new one with only the options it is given.
 			if (run.name === "eval") {
-				for (const [check, outcome] of walk(parse(script), loose, options, condition, script)) outcomes.set(check, outcome);
+				for (const [check, outcome] of walk(parseBash(script), loose, options, condition, script)) outcomes.set(check, outcome);
 			} else {
 				const inner = { pipefail: false, errexit: false };
 				applyOptions(run.args, inner);
-				for (const [check, outcome] of walk(parse(script), loose, inner, false, script)) outcomes.set(check, stop(outcome === "exit" ? "fail" : outcome, options, condition));
+				for (const [check, outcome] of walk(parseBash(script), loose, inner, false, script)) outcomes.set(check, stop(outcome === "exit" ? "fail" : outcome, options, condition));
 			}
 		}
 		return outcomes;
 	};
 
-	walk(parse(source), [], { pipefail: false, errexit: false }, false, source);
+	walk(parseBash(source), [], { pipefail: false, errexit: false }, false, source);
 	return { checks: [...checks], commands: [...commands], publish: [...publish] };
 }
 

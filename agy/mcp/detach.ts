@@ -23,6 +23,8 @@ export interface DetachOptions {
 	dir: string;
 	/** How long a call stays in the foreground; default `DETACH_AFTER_MS`. */
 	afterMs?: number;
+	/** Optional per-call foreground wait override (ms); undefined falls back to `afterMs`. */
+	afterMsFor?: (name: string, args: Record<string, unknown>) => number | undefined;
 	/** Tools that stay in the foreground however long they run; default `WAITING_TOOLS`. */
 	keepForeground?: readonly string[];
 	/** Hands a background call's result to the agent as a new message (T3's thread queue); none outside T3. */
@@ -39,10 +41,11 @@ export function detachLongCalls(call: CallTool, options: DetachOptions): CallToo
 	const keepForeground = new Set(options.keepForeground ?? WAITING_TOOLS);
 	return async (name, args, signal) => {
 		if (keepForeground.has(name)) return call(name, args, signal);
+		const callAfterMs = options.afterMsFor?.(name, args) ?? afterMs;
 		const work = call(name, args).catch(failure);
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const moved = new Promise<undefined>((resolve) => {
-			timer = setTimeout(() => resolve(undefined), afterMs);
+			timer = setTimeout(() => resolve(undefined), callAfterMs);
 		});
 		const first = await Promise.race([work, moved]);
 		clearTimeout(timer);
@@ -61,8 +64,8 @@ export function detachLongCalls(call: CallTool, options: DetachOptions): CallToo
 				process.stderr.write(`pi-harness MCP: could not deliver the result of ${id}: ${error instanceof Error ? error.message : String(error)}\n`);
 			}
 		});
-		const minutes = Math.round(afterMs / 60_000);
-		const runs = `\`${name}\` still runs after ${minutes >= 1 ? `${minutes} min` : `${Math.round(afterMs / 1000)} s`}, so it moved to the background (call ${id}) and keeps running.`;
+		const minutes = Math.round(callAfterMs / 60_000);
+		const runs = `\`${name}\` still runs after ${minutes >= 1 ? `${minutes} min` : `${Math.round(callAfterMs / 1000)} s`}, so it moved to the background (call ${id}) and keeps running.`;
 		const arrives = options.deliver
 			? `Its result arrives as a new message in this thread when it ends (also written to ${file}). Continue with work that does not depend on it, or end your turn: its end wakes you. Do not call it again or poll for it.`
 			: `Its result is written to ${file} when it ends; the file does not exist before. Continue with work that does not depend on it, then read that file.`;

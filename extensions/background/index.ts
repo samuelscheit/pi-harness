@@ -54,6 +54,7 @@ import {
 	sessionJobs,
 	textOf,
 } from "./jobs.ts";
+import { clampWaitMs } from "../workflow/run.ts";
 import { endedWorkId, jobsText, liveNamed, reportWork, settleWoken, stopItem, wake, workItems } from "./work.ts";
 
 /** How long a call runs in the foreground before it moves to the background. */
@@ -182,8 +183,13 @@ export default function background(pi: ExtensionAPI, options: BackgroundOptions 
 		const detached = new Promise<DetachReason>((resolve) => (detach = resolve));
 		jobs.foreground.set(callId, detach);
 		// A background tool's call moves at its first update (which names what it started), at the latest after START_GRACE_MS.
-		const atStart = backgroundTools.has(toolName) && !foregroundCall(toolName, input);
-		const timer = atStart ? setTimeout(() => detach("start"), START_GRACE_MS) : setTimeout(() => detach("time"), detachAfterMs);
+		// When `workflow` is called with `waitMs > 0`, wait up to that window in the foreground so fast
+		// deterministic runs finish in the same turn, then fall back to the background job on timeout.
+		const waitMs = toolName === "workflow" ? clampWaitMs(input.waitMs) : undefined;
+		const atStart = backgroundTools.has(toolName) && !foregroundCall(toolName, input) && !(waitMs !== undefined && waitMs > 0);
+		const timer = atStart
+			? setTimeout(() => detach("start"), START_GRACE_MS)
+			: setTimeout(() => detach("time"), waitMs !== undefined && waitMs > 0 ? waitMs : detachAfterMs);
 		// In the foreground, updates reach the tool's display; in the background, the log.
 		const update: AgentToolUpdateCallback = (partial) => {
 			if (!output.update(partial)) execution.onUpdate(partial);

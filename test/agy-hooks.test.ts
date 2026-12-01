@@ -15,6 +15,7 @@ import { handleJsonRpc } from "../agy/mcp/protocol.ts";
 import { createHarnessMcpConfig } from "../agy/mcp/server.ts";
 import { type T3Mcp, queueToThread } from "../agy/t3-mcp.ts";
 import type { AskStatus } from "../extensions/goal/wait.ts";
+import { bashParseStats, clearParseCache } from "../extensions/bash/commands.ts";
 import { agyConversationId, CONVERSATION_ARG, CONVERSATION_TOOLS, HARNESS_MCP_SERVER, loadGoalState, loadOwnWrites, loadRulesSeen, readAgySessionRecords } from "../agy/state.ts";
 
 let dir: string;
@@ -813,5 +814,52 @@ describe("agy lifecycle hooks", () => {
 			{ dataDir, harnessRoot: harnessDir },
 		);
 		assert.equal(stop2.decision, "allow");
+	});
+
+	test("PreToolUse parses a 15 KB inline Python heredoc command only once across all guards and finishes in < 500 ms", () => {
+		clearParseCache();
+		const line = 'def fn_x(a, b="git reset --hard && setsid sleep 60 && git commit -F /tmp/msg && foo &"):\n    return a + len(b)\n';
+		const body = line.repeat(Math.ceil(16_000 / line.length));
+		const cmd = `python3 - <<'EOF'\n${body}EOF\n`;
+		assert.ok(cmd.length >= 15_000, `expected >= 15 KB command, got ${cmd.length}`);
+
+		const parsesBefore = bashParseStats().parses;
+		const t0 = performance.now();
+		const res = handleHookEvent(
+			{
+				hookEventName: "PreToolUse",
+				conversationId: "conv-large-heredoc",
+				toolCall: { id: "tc-large", name: "run_command", args: { CommandLine: cmd, Cwd: repoDir } },
+			},
+			{ dataDir, harnessRoot: harnessDir },
+		);
+		const elapsedMs = performance.now() - t0;
+
+		assert.equal(res.decision, "allow");
+		assert.equal(bashParseStats().parses - parsesBefore, 1, "all 6 PreToolUse bash guards should share a single unbash parse");
+		assert.ok(elapsedMs < 500, `expected < 500 ms, took ${elapsedMs.toFixed(1)} ms`);
+
+		// Bounded LRU cache: parsing > 8 distinct commands evicts the oldest entry.
+		for (let i = 0; i < 10; i++) {
+			handleHookEvent(
+				{
+					hookEventName: "PreToolUse",
+					conversationId: "conv-large-heredoc",
+					toolCall: { id: `tc-evict-${i}`, name: "run_command", args: { CommandLine: `echo item-${i}`, Cwd: repoDir } },
+				},
+				{ dataDir, harnessRoot: harnessDir },
+			);
+		}
+		const parsesBeforeReplay = bashParseStats().parses;
+		const replay = handleHookEvent(
+			{
+				hookEventName: "PreToolUse",
+				conversationId: "conv-large-heredoc",
+				toolCall: { id: "tc-large-2", name: "run_command", args: { CommandLine: cmd, Cwd: repoDir } },
+			},
+			{ dataDir, harnessRoot: harnessDir },
+		);
+		assert.equal(replay.decision, "allow");
+		assert.equal(bashParseStats().parses - parsesBeforeReplay, 1, "evicted entry re-parses cleanly once");
 	});
 });

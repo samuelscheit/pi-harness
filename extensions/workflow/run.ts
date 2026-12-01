@@ -49,6 +49,14 @@ const LOG_SHOWN = 20;
 const PROGRESS_LINES = 8;
 const OUTPUT = { maxLines: 400, maxBytes: 30_000 };
 export const INLINE_FILE = "workflow.ts";
+/** Maximum synchronous wait window (ms) a caller may request via `waitMs`. */
+export const MAX_WAIT_MS = 15_000;
+
+/** Clamp an optional `waitMs` argument to `0..MAX_WAIT_MS`, or undefined when omitted/non-finite. */
+export function clampWaitMs(raw: unknown): number | undefined {
+	if (typeof raw !== "number" || !Number.isFinite(raw)) return undefined;
+	return Math.max(0, Math.min(MAX_WAIT_MS, Math.round(raw)));
+}
 
 /** What a nested tool call gives the script. */
 export interface ToolOutcome {

@@ -14,9 +14,9 @@
 // (`cat <<EOF | tool edit -`). An unquoted heredoc without expansions reaches the tool unchanged
 // and is allowed, as are heredocs of other commands (`cat <<EOF > file`, `git commit -F - <<EOF`).
 
-import { type Command, forEachChild, type HereDoc, parse, type SyntaxNode, type WordPart } from "../../vendor/pi-lens/node_modules/unbash/dist/parser.js";
+import { type Command, forEachChild, type HereDoc, type SyntaxNode, type WordPart } from "../../vendor/pi-lens/node_modules/unbash/dist/parser.js";
 import { TOOL_COMMAND } from "./bridge.ts";
-import { refusalText, unwrap } from "./commands.ts";
+import { parseBash, refusalText, unwrap } from "./commands.ts";
 
 const EXPANSIONS = new Set(["SimpleExpansion", "ParameterExpansion", "CommandExpansion", "ArithmeticExpansion"]);
 
@@ -42,7 +42,7 @@ export function expandedToolInputs(source: string): { command: string; expansion
 		else if (isTool(node)) feed(node, [node]);
 		forEachChild(node, visit);
 	};
-	visit(parse(source));
+	visit(parseBash(source));
 	return [...found].map(([command, expansions]) => ({ command: source.slice(command.pos, command.end), expansions }));
 }
 
@@ -86,7 +86,7 @@ export function quotedToolSubstitutions(source: string): { command: string; expa
 		}
 		forEachChild(node, visit);
 	};
-	visit(parse(source));
+	visit(parseBash(source));
 	return found;
 }
 

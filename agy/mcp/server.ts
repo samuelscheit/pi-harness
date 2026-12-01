@@ -21,6 +21,7 @@ import { join, resolve } from "node:path";
 import { getAgentDir, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { stringify } from "yaml";
 import { type JsonObject, validateToolArguments } from "@earendil-works/pi-ai";
+import { captureWorktreeBaseline, recordWorktreeChanges } from "../../extensions/bash/commit.ts";
 import { EDIT_BLOCKS_HELP } from "../../extensions/bash/edit-blocks.ts";
 import { RESULT_HEADING } from "../../extensions/workflow/child.ts";
 import { delegationsDir, readState, SUBMIT_TOOL, specOfThread, writeState } from "../../extensions/workflow/delegation.ts";
@@ -32,7 +33,7 @@ import { HARNESS_ROOT, SOURCE_ROOT } from "../../extensions/lib/repository.ts";
 import { runState, sweepRuns } from "../../extensions/workflow/journal.ts";
 import { HARNESS_WORKFLOWS, loadWorkflows, projectWorkflowsDir, savedRun } from "../../extensions/workflow/library.ts";
 import { phaseStatus } from "../../extensions/workflow/render.ts";
-import { INLINE_FILE, type ResumeRequest, type RunEnv, resumeWorkflow, runWorkflow } from "../../extensions/workflow/run.ts";
+import { clampWaitMs, INLINE_FILE, MAX_WAIT_MS, type ResumeRequest, type RunEnv, resumeWorkflow, runWorkflow, type ToolOutcome, type WorkflowResult } from "../../extensions/workflow/run.ts";
 import { steerRun } from "../../extensions/workflow/steer.ts";
 import { lockHeld, stopRun } from "../../extensions/workflow/stop.ts";
 import { applyEditBlocks } from "../edit-runtime.ts";
@@ -41,7 +42,7 @@ import { mcpT3, queueToThread, T3Mcp } from "../t3-mcp.ts";
 import { detachLongCalls } from "./detach.ts";
 import { isEntry } from "../entry.ts";
 import { agyArms, withheldTools } from "../experiments.ts";
-import { agyConversationId, CONVERSATION_ARG, CONVERSATION_TOOLS, HARNESS_MCP_SERVER, pluginDataDir, readAgySessionRecords, sharedConversationId, underT3 } from "../state.ts";
+import { agyConversationId, CONVERSATION_ARG, CONVERSATION_TOOLS, HARNESS_MCP_SERVER, loadOwnWrites, pluginDataDir, readAgySessionRecords, saveOwnWrites, sharedConversationId, underT3 } from "../state.ts";
 import { type McpCallResult, type McpServerConfig, type McpToolDefinition, serveStdio } from "./protocol.ts";
 
 const WORKFLOW_API = readFileSync(new URL("../../extensions/workflow/api.d.ts", import.meta.url), "utf8").split("// ---\n")[1]?.trim() ?? "";
@@ -102,6 +103,38 @@ const withConversation = (tool: McpToolDefinition): McpToolDefinition =>
 const ok = (text: string): McpCallResult => ({ content: [{ type: "text", text }] });
 const err = (text: string): McpCallResult => ({ content: [{ type: "text", text }], isError: true });
 
+/**
+ * Resolve a tool name passed to `tools[name]` inside a workflow under Antigravity to a local
+ * `pi-harness` tool name, accepting bare `<name>`, `mcp__pi-harness__<name>`, or
+ * `mcp_pi-harness_<name>`. Returns `{ externalServer }` when the name clearly targets another
+ * MCP server not reachable from this process.
+ */
+export function resolveLocalToolName(
+	rawName: string,
+	localTools: ReadonlySet<string>,
+): { local: string } | { externalServer?: string } {
+	if (localTools.has(rawName)) return { local: rawName };
+	if (rawName.startsWith("mcp__")) {
+		const sep = rawName.indexOf("__", 5);
+		if (sep > 5) {
+			const server = rawName.slice(5, sep);
+			const tool = rawName.slice(sep + 2);
+			if (server === HARNESS_MCP_SERVER) return localTools.has(tool) ? { local: tool } : {};
+			return { externalServer: server };
+		}
+	}
+	const agyPrefix = `mcp_${HARNESS_MCP_SERVER}_`;
+	if (rawName.startsWith(agyPrefix)) {
+		const tool = rawName.slice(agyPrefix.length);
+		return localTools.has(tool) ? { local: tool } : {};
+	}
+	if (rawName.startsWith("mcp_")) {
+		const sep = rawName.indexOf("_", 4);
+		if (sep > 4) return { externalServer: rawName.slice(4, sep) };
+	}
+	return {};
+}
+
 export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServerConfig {
 	const defaultCwd = options.cwd ?? process.cwd();
 	const agentDir = options.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? getAgentDir() ?? join(homedir(), ".pi/agent");
@@ -129,14 +162,48 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 
 	const getSavedWorkflows = (cwd: string) => loadWorkflows(cwd, workflowDirs(cwd));
 
-	const makeRunEnv = async (cwd: string): Promise<RunEnv> => {
+	const localToolNames = (cwd: string): Set<string> => {
+		const withheld = withheldTools(arms());
+		const names = new Set<string>();
+		for (const tool of staticTools) {
+			if (tool.name !== "workflow" && !withheld.has(tool.name)) names.add(tool.name);
+		}
+		for (const wfName of getSavedWorkflows(cwd).workflows.keys()) {
+			if (!withheld.has(wfName)) names.add(wfName);
+		}
+		return names;
+	};
+
+	const makeRunEnv = async (cwd: string, convId = defaultConvId()): Promise<RunEnv> => {
 		const runtime = await getRuntime();
+		const toolNames = [...localToolNames(cwd)].sort();
+		const executeTool = async (rawName: string, args: unknown, callSignal: AbortSignal): Promise<ToolOutcome> => {
+			const availableSet = localToolNames(cwd);
+			const resolved = resolveLocalToolName(rawName, availableSet);
+			const availableList = [...availableSet].sort().join(", ") || "none";
+			if (!("local" in resolved)) {
+				const msg = resolved.externalServer
+					? `Tool "${rawName}" belongs to external MCP server "${resolved.externalServer}", which is not reachable from the pi-harness workflow process. Available local tools: ${availableList}.`
+					: `Unknown local tool "${rawName}" in pi-harness workflow. Available local tools: ${availableList}.`;
+				return { value: msg, structured: false, isError: true, text: msg };
+			}
+			const callArgs: Record<string, unknown> = args && typeof args === "object" ? { ...(args as Record<string, unknown>) } : {};
+			if (typeof callArgs.cwd !== "string" || !callArgs.cwd.trim()) callArgs.cwd = cwd;
+			if (CONVERSATION_TOOLS.has(resolved.local) && typeof callArgs[CONVERSATION_ARG] !== "string") {
+				callArgs[CONVERSATION_ARG] = convId;
+			}
+			const res = await callTool(resolved.local, callArgs, callSignal);
+			const text = res.content.map((c) => c.text).join("\n");
+			return { value: text, structured: false, isError: Boolean(res.isError), text };
+		};
 		return {
 			cwd,
 			runtime,
 			agentDir,
 			llmCache,
-			sessionId: defaultConvId(),
+			sessionId: convId,
+			executeTool,
+			toolNames,
 			library: () => getSavedWorkflows(cwd),
 		};
 	};
@@ -269,6 +336,10 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 					message: { type: "string", description: "With `steer`: steering text for active delegates." },
 					resume: { type: "string", description: "Resume this run id from its durable journal." },
 					inFlight: { type: "string", enum: ["rerun", "fail"], description: "With `resume`: policy for interrupted shell/tool calls." },
+					waitMs: {
+						type: "number",
+						description: `Optional synchronous wait window in ms (0..${MAX_WAIT_MS}): return directly if the run finishes within this window, otherwise move to the background.`,
+					},
 				},
 				additionalProperties: false,
 			},
@@ -345,6 +416,10 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 					properties: {
 						...((wf.meta.parameters.properties as Record<string, unknown> | undefined) ?? {}),
 						budget: { type: "number", description: `Optional USD budget override (default $${wf.meta.budget}).` },
+						waitMs: {
+							type: "number",
+							description: `Optional synchronous wait window in ms (0..${MAX_WAIT_MS}) before moving to the background.`,
+						},
 					},
 				},
 				"Optional working directory for this workflow run.",
@@ -459,14 +534,14 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 					...(typeof args.budget === "number" ? { budget: args.budget } : {}),
 					...(typeof args.code === "string" ? { code: args.code } : {}),
 				};
-				const env = await makeRunEnv(cwd);
+				const env = await makeRunEnv(cwd, convId);
 				const result = await resumeWorkflow(request, env);
 				return result.details.ok ? ok(result.text) : err(result.text);
 			}
 			const code = typeof args.code === "string" ? args.code : "";
 			if (!code.trim()) return err("workflow requires `code`, `status`, `stop`, `steer`, or `resume`.");
 			const budget = typeof args.budget === "number" && args.budget > 0 ? args.budget : 2;
-			const env = await makeRunEnv(cwd);
+			const env = await makeRunEnv(cwd, convId);
 			const result = await runWorkflow({ source: code, filename: INLINE_FILE, inline: true }, budget, env);
 			return result.details.ok ? ok(result.text) : err(result.text);
 		}
@@ -520,15 +595,29 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 			const input = { ...args };
 			delete input.cwd;
 			delete input.budget;
+			delete input.waitMs;
+			delete input[CONVERSATION_ARG];
 			// `cwd` (withCwd) is where paths start; a workflow with a workspace may run elsewhere (fix_loop in its files' worktree).
 			const start = await savedRun(saved, input, cwd);
 			const budget = typeof args.budget === "number" && args.budget > 0 ? args.budget : start.budget;
-			const result = await runWorkflow(start.entry, budget, await makeRunEnv(start.cwd));
+			const baseline = captureWorktreeBaseline(loadOwnWrites(convId, dataDir), start.cwd);
+			let result: WorkflowResult;
+			try {
+				result = await runWorkflow(start.entry, budget, await makeRunEnv(start.cwd, convId));
+			} finally {
+				if (baseline) {
+					const own = loadOwnWrites(convId, dataDir);
+					const { recorded, foreign } = recordWorktreeChanges(own, baseline);
+					if (recorded.length > 0 || foreign.length > 0) saveOwnWrites(convId, own, dataDir);
+				}
+			}
 			return result.details.ok ? ok(result.text) : err(result.text);
 		}
 
 		return err(`Unknown tool: ${name}`);
 	};
+
+	const staticToolNames = new Set(staticTools.map((t) => t.name));
 
 	return {
 		name: HARNESS_MCP_SERVER,
@@ -537,6 +626,19 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 		callTool: detachLongCalls(callTool, {
 			dir: join(dataDir, "background-calls"),
 			...(options.detachAfterMs === undefined ? {} : { afterMs: options.detachAfterMs }),
+			afterMsFor: (name, args) => {
+				if (name === "workflow") {
+					const isControl =
+						(typeof args.status === "string" && args.status.trim()) ||
+						(typeof args.stop === "string" && args.stop.trim()) ||
+						(typeof args.steer === "string" && args.steer.trim());
+					return isControl ? undefined : clampWaitMs(args.waitMs);
+				}
+				if (!staticToolNames.has(name) && name !== SUBMIT_TOOL) {
+					return clampWaitMs(args.waitMs);
+				}
+				return undefined;
+			},
 			deliver: options.deliver ?? (underT3() ? (message) => queueToThread(message, "a background call's result", undefined, thread) : undefined),
 		}),
 	};
