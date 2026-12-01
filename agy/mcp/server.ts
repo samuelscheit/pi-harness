@@ -12,7 +12,7 @@
 //                      the child's result, checked against the delegation's schema, for its parent
 // - saved workflows    (workflows/*.ts + <repo>/.pi/workflows/*.ts, e.g. fix_loop)
 //
-// A call that outlasts 2 minutes moves to the background (./detach.ts): Antigravity aborts calls at 3.
+// A call that outlasts 2 minutes moves to the background (./detach.ts), except WAITING_TOOLS (e.g. `explore`).
 
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -338,7 +338,7 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 		return [...staticTools.map(withConversation), ...savedDefs, ...submitTool()].filter((tool) => !withheld.has(tool.name));
 	};
 
-	const callTool = async (name: string, args: Record<string, unknown>): Promise<McpCallResult> => {
+	const callTool = async (name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpCallResult> => {
 		const cwd = typeof args.cwd === "string" && args.cwd.trim() ? resolve(defaultCwd, args.cwd.trim()) : defaultCwd;
 		const keyArg = args[CONVERSATION_ARG];
 		const convId = typeof keyArg === "string" && keyArg.trim() ? keyArg.trim() : defaultConvId();
@@ -411,6 +411,12 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 		}
 
 		if (name === EXPLORE_TOOL) {
+			if (thread?.startsWith(DELEGATED_THREAD)) {
+				const spec = specOfThread(delegations, thread);
+				if (spec?.tools && !spec.tools.includes(EXPLORE_TOOL)) {
+					return err("explore is not available in this delegated thread; inspect files directly with your read, search, and command tools.");
+				}
+			}
 			const question = typeof args.question === "string" ? args.question.trim() : "";
 			if (!question) return err("explore requires a non-empty `question`.");
 			const paths = Array.isArray(args.paths) ? args.paths.filter((p): p is string => typeof p === "string") : undefined;
@@ -431,6 +437,7 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 					options: { modelRuntime: getRuntime, ...(options.exploreModel ? { model: options.exploreModel } : {}) },
 				},
 				exploreQuestion(question, paths),
+				signal,
 			);
 			// No dedupe of earlier ranges: the server cannot see when Antigravity compacts the conversation.
 			return ok(exploreText(report, turns, selectRanges(cwd, report.ranges, budget, [])));

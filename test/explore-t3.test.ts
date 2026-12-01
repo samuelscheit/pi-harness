@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { EXPLORER_TOOLS } from "../extensions/explore/explorer.ts";
 import explore, { type ExploreDetails } from "../extensions/explore/index.ts";
-import { disposeT3Explorers, T3_SYSTEM } from "../extensions/explore/t3-explorer.ts";
+import { disposeT3Explorers, NATIVE_INSTRUCTIONS, T3_SYSTEM } from "../extensions/explore/t3-explorer.ts";
 import { delegationsDir, parseMarker, readSpec } from "../extensions/workflow/delegation.ts";
 import { T3_DELEGATE } from "../extensions/workflow/t3.ts";
 import { type ChildRun, fakeT3 as fakeT3In } from "./fixtures/fake-t3.ts";
@@ -144,5 +144,26 @@ describe("explore in t3", () => {
 		assert.equal(starts.length, 2, "different model targets use separate pool entries");
 		assert.deepEqual(starts[0]!.args.target, { providerInstanceId: "pi", model: "gateway/gpt-6-luna", options: { thinking: "low" } });
 		assert.deepEqual(starts[1]!.args.target, { providerInstanceId: "antigravity", model: "gemini-4-hydrogen", options: { thought_level: "low" } });
+	});
+
+	test("native (non-Pi) explorer receives inlined instructions, records threadId/run, accepts submit_result with done:false, and falls back to summary", async () => {
+		const t3 = fakeT3([
+			{ result: { answer: "submitted answer", ranges: "src/b.ts:1-3 def" }, done: false },
+			{ noState: true, summary: "plain text fallback answer" },
+		]);
+		const tool = exploreTool();
+		const ctx = context(t3.executeTool);
+		const first = await tool.execute("call-1", { question: "Where is cost?", model: "antigravity/gemini-4-hydrogen" }, undefined, undefined, ctx);
+		assert.equal(first.content[0]!.text, "submitted answer\n\nsrc/b.ts:1-3 (def)\n```\nexport function cost() {\n\treturn 1;\n}\n```");
+		const [start] = t3.named("delegate_task");
+		assert.ok(String(start!.args.task).includes(NATIVE_INSTRUCTIONS), "native explorer gets inlined instructions and schema on run 1");
+		const spec = readSpec(delegationsDir(dir), parseMarker(String(start!.args.task))!.id)!;
+		assert.equal(spec.threadId, "thread-1", "spec records child threadId for submit_result");
+		assert.equal(spec.run, 1);
+
+		const second = await tool.execute("call-2", { question: "Follow-up?", model: "antigravity/gemini-4-hydrogen" }, undefined, undefined, ctx);
+		assert.equal(second.content[0]!.text, "plain text fallback answer");
+		const updatedSpec = readSpec(delegationsDir(dir), spec.id)!;
+		assert.equal(updatedSpec.run, 2);
 	});
 });

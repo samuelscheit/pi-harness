@@ -20,7 +20,7 @@ export interface McpServerConfig {
 	name: string;
 	version: string;
 	listTools: () => McpToolDefinition[];
-	callTool: (name: string, args: Record<string, unknown>) => Promise<McpCallResult>;
+	callTool: (name: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<McpCallResult>;
 }
 
 interface JsonRpcRequest {
@@ -33,7 +33,7 @@ interface JsonRpcRequest {
 const PROTOCOL_VERSION = "2024-11-05";
 
 /** Handle a single JSON-RPC message; returns `undefined` for notifications. */
-export async function handleJsonRpc(config: McpServerConfig, message: JsonRpcRequest): Promise<Record<string, unknown> | undefined> {
+export async function handleJsonRpc(config: McpServerConfig, message: JsonRpcRequest, signal?: AbortSignal): Promise<Record<string, unknown> | undefined> {
 	const { id, method, params } = message;
 	const isNotification = id === undefined;
 
@@ -74,7 +74,7 @@ export async function handleJsonRpc(config: McpServerConfig, message: JsonRpcReq
 			return { jsonrpc: "2.0", id, error: { code: -32602, message: "Missing tool name" } };
 		}
 		try {
-			const result = await config.callTool(toolName, toolArgs);
+			const result = await config.callTool(toolName, toolArgs, signal);
 			return { jsonrpc: "2.0", id, result };
 		} catch (error) {
 			return {
@@ -99,6 +99,8 @@ export function serveStdio(config: McpServerConfig): void {
 		process.stderr.write(`${args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ")}\n`);
 	};
 
+	const inFlight = new Map<string, AbortController>();
+	const requestKey = (id: string | number | null | undefined) => (id === undefined || id === null ? undefined : `${typeof id}:${id}`);
 	const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 	rl.on("line", (line) => {
 		const trimmed = line.trim();
@@ -112,11 +114,27 @@ export function serveStdio(config: McpServerConfig): void {
 			);
 			return;
 		}
-		handleJsonRpc(config, parsed)
+		if (parsed.method === "notifications/cancelled") {
+			const key = requestKey(parsed.params?.requestId as string | number | null | undefined);
+			const controller = key ? inFlight.get(key) : undefined;
+			if (controller) {
+				inFlight.delete(key!);
+				controller.abort(new Error(typeof parsed.params?.reason === "string" ? parsed.params.reason : "MCP request cancelled"));
+			}
+			return;
+		}
+		const key = requestKey(parsed.id);
+		const controller = key ? new AbortController() : undefined;
+		if (key && controller) inFlight.set(key, controller);
+		handleJsonRpc(config, parsed, controller?.signal)
 			.then((response) => {
+				if (key) inFlight.delete(key);
+				if (controller?.signal.aborted) return;
 				if (response !== undefined) process.stdout.write(`${JSON.stringify(response)}\n`);
 			})
 			.catch((error) => {
+				if (key) inFlight.delete(key);
+				if (controller?.signal.aborted) return;
 				if (parsed.id !== undefined) {
 					process.stdout.write(
 						`${JSON.stringify({ jsonrpc: "2.0", id: parsed.id, error: { code: -32603, message: error instanceof Error ? error.message : String(error) } })}\n`,

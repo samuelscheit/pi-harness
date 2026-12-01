@@ -341,6 +341,46 @@ describe("calls that outlast the detach time move to the background", () => {
 		assert.match(box.messages[0]!, /^Background call slow-[0-9a-f]{8} \(`slow`\) failed:\n\nexploded late$/);
 		assert.equal(box.messages.length, 1, "the fast call delivers nothing");
 	});
+
+	test("explore stays in the foreground even past detachAfterMs and never moves to the background", async () => {
+		const agentDir = join(dir, "agent");
+		const box = inbox();
+		const t3 = fakeT3(agentDir, [{ result: { answer: "slow explore finished", ranges: "" }, done: false, delayMs: 180 }]);
+		const config = createHarnessMcpConfig({
+			cwd: repoDir,
+			dataDir,
+			agentDir,
+			harnessRoot: dir,
+			conversationId: "mcp-explore-fg",
+			detachAfterMs: 50,
+			deliver: box.deliver,
+			t3Mcp: t3,
+			modelRuntime: async () => assert.fail("no in-process explorer inside T3"),
+		});
+		try {
+			const res = await call(config, 1, "explore", { question: "Slow question?" });
+			assert.ok(!res.result.isError, res.result.content[0]?.text);
+			assert.equal(res.result.content[0]!.text, "slow explore finished");
+			assert.equal(box.messages.length, 0, "explore did not detach to background");
+		} finally {
+			disposeT3Explorers("mcp-explore-fg", agentDir);
+		}
+	});
+
+	test("a delegated explorer thread whose spec excludes explore cannot call explore recursively", async () => {
+		const agentDir = join(dir, "agent");
+		writeSpec(delegationsDir(agentDir), { id: "exp-1", tools: ["read", "grep", "bash"], threadId: "thread:delegated-task:child-1", run: 1 });
+		const config = createHarnessMcpConfig({
+			cwd: repoDir,
+			dataDir,
+			agentDir,
+			harnessRoot: dir,
+			threadId: "thread:delegated-task:child-1",
+		});
+		const res = await call(config, 1, "explore", { question: "Nested?" });
+		assert.equal(res.result.isError, true);
+		assert.match(res.result.content[0]!.text, /not available in this delegated thread/);
+	});
 });
 
 /** Runs agy's `tool` CLI in `cwd` without blocking the event loop (a test server may answer it). */

@@ -17,8 +17,8 @@
 import { randomUUID } from "node:crypto";
 import { relative } from "node:path";
 import { canonical } from "../lib/workspace.ts";
-import { type DelegationSpec, type DelegationState, delegationMessage, delegationsDir, readSpec, readState, removeDelegation, touchSpec, writeSpec } from "../workflow/delegation.ts";
-import { type T3, T3Child } from "../workflow/t3.ts";
+import { type DelegationSpec, type DelegationState, delegationMessage, delegationsDir, readState, removeDelegation, writeSpec } from "../workflow/delegation.ts";
+import { isPiInstance, type T3, T3Child } from "../workflow/t3.ts";
 import { EXPLORER_MODEL, EXPLORER_TOOLS, MAX_TURNS, type Report, reportArguments, systemPrompt } from "./explorer.ts";
 import { targetKey } from "./model.ts";
 import { acquire, type Pool, poolKey, poolOf, release, remove, takePools } from "./pool.ts";
@@ -41,6 +41,15 @@ export const REPORT_SCHEMA = {
 	// required one failed submit_result's validation on every attempt (2026-11-23, a live t3 explorer).
 	required: ["answer"],
 } as const;
+
+/** Instructions inlined into the first message for non-Pi providers (e.g. Antigravity), which do not run Pi's `child.ts` extension. */
+export const NATIVE_INSTRUCTIONS = [
+	T3_SYSTEM,
+	"Do not call `explore` — you are the explorer. Inspect files directly using your read, search, and command tools.",
+	`\`submit_result\` JSON Schema:\n${JSON.stringify(REPORT_SCHEMA, null, 2)}`,
+].join("\n\n");
+
+const FAILED_STATUSES = new Set(["failed", "cancelled", "interrupted"]);
 
 interface T3Explorer {
 	busy: boolean;
@@ -105,13 +114,53 @@ export async function askT3(sessionId: string, env: T3ExplorerEnv, question: str
 		const run = async (message: string) => {
 			const n = ++explorer.runs;
 			turns++;
-			// The child reads its spec on every run; the sweep of day-old files may have taken it.
-			if (readSpec(dir, explorer.spec.id)) touchSpec(dir, explorer.spec.id);
-			else writeSpec(dir, explorer.spec);
+			const nativeProvider = !isPiInstance(providerInstanceId);
+			// Keep the spec fresh on disk with the current run number (and threadId once known), so both
+			// Pi children (which read it per run) and non-Pi children (`submit_result` via `specOfThread`) find it.
+			explorer.spec = { ...explorer.spec, run: n };
+			writeSpec(dir, explorer.spec);
 			explorer.child ??= new T3Child(env.t3, { title: `explore: ${headline(question).slice(0, 60)}`, role: "research", target: { providerInstanceId, model, options: t3Options } });
-			await explorer.child.run(delegationMessage(explorer.spec, n, message), `${explorer.spec.id}-run-${n}`, signal, () => undefined);
-			const done = await finalState(dir, explorer.spec.id, n, env.stateWaitMs ?? STATE_WAIT_MS, signal);
+			const body = nativeProvider && n === 1 ? `${NATIVE_INSTRUCTIONS}\n\nQuestion:\n${message}` : message;
+			await explorer.child.run(delegationMessage(explorer.spec, n, body), `${explorer.spec.id}-run-${n}`, signal, (ids) => {
+				if (ids.threadId && (explorer.spec.threadId !== ids.threadId || explorer.spec.run !== n)) {
+					explorer.spec = { ...explorer.spec, threadId: ids.threadId, run: n };
+					writeSpec(dir, explorer.spec);
+				}
+			});
 			signal.throwIfAborted();
+			const resolvedProvider = explorer.child.provider ?? providerInstanceId;
+			let done: DelegationState | undefined;
+			if (!isPiInstance(resolvedProvider)) {
+				if (FAILED_STATUSES.has(explorer.child.status)) {
+					throw new Error(`The explorer ${explorer.child.status} (t3 thread ${explorer.child.link ?? explorer.child.threadId}${explorer.child.summary ? `: ${explorer.child.summary.slice(0, 300)}` : ""})`);
+				}
+				const reported = readState(dir, explorer.spec.id);
+				if (reported?.run === n && reported.error) throw new Error(`The explorer failed: ${reported.error}`);
+				if (reported?.run === n && reported.submitted === true) {
+					done = {
+						sessionId: explorer.child.threadId ?? reported.sessionId ?? "",
+						cost: reported.cost ?? 0,
+						run: n,
+						done: true,
+						submitted: true,
+						result: reported.result,
+						...(reported.wrote ? { wrote: reported.wrote } : {}),
+					};
+				} else if (explorer.child.summary?.trim()) {
+					// A non-Pi explorer that answered in plain text without calling `submit_result`: return its answer rather than failing.
+					done = {
+						sessionId: explorer.child.threadId ?? "",
+						cost: 0,
+						run: n,
+						done: true,
+						submitted: true,
+						result: { answer: explorer.child.summary.trim(), ranges: "" },
+					};
+				}
+			} else {
+				done = await finalState(dir, explorer.spec.id, n, env.stateWaitMs ?? STATE_WAIT_MS, signal);
+				signal.throwIfAborted();
+			}
 			if (!done || done.run !== n) throw new Error(`The explorer reported no end of its run (t3 thread ${explorer.child.link ?? explorer.child.threadId}, status ${explorer.child.status || "unknown"}${explorer.child.summary ? `: ${explorer.child.summary.slice(0, 300)}` : ""})`);
 			if (done.error) throw new Error(`The explorer failed: ${done.error}`);
 			return done;

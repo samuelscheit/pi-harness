@@ -6,7 +6,18 @@ import { delegationsDir, parseMarker, writeState } from "../../extensions/workfl
 import { T3_PREFIX } from "../../extensions/workflow/t3.ts";
 
 /** What the child does for a run: its submitted result, files it wrote, or an error; `hang` never ends the run. */
-export type ChildRun = { result?: Record<string, unknown>; wrote?: string[]; error?: string; hang?: boolean };
+export type ChildRun = {
+	result?: Record<string, unknown>;
+	wrote?: string[];
+	error?: string;
+	hang?: boolean;
+	/** Write `done: false` (as Antigravity's `submit_result` does) or omit state file when `noState: true`. */
+	done?: boolean;
+	noState?: boolean;
+	summary?: string;
+	status?: string;
+	delayMs?: number;
+};
 
 export interface Call {
 	name: string;
@@ -18,13 +29,21 @@ export function fakeT3(agentDir: string, runs: ChildRun[]) {
 	const calls: Call[] = [];
 	let threads = 0;
 	const hang = (signal?: AbortSignal) => new Promise<never>((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason), { once: true }));
-	let hanging = false;
+	let current: ChildRun = {};
 	const play = (message: string) => {
 		const marker = parseMarker(message)!;
 		const step = runs.shift() ?? { error: "unscripted run" };
-		hanging = step.hang === true;
-		if (hanging) return;
-		writeState(delegationsDir(agentDir), marker.id, { sessionId: "child-session", cost: 0, run: marker.run, done: true, ...(step.result ? { submitted: true, result: step.result } : {}), ...(step.wrote ? { wrote: step.wrote } : {}), ...(step.error ? { error: step.error } : {}) });
+		current = step;
+		if (step.hang === true || step.noState === true) return;
+		writeState(delegationsDir(agentDir), marker.id, {
+			sessionId: "child-session",
+			cost: 0,
+			run: marker.run,
+			done: step.done ?? true,
+			...(step.result ? { submitted: true, result: step.result } : {}),
+			...(step.wrote ? { wrote: step.wrote } : {}),
+			...(step.error ? { error: step.error } : {}),
+		});
 	};
 	const executeTool = async (name: string, args: unknown, options?: { signal?: AbortSignal }) => {
 		const bare = name.slice(T3_PREFIX.length);
@@ -35,16 +54,25 @@ export function fakeT3(agentDir: string, runs: ChildRun[]) {
 			case "delegate_task": {
 				threads++;
 				play(String(a.task));
-				return data({ taskId: `task-${threads}`, childThreadId: `thread-${threads}`, link: `t3://thread-${threads}`, childRunId: "run-1", status: hanging ? "running" : "completed", waitTimedOut: hanging });
+				if (current.delayMs) await new Promise((resolve) => setTimeout(resolve, current.delayMs));
+				return data({
+					taskId: `task-${threads}`,
+					childThreadId: `thread-${threads}`,
+					link: `t3://thread-${threads}`,
+					childRunId: "run-1",
+					status: current.hang ? "running" : (current.status ?? "completed"),
+					waitTimedOut: current.hang === true,
+				});
 			}
 			case "t3_thread_send":
 				play(String(a.message));
+				if (current.delayMs) await new Promise((resolve) => setTimeout(resolve, current.delayMs));
 				return data({ runId: `run-${calls.length}` });
 			case "t3_thread_wait":
-				if (hanging) await hang(options?.signal);
-				return data({ status: "idle" });
+				if (current.hang) await hang(options?.signal);
+				return data({ status: current.status ?? "idle" });
 			case "task_status":
-				return data({ summary: "done" });
+				return data({ summary: current.summary ?? "done" });
 			case "task_cancel":
 				return data({ cancelled: true });
 			default:

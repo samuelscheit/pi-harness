@@ -6,20 +6,25 @@
 // answers at once and keeps running in this process. Its result is written to a file and, inside
 // a T3 thread, queued to the thread as a new message, which wakes the agent as Pi's background
 // work does.
+//
+// `WAITING_TOOLS` (e.g. `explore`) stay in the foreground, matching Pi's `extensions/background`:
+// their result is what the caller needs next and should never be detached to the background.
 
 import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { DETACH_AFTER_MS } from "../../extensions/background/index.ts";
+import { DETACH_AFTER_MS, WAITING_TOOLS } from "../../extensions/background/index.ts";
 import type { McpCallResult } from "./protocol.ts";
 
-export type CallTool = (name: string, args: Record<string, unknown>) => Promise<McpCallResult>;
+export type CallTool = (name: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<McpCallResult>;
 
 export interface DetachOptions {
 	/** Where the results of background calls are written. */
 	dir: string;
 	/** How long a call stays in the foreground; default `DETACH_AFTER_MS`. */
 	afterMs?: number;
+	/** Tools that stay in the foreground however long they run; default `WAITING_TOOLS`. */
+	keepForeground?: readonly string[];
 	/** Hands a background call's result to the agent as a new message (T3's thread queue); none outside T3. */
 	deliver?: (message: string) => Promise<void>;
 }
@@ -31,7 +36,9 @@ const failure = (error: unknown): McpCallResult => ({ content: [{ type: "text", 
 /** `call`, answering with a background notice for calls that outlast `afterMs`. */
 export function detachLongCalls(call: CallTool, options: DetachOptions): CallTool {
 	const afterMs = options.afterMs ?? DETACH_AFTER_MS;
-	return async (name, args) => {
+	const keepForeground = new Set(options.keepForeground ?? WAITING_TOOLS);
+	return async (name, args, signal) => {
+		if (keepForeground.has(name)) return call(name, args, signal);
 		const work = call(name, args).catch(failure);
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const moved = new Promise<undefined>((resolve) => {
