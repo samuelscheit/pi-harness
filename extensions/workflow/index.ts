@@ -38,7 +38,7 @@ import { delegationsDir, sweepDelegations } from "./delegation.ts";
 
 import { HARNESS_WORKFLOWS, type Library, loadWorkflows, problemText, projectWorkflowsDir, type SavedWorkflow, savedRun, type WorkflowProblem } from "./library.ts";
 import { captureWorktreeBaseline, recordWorktreeChanges, sessionFiles } from "../bash/commit.ts";
-import { INLINE_FILE, MAX_WAIT_MS, type ResumeRequest, type RunEnv, resumeWorkflow, runWorkflow, type ToolOutcome, type WorkflowDetails, type WorkflowResult } from "./run.ts";
+import { INLINE_FILE, MAX_WAIT_MS, type ResumeRequest, type RunEnv, resumeWorkflow, runWorkflow, type ToolOutcome, type WorkflowDetails, type WorkflowResult, workflowOwnPaths } from "./run.ts";
 import { sessionJobs } from "../background/jobs.ts";
 import { reportWork } from "../background/work.ts";
 import { ParentTurn, type ParentTurnOptions, parentTurn, WAKE_MESSAGE, WAKE_TEXT } from "./parent-turn.ts";
@@ -192,11 +192,15 @@ export default function workflow(pi: ExtensionAPI, options: WorkflowExtensionOpt
 			},
 			onUpdate: (details) => onUpdate?.({ content: [{ type: "text", text: [headline, ...details.log].filter(Boolean).join("\n") }], details }),
 		};
+		const savedBaseline = start.kind === "new" && start.entry.name ? captureWorktreeBaseline(sessionFiles(sessionId), env.cwd) : undefined;
 		let result: WorkflowResult;
 		try {
 			result = start.kind === "new" ? await runWorkflow(start.entry, start.budget, env) : await resumeWorkflow(start.request, env);
 		} finally {
 			if (runId !== undefined && jobs.runs.delete(runId)) reportWork(jobs);
+		}
+		if (savedBaseline && result.details.ok) {
+			recordWorktreeChanges(sessionFiles(sessionId), savedBaseline, workflowOwnPaths(result, env.cwd));
 		}
 		const { details, usage } = result;
 		recordRun(pi, sessionId, { id: details.id, state: "ended", status: details.status });
@@ -296,16 +300,7 @@ export default function workflow(pi: ExtensionAPI, options: WorkflowExtensionOpt
 			promptGuidelines: saved.meta.guidelines,
 			// SAFETY: Pi validates arguments against any JSON Schema (pi-schema), not only TypeBox values; metaProblem checked it is an object schema.
 			parameters: saved.meta.parameters as unknown as TSchema,
-			execute: async (callId, params, signal, onUpdate, ctx) => {
-				const start = await savedRun(saved, params as Record<string, unknown>, ctx.cwd);
-				const files = sessionFiles(ctx.sessionManager.getSessionId());
-				const baseline = captureWorktreeBaseline(files, start.cwd);
-				try {
-					return await run(callId, { kind: "new", ...start }, signal, onUpdate, ctx);
-				} finally {
-					if (baseline) recordWorktreeChanges(files, baseline);
-				}
-			},
+			execute: async (callId, params, signal, onUpdate, ctx) => run(callId, { kind: "new", ...(await savedRun(saved, params as Record<string, unknown>, ctx.cwd)) }, signal, onUpdate, ctx),
 		});
 	};
 

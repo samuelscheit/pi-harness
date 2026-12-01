@@ -298,11 +298,27 @@ describe("agy lifecycle hooks", () => {
 		const harness = (ToolName: string, Arguments: unknown) => ({ ServerName: HARNESS_MCP_SERVER, ToolName, Arguments });
 
 		for (const tool of CONVERSATION_TOOLS) assert.deepEqual(pre(harness(tool, { cwd: "x" })), { Arguments: { cwd: "x", [CONVERSATION_ARG]: "agy-o" } }, tool);
+		assert.deepEqual(pre(harness("lexde_codemod", { file: "a.ts" })), { Arguments: { file: "a.ts", [CONVERSATION_ARG]: "agy-o" } }, "saved workflow via call_mcp_tool gets conversation_id");
+		assert.deepEqual(
+			handleHookEvent({ hookEventName: "PreToolUse", conversationId: "agy-o", toolCall: { name: "mcp_pi-harness_workflow", args: { code: "return 1" } } }, opts).overwrite,
+			{ [CONVERSATION_ARG]: "agy-o" },
+			"direct mcp_pi-harness_workflow gets conversation_id",
+		);
+		assert.deepEqual(
+			handleHookEvent({ hookEventName: "PreToolUse", conversationId: "agy-o", toolCall: { name: "mcp_pi-harness_lexde_codemod", args: { file: "a.ts" } } }, opts).overwrite,
+			{ [CONVERSATION_ARG]: "agy-o" },
+			"direct mcp_pi-harness_<saved> gets conversation_id",
+		);
 		assert.deepEqual(pre(harness("goal", '{"action":"show"}')), { Arguments: JSON.stringify({ action: "show", [CONVERSATION_ARG]: "agy-o" }) }, "string arguments stay a string");
 		assert.deepEqual(pre(harness("goal", undefined)), { Arguments: { [CONVERSATION_ARG]: "agy-o" } }, "no arguments");
 		assert.deepEqual(pre(harness("goal", { [CONVERSATION_ARG]: "made-up" })), { Arguments: { [CONVERSATION_ARG]: "agy-o" } }, "a model's own id is replaced");
 		assert.equal(pre(harness("goal", { [CONVERSATION_ARG]: "agy-o" })), undefined, "already right: no change notice");
-		assert.equal(pre(harness("workflow", { code: "return 1" })), undefined, "a tool that keys nothing on the conversation");
+		assert.equal(pre(harness("submit_result", { ok: true })), undefined, "submit_result keys on threadId, not conversation_id");
+		assert.equal(
+			handleHookEvent({ hookEventName: "PreToolUse", conversationId: "agy-o", toolCall: { name: "mcp_pi-harness_submit_result", args: { ok: true } } }, opts).overwrite,
+			undefined,
+			"direct mcp_pi-harness_submit_result is not overwritten",
+		);
 		assert.equal(pre({ ServerName: "t3-code", ToolName: "goal", Arguments: {} }), undefined, "another server's tool");
 
 		process.env.T3CODE_THREAD_ID = "terminal-thread";
@@ -317,13 +333,17 @@ describe("agy lifecycle hooks", () => {
 		}
 	});
 
-	test("the MCP server declares the conversation argument on exactly the conversation-keyed tools", async () => {
-		const mcp = createHarnessMcpConfig({ cwd: repoDir, dataDir, harnessRoot: harnessDir, t3Mcp: null });
-		const declaring = mcp
-			.listTools()
+	test("the MCP server declares the conversation argument on all conversation-keyed tools including workflow and saved workflows", async () => {
+		const mcp = createHarnessMcpConfig({ cwd: repoDir, dataDir, harnessRoot: harnessDir, t3Mcp: null, threadId: "thread:delegated-task:x" });
+		const tools = mcp.listTools();
+		const declaring = tools
 			.filter((tool) => CONVERSATION_ARG in ((tool.inputSchema.properties as Record<string, unknown> | undefined) ?? {}))
 			.map((tool) => tool.name);
-		assert.deepEqual(declaring.sort(), [...CONVERSATION_TOOLS].sort());
+		const expected = tools.map((t) => t.name).filter((name) => name !== "submit_result");
+		assert.deepEqual(declaring.sort(), expected.sort());
+		assert.ok(declaring.includes("workflow"));
+		assert.ok(declaring.includes("fix_loop"));
+		assert.ok(!declaring.includes("submit_result"));
 	});
 
 	test("under T3 a turn's end brings one continuation: PostInvocation or Stop, whichever comes first", async () => {

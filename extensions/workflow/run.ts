@@ -169,6 +169,39 @@ export interface WorkflowResult {
 	text: string;
 	details: WorkflowDetails;
 	usage?: Usage;
+	/** Raw return value of the workflow script (in-process callers only). */
+	value?: unknown;
+}
+
+const stringList = (raw: unknown): string[] =>
+	Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string" && item.trim().length > 0) : [];
+
+/**
+ * Canonical paths explicitly owned by a successful workflow run: runner-tracked writes
+ * (`details.changedFiles`, excluding `details.othersChangedFiles`) plus paths explicitly declared
+ * in the workflow's return value (`changed_files`, `changedFiles`, `wrote`), minus any paths
+ * attributed to others (`changedByOthers`, `changed_by_others`). Returns `[]` on failed runs.
+ */
+export function workflowOwnPaths(result: WorkflowResult, workflowCwd: string): string[] {
+	if (!result.details.ok) return [];
+	const toAbs = (path: string) => canonical(resolve(workflowCwd, path));
+	const raw = result.value && typeof result.value === "object" ? (result.value as Record<string, unknown>) : undefined;
+	const excluded = new Set<string>([
+		...stringList(raw?.changedByOthers).map(toAbs),
+		...stringList(raw?.changed_by_others).map(toAbs),
+	]);
+	const declared = new Set<string>([
+		...stringList(raw?.changed_files).map(toAbs),
+		...stringList(raw?.changedFiles).map(toAbs),
+		...stringList(raw?.wrote).map(toAbs),
+	]);
+	const others = new Set(result.details.othersChangedFiles.map(canonical));
+	for (const path of result.details.changedFiles) {
+		const abs = canonical(path);
+		if (!others.has(abs)) declared.add(abs);
+	}
+	for (const path of excluded) declared.delete(path);
+	return [...declared];
 }
 
 class BudgetExceeded extends Error {
@@ -646,7 +679,7 @@ async function execute(header: RunHeader, recorded: readonly JournalEntry[], jou
 				runtime: env.runtime,
 				agentDir: env.agentDir,
 				...(env.model ? { model: env.model } : {}),
-				...(executeTool ? { askUp: askUser } : {}),
+				...(executeTool && (!env.toolNames || env.toolNames.includes("ask_user")) ? { askUp: askUser } : {}),
 				header: () => phases.header(),
 				sessionDir: env.sessionDir,
 				parentSessionFile: env.parentSessionFile,
@@ -775,7 +808,7 @@ async function execute(header: RunHeader, recorded: readonly JournalEntry[], jou
 		release();
 		unlock();
 	}
-	return { text, details, ...(usage ? { usage } : {}) };
+	return { text, details, ...(usage ? { usage } : {}), ...(failure === undefined ? { value } : {}) };
 }
 
 function report(details: WorkflowDetails, value: unknown, failed: boolean, lines: string[], cwd: string, calls: { unused: string[]; cutOff: string[]; retry: number }): string {

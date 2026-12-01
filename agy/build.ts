@@ -77,7 +77,7 @@ export function buildAgyPlugin(options: BuildAgyPluginOptions = {}): BuildAgyPlu
 			SessionStart: [{ type: "command", command: hookCmd("SessionStart"), timeout: 15 }],
 			PreToolUse: [
 				{
-					matcher: "run_command|replace_file_content|multi_replace_file_content|write_to_file|call_mcp_tool|.*t3_thread_wait.*",
+					matcher: "run_command|replace_file_content|multi_replace_file_content|write_to_file|call_mcp_tool|mcp_pi-harness_.*|.*t3_thread_wait.*",
 					hooks: [{ type: "command", command: hookCmd("PreToolUse"), timeout: 15 }],
 				},
 			],

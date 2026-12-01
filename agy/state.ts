@@ -54,7 +54,7 @@ export const CONVERSATION_ARG = "conversation_id";
  * session). Outside T3, agy starts the MCP server once without the conversation's id in its
  * environment, so the PreToolUse hook writes the hooks' key into these calls as `CONVERSATION_ARG`.
  */
-export const CONVERSATION_TOOLS: ReadonlySet<string> = new Set(["goal", "edit_blocks", "note_improvement", "explore"]);
+export const CONVERSATION_TOOLS: ReadonlySet<string> = new Set(["goal", "edit_blocks", "note_improvement", "explore", "workflow"]);
 
 /** Safe filename component derived from an arbitrary conversation id. */
 export function safeId(id: string): string {

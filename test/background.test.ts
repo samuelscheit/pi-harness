@@ -432,4 +432,47 @@ describe("long tool calls move to the background", () => {
 		assert.match(textOf(reports(s)[0]!.content), /done: slow$/);
 		assert.equal(jobsOf(s).size, 0);
 	});
+
+	test("workflow foregroundControl calls (show/stop) ignore waitMs and stay foreground", async () => {
+		const cwd = mkdtempSync(join(dir, "repo-wf-ctrl-"));
+		const settingsManager = SettingsManager.inMemory({});
+		const wfTool = (pi: ExtensionAPI) => {
+			pi.registerTool({
+				name: "workflow",
+				label: "workflow",
+				description: "Simulated workflow control tool.",
+				parameters: Type.Object({ show: Type.Optional(Type.String()), waitMs: Type.Optional(Type.Number()) }),
+				async execute(_id, params) {
+					await sleep(60);
+					return { content: [{ type: "text", text: `shown: ${params.show}` }], details: undefined };
+				},
+			});
+		};
+		const resourceLoader = new DefaultResourceLoader({
+			cwd,
+			agentDir: dir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noContextFiles: true,
+			extensionFactories: [(pi: ExtensionAPI) => background(pi, { detachAfterMs: DETACH_MS, logRoot: join(dir, "logs"), backgroundTools: ["workflow"] }), wfTool],
+		});
+		await resourceLoader.reload();
+		const { session: s } = await createAgentSession({
+			cwd,
+			agentDir: dir,
+			model: runtime.getModel("faux", "faux-1"),
+			modelRuntime: runtime,
+			resourceLoader,
+			sessionManager: SessionManager.create(cwd, join(dir, "sessions")),
+			settingsManager,
+		});
+		await s.bindExtensions({ onError: (error) => extensionErrors.push(`${error.event}: ${error.error}`) });
+		open.push(s);
+
+		respond(call("workflow", { show: "run-1", waitMs: 10 }), fauxAssistantMessage("Shown."));
+		await s.prompt("show");
+		assert.equal(toolTexts(s)[0], "shown: run-1");
+		assert.equal(jobsOf(s).size, 0);
+	});
 });

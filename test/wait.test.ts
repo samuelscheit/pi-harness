@@ -466,3 +466,19 @@ describe("an interpreter one-liner that sleeps counts as sleep", () => {
 		assert.deepEqual(filePolls("until curl -s localhost:3000; do python3 -c 'import time; time.sleep(1)'; done"), []);
 	});
 });
+
+describe("cached parse preserves fresh per-occurrence loop identity", () => {
+	test("duplicate bash -c gh poll loops are still refused and never bypass POLL_LIMIT_S by summing sleeps", () => {
+		const cmd = "bash -c 'while true; do gh pr list; sleep 35; done' & bash -c 'while true; do gh pr list; sleep 35; done'";
+		const polls = fastGhPolls(cmd);
+		assert.equal(polls.length, 2);
+		assert.deepEqual(polls.map((p) => p.seconds), [35, 35]);
+		assert.match(waitRefusal(cmd)!, /polls GitHub in a loop that sleeps under 60s per iteration/);
+	});
+
+	test("duplicate bash -c 5s readiness loops do not falsely trigger SLEEP_LIMIT_S", () => {
+		const cmd = "bash -c 'until curl -s localhost:3000; do sleep 5; done' && bash -c 'until curl -s localhost:3000; do sleep 5; done'";
+		assert.deepEqual(foregroundWaits(cmd), []);
+		assert.equal(waitRefusal(cmd), undefined);
+	});
+});

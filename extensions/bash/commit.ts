@@ -27,7 +27,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { commandsIn, type GitCommand, gitCommand, gitOptions, refusalText } from "./commands.ts";
 import { withGitConfig } from "./git-env.ts";
 
@@ -112,9 +112,11 @@ function headBlobAt(top: string, path: string): string | null {
 	return git(top, ["rev-parse", "-q", "--verify", `HEAD:${rel}`])?.trim() || null;
 }
 
-/** Canonical paths listed by `git status` (modified, deleted, renamed, untracked) in repository `top`. */
-function dirtyPaths(top: string): Set<string> {
-	const fields = (git(top, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=all"]) ?? "").split("\0");
+/** Canonical paths listed by `git status` (modified, deleted, renamed, untracked) in `top`; undefined on git failure (fail closed). */
+function dirtyPaths(top: string): Set<string> | undefined {
+	const output = git(top, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=all"]);
+	if (output === undefined) return undefined;
+	const fields = output.split("\0");
 	const paths = new Set<string>();
 	for (let i = 0; i < fields.length; i++) {
 		const field = fields[i]!;
@@ -129,6 +131,19 @@ function dirtyPaths(top: string): Set<string> {
 	return paths;
 }
 
+/** Index blob ids for `paths`; undefined when `git ls-files` fails (fail closed). */
+function indexBlobsStrict(top: string, paths: readonly string[]): Map<string, string> | undefined {
+	const blobs = new Map<string, string>();
+	if (paths.length === 0) return blobs;
+	const output = git(top, ["--literal-pathspecs", "ls-files", "-s", "-z", "--", ...paths]);
+	if (output === undefined) return undefined;
+	for (const line of nulList(output)) {
+		const match = /^\d+ ([0-9a-f]+) \d\t(.*)$/s.exec(line);
+		if (match) blobs.set(match[2]!, match[1]!);
+	}
+	return blobs;
+}
+
 interface BaselineEntry {
 	blob: string | null;
 	clean: boolean;
@@ -141,22 +156,39 @@ interface BaselineEntry {
 export interface WorktreeBaseline {
 	top: string;
 	before: Map<string, BaselineEntry>;
+	/** `changes` count of every record in `files` when the baseline was captured. */
+	beforeChanges: Map<string, number>;
 }
 
 /**
  * Snapshot dirty/untracked paths in `cwd`'s git repository before a saved workflow runs, recording
- * whether each already-dirty path was cleanly owned by this session or had pre-existing foreign edits.
+ * whether each already-dirty path was clean against HEAD (in BOTH worktree and index) or already
+ * cleanly owned by this session. Fails closed (returns undefined) if git status/index cannot be read.
  */
 export function captureWorktreeBaseline(files: SessionFiles, cwd: string): WorktreeBaseline | undefined {
 	const rawTop = git(cwd, ["rev-parse", "--show-toplevel"])?.trim();
 	if (!rawTop) return undefined;
 	const top = canonical(rawTop);
+	const dirty = dirtyPaths(top);
+	if (!dirty) return undefined;
+	const dirtyList = [...dirty];
+	const rels = dirtyList.map((path) => relative(top, path).split(sep).join("/"));
+	const index = indexBlobsStrict(top, rels);
+	if (!index) return undefined;
+
 	const before = new Map<string, BaselineEntry>();
-	for (const path of dirtyPaths(top)) {
+	for (let i = 0; i < dirtyList.length; i++) {
+		const path = dirtyList[i]!;
+		const rel = rels[i]!;
 		const blob = fileBlob(path);
-		const clean = blob === headBlobAt(top, path);
+		const head = headBlobAt(top, path);
+		const indexBlob = index.get(rel) ?? null;
+		// Clean against HEAD only when BOTH working tree and index match HEAD (never whitewash staged MM/AD).
+		const clean = blob === head && indexBlob === head;
 		const record = files.files.get(path);
-		const owned = clean || (record !== undefined && !record.foreign && record.last === blob);
+		const owned =
+			clean ||
+			(record !== undefined && !record.foreign && record.last === blob && (indexBlob === head || indexBlob === blob));
 		before.set(path, {
 			blob,
 			clean,
@@ -165,46 +197,95 @@ export function captureWorktreeBaseline(files: SessionFiles, cwd: string): Workt
 			...(record?.foreign ? { priorForeign: record.foreign } : {}),
 		});
 	}
-	return { top, before };
+	const beforeChanges = new Map<string, number>();
+	for (const [path, record] of files.files) beforeChanges.set(path, record.changes);
+	return { top, before, beforeChanges };
 }
 
 /**
- * Record files whose working-tree content changed since `baseline` in `files`:
- * - files that were clean against HEAD (or already cleanly owned by this session) before the run
- *   become own-writes so subsequent commits succeed;
- * - files with pre-existing foreign edits are NEVER whitewashed (untouched ones are skipped,
- *   modified ones are marked `foreign` so commits remain refused).
+ * Record explicitly declared `ownPaths` whose working-tree content changed since `baseline` in `files`:
+ * - never claims arbitrary worktree diffs outside `ownPaths` (protects concurrent foreign edits);
+ * - fails closed (returns `false`) if git status cannot be read;
+ * - if a nested edit tool (`tools.edit_blocks` / `tools.edit`) updated a path during the run and its
+ *   final blob diverged from that tool's `cur.last`, marks it `foreign` instead of whitewashing;
+ * - files that started clean against HEAD (and were not marked foreign during this run) reset stale
+ *   pre-run `foreign`, matching `changeEnds`;
+ * - files with pre-existing foreign edits (including staged MM/AD or renamed foreign files) are NEVER
+ *   whitewashed.
+ *
+ * Returns `true` iff `files` was mutated.
  */
-export function recordWorktreeChanges(files: SessionFiles, baseline: WorktreeBaseline): { recorded: string[]; foreign: string[] } {
-	const candidates = new Set<string>([...baseline.before.keys(), ...dirtyPaths(baseline.top)]);
-	const recorded: string[] = [];
-	const foreign: string[] = [];
-	for (const path of candidates) {
+export function recordWorktreeChanges(
+	files: SessionFiles,
+	baseline: WorktreeBaseline,
+	ownPaths: readonly string[],
+): boolean {
+	if (ownPaths.length === 0) return false;
+	if (dirtyPaths(baseline.top) === undefined) return false;
+
+	const foreignBeforeBlobs = new Set<string>();
+	for (const entry of baseline.before.values()) {
+		if (!entry.clean && !entry.owned && entry.blob !== null) foreignBeforeBlobs.add(entry.blob);
+	}
+
+	let mutated = false;
+	for (const rawPath of ownPaths) {
+		const path = canonical(rawPath);
+		const rel = relative(baseline.top, path);
+		if (!rel || rel.startsWith("..") || isAbsolute(rel)) continue;
+
 		const prev = baseline.before.get(path);
 		const afterBlob = fileBlob(path);
-		const changed = prev ? afterBlob !== prev.blob : afterBlob !== headBlobAt(baseline.top, path);
+		const head = headBlobAt(baseline.top, path);
+		const changed = prev ? afterBlob !== prev.blob : afterBlob !== head;
 		if (!changed) continue;
+
 		const cur = files.files.get(path);
-		if (!prev || prev.clean || prev.owned) {
-			if (cur?.foreign) {
-				files.files.set(path, { last: afterBlob, foreign: cur.foreign, changes: cur.changes + 1 });
-				foreign.push(path);
-			} else if (cur && cur.last === afterBlob) {
-				recorded.push(path);
-			} else {
-				files.files.set(path, { last: afterBlob, changes: (cur?.changes ?? 0) + 1 });
-				recorded.push(path);
+		const beforeChanges = baseline.beforeChanges.get(path);
+		const updatedDuringRun = cur !== undefined && cur.changes !== beforeChanges;
+
+		if (updatedDuringRun) {
+			if (cur.foreign) continue;
+			if (cur.last !== afterBlob) {
+				files.files.set(path, {
+					last: afterBlob,
+					foreign: "changed since your last edit (by another agent or a command)",
+					changes: cur.changes + 1,
+				});
+				mutated = true;
 			}
+			continue;
+		}
+
+		const startedClean = !prev || prev.clean;
+		if (startedClean || prev.owned) {
+			// Guard against a renamed pre-existing foreign dirty file being claimed as a new own file.
+			if (!prev && head === null && afterBlob !== null && foreignBeforeBlobs.has(afterBlob)) {
+				const vanishedForeign = [...baseline.before.entries()].some(
+					([oldPath, entry]) => !entry.clean && !entry.owned && entry.blob === afterBlob && fileBlob(oldPath) === null,
+				);
+				if (vanishedForeign) {
+					files.files.set(path, {
+						last: afterBlob,
+						foreign: "had uncommitted changes before your first edit",
+						changes: (cur?.changes ?? 0) + 1,
+					});
+					mutated = true;
+					continue;
+				}
+			}
+			// Matches `changeEnds`: starting clean against HEAD clears stale pre-run `foreign`.
+			files.files.set(path, { last: afterBlob, changes: (cur?.changes ?? 0) + 1 });
+			mutated = true;
 		} else {
 			const why =
-				cur?.foreign ??
 				prev.priorForeign ??
 				(prev.hadRecord ? "changed by someone else between your edits" : "had uncommitted changes before your first edit");
 			files.files.set(path, { last: afterBlob, foreign: why, changes: (cur?.changes ?? 0) + 1 });
-			foreign.push(path);
+			mutated = true;
 		}
 	}
-	return { recorded, foreign };
+	return mutated;
 }
 
 /** An edit or write of `path` (absolute) starts: what it starts from. */

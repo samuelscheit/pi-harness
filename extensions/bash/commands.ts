@@ -173,17 +173,44 @@ export function scriptOf({ name, args }: RunCommand): string | undefined {
  * (`bash -c`, `eval`) runs where the command does. A `[[ … ]]` test counts as the command `[[`
  * with its expression's words as arguments, like `[ … ]` does as `[`.
  */
+/**
+ * Clone cached commands while assigning a fresh per-occurrence token object for each distinct loop
+ * node, so repeated occurrences of the same `bash -c '...'` or cached script never collide by
+ * `command.loop` object identity in callers like `wait.ts`.
+ */
+function cloneWithFreshLoops(commands: readonly RunCommand[]): RunCommand[] {
+	const loopTokens = new Map<SyntaxNode, SyntaxNode>();
+	const freshLoop = (node: SyntaxNode): SyntaxNode => {
+		let token = loopTokens.get(node);
+		if (!token) {
+			token = { ...node };
+			loopTokens.set(node, token);
+		}
+		return token;
+	};
+	return commands.map((command) => {
+		if (!command.loop && !command.loops) return command;
+		const loops = command.loops?.map(freshLoop);
+		const loop = command.loop ? freshLoop(command.loop) : undefined;
+		return { ...command, ...(loop ? { loop } : {}), ...(loops ? { loops } : {}) };
+	});
+}
+
 export function commandsIn(source: string, context: Context = {}, expand: Expand = {}): RunCommand[] {
 	const topLevel = !context.background && context.loop === undefined && !context.loops?.length;
 	const cacheKey = topLevel ? `${expand.assignments ? "1" : "0"}\0${source}` : undefined;
 	if (cacheKey !== undefined) {
 		const cached = lruGet(commandsCache, cacheKey);
-		if (cached) return [...cached];
+		if (cached) return cloneWithFreshLoops(cached);
 	}
 	const found: RunCommand[] = [];
 	const visit = (node: SyntaxNode, context: Context) => {
 		if ((node.type === "Statement" && node.background) || node.type === "Coproc") context = { ...context, background: true };
-		if (LOOPS.has(node.type)) context = { ...context, loop: node, loops: [...(context.loops ?? []), node] };
+		if (LOOPS.has(node.type)) {
+			// Fresh per-occurrence loop identity even when `parseBash(source)` hits the AST cache.
+			const loopToken: SyntaxNode = { ...node };
+			context = { ...context, loop: loopToken, loops: [...(context.loops ?? []), loopToken] };
+		}
 		const where = { ...(context.background ? { background: true } : {}), ...(context.loop ? { loop: context.loop, loops: context.loops } : {}) };
 		if (node.type === "TestCommand") found.push({ name: "[[", args: testWords(node.expression), text: source.slice(node.pos, node.end), env: {}, ...where });
 		if (node.type === "Command") {
@@ -197,7 +224,7 @@ export function commandsIn(source: string, context: Context = {}, expand: Expand
 	};
 	visit(parseBash(source), context);
 	if (cacheKey !== undefined) lruSet(commandsCache, cacheKey, found);
-	return [...found];
+	return cacheKey !== undefined ? cloneWithFreshLoops(found) : found;
 }
 
 /**

@@ -214,7 +214,7 @@ describe("the refusal", () => {
 });
 
 describe("worktree baseline own-writes tracking for saved workflows", () => {
-	test("records clean workflow edits and new files while never whitewashing pre-existing foreign edits", () => {
+	test("records only explicitly declared clean ownPaths and never whitewashes pre-existing or concurrent foreign edits", () => {
 		// Pre-existing state before workflow runs:
 		// - a.ts: clean against HEAD
 		// - b.ts: pre-existing foreign edit (workflow will also touch it)
@@ -230,20 +230,26 @@ describe("worktree baseline own-writes tracking for saved workflows", () => {
 		const baseline = captureWorktreeBaseline(files(), repo);
 		assert.ok(baseline);
 
-		// Simulate saved workflow changing files directly (e.g. via shell codemod).
+		// Simulate saved workflow changing declared files, PLUS a concurrent foreign agent editing an unrelated file.
 		writeFileSync(join(repo, "a.ts"), "codemod-a\n");
 		writeFileSync(join(repo, "new-wf.ts"), "codemod-new\n");
 		writeFileSync(join(repo, "own-prev.ts"), "mine-v2\n");
 		writeFileSync(join(repo, "b.ts"), "foreign-before\ncodemod-b\n");
 		writeFileSync(join(repo, "hijacked.ts"), "foreign-in-between\ncodemod-h\n");
+		other("concurrent-foreign.ts", "other-agent-concurrent\n");
 
-		const res = recordWorktreeChanges(files(), baseline);
-		assert.equal(res.recorded.length, 3);
-		assert.equal(res.foreign.length, 2);
+		const declared = ["a.ts", "new-wf.ts", "own-prev.ts", "b.ts", "hijacked.ts"].map((p) => join(repo, p));
+		assert.equal(recordWorktreeChanges(files(), baseline, []), false, "empty ownPaths mutates nothing");
+		assert.equal(recordWorktreeChanges(files(), baseline, declared), true);
 
 		// Clean workflow edits and previously owned edits are allowed to commit.
 		assert.equal(refusal("git commit --only a.ts -m x"), undefined);
 		assert.equal(refusal("git add new-wf.ts own-prev.ts && git commit -m x"), undefined);
+
+		// Concurrent foreign edit (not in ownPaths) MUST remain blocked.
+		assert.deepEqual(refused("git add concurrent-foreign.ts && git commit -m x"), [
+			"concurrent-foreign.ts: not changed by your edit or write tools in this session",
+		]);
 
 		// Pre-existing foreign edits MUST remain blocked (even when the workflow also edited them!).
 		assert.deepEqual(refused("git commit --only b.ts -m x"), ["b.ts: had uncommitted changes before your first edit"]);
@@ -253,5 +259,78 @@ describe("worktree baseline own-writes tracking for saved workflows", () => {
 		// A later foreign edit after the workflow ended is still caught.
 		other("a.ts", "foreign-after\n");
 		assert.deepEqual(refused("git commit --only a.ts -m x"), ["a.ts: changed since your last edit (by another agent or a command)"]);
+	});
+
+	test("pre-existing staged foreign edits (MM reverted to HEAD and AD staged-new-then-deleted) are never treated as clean", () => {
+		// Case 1: staged foreign edit on a.ts, then worktree reverted to HEAD (`M `).
+		other("a.ts", "staged-foreign\n");
+		git("add", "a.ts");
+		other("a.ts", "a\n");
+
+		// Case 2: staged new foreign file, then deleted from worktree (`AD`).
+		other("staged-del.ts", "staged-new-foreign\n");
+		git("add", "staged-del.ts");
+		unlinkSync(join(repo, "staged-del.ts"));
+
+		const baseline = captureWorktreeBaseline(files(), repo);
+		assert.ok(baseline);
+
+		// Workflow now writes to both paths and declares them.
+		writeFileSync(join(repo, "a.ts"), "workflow-a\n");
+		writeFileSync(join(repo, "staged-del.ts"), "workflow-new\n");
+		assert.equal(recordWorktreeChanges(files(), baseline, [join(repo, "a.ts"), join(repo, "staged-del.ts")]), true);
+
+		assert.deepEqual(refused("git commit --only a.ts -m x"), ["a.ts: had uncommitted changes before your first edit"]);
+		assert.deepEqual(refused("git commit --only staged-del.ts -m x"), ["staged-del.ts: had uncommitted changes before your first edit"]);
+		assert.deepEqual(refused("git add staged-del.ts && git commit -m x").sort(), [
+			"a.ts: had uncommitted changes before your first edit",
+			"staged-del.ts: had uncommitted changes before your first edit",
+		]);
+	});
+
+	test("dirtyPaths failure fails closed in both captureWorktreeBaseline and recordWorktreeChanges", () => {
+		const validBaseline = captureWorktreeBaseline(files(), repo);
+		assert.ok(validBaseline);
+
+		// Corrupt .git/index so `git rev-parse --show-toplevel` still succeeds while `git status` exits 128.
+		writeFileSync(join(repo, ".git", "index"), "CORRUPT_INDEX");
+		writeFileSync(join(repo, "a.ts"), "edited\n");
+
+		assert.equal(captureWorktreeBaseline(files(), repo), undefined, "captureWorktreeBaseline fails closed on git status error");
+		assert.equal(recordWorktreeChanges(files(), validBaseline, [join(repo, "a.ts")]), false, "recordWorktreeChanges fails closed on git status error");
+		assert.equal(files().files.size, 0, "no own-write record written on git failure");
+	});
+
+	test("detects post-edit_blocks divergence during run, renamed foreign files, and resets stale pre-run foreign on clean files", () => {
+		// 1. Stale pre-run foreign on a.ts, then reverted to HEAD before workflow starts.
+		other("a.ts", "old-foreign\n");
+		own("a.ts", "old-foreign+mine\n");
+		other("a.ts", "a\n");
+
+		// 2. Pre-existing foreign untracked file that will be renamed during the workflow.
+		other("foreign-old.ts", "unique-foreign-body\n");
+
+		const baseline = captureWorktreeBaseline(files(), repo);
+		assert.ok(baseline);
+
+		// Workflow edits clean a.ts -> stale pre-run foreign should reset, matching changeEnds.
+		writeFileSync(join(repo, "a.ts"), "clean-wf-a\n");
+
+		// Workflow runs an internal edit tool on b.ts, then an external edit modifies b.ts afterwards.
+		own("b.ts", "edit-blocks-b\n");
+		other("b.ts", "outside-after-edit-blocks\n");
+
+		// Workflow renames foreign-old.ts -> renamed-new.ts.
+		unlinkSync(join(repo, "foreign-old.ts"));
+		writeFileSync(join(repo, "renamed-new.ts"), "unique-foreign-body\n");
+
+		assert.equal(
+			recordWorktreeChanges(files(), baseline, [join(repo, "a.ts"), join(repo, "b.ts"), join(repo, "renamed-new.ts")]),
+			true,
+		);
+
+		assert.equal(refusal("git commit --only a.ts -m x"), undefined, "stale pre-run foreign cleared when started clean");
+		assert.deepEqual(refused("git commit --only b.ts -m x"), ["b.ts: changed since your last edit (by another agent or a command)"]);
+		assert.deepEqual(refused("git add renamed-new.ts && git commit -m x"), ["renamed-new.ts: had uncommitted changes before your first edit"]);
 	});
 });

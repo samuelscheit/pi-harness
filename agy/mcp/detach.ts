@@ -64,8 +64,13 @@ export function detachLongCalls(call: CallTool, options: DetachOptions): CallToo
 				process.stderr.write(`pi-harness MCP: could not deliver the result of ${id}: ${error instanceof Error ? error.message : String(error)}\n`);
 			}
 		});
-		const minutes = Math.round(callAfterMs / 60_000);
-		const runs = `\`${name}\` still runs after ${minutes >= 1 ? `${minutes} min` : `${Math.round(callAfterMs / 1000)} s`}, so it moved to the background (call ${id}) and keeps running.`;
+		const waitLabel =
+			callAfterMs >= 60_000
+				? `${Math.round(callAfterMs / 60_000)} min`
+				: callAfterMs >= 1_000
+					? `${Math.round(callAfterMs / 1000)} s`
+					: `${callAfterMs} ms`;
+		const runs = `\`${name}\` still runs after ${waitLabel}, so it moved to the background (call ${id}) and keeps running.`;
 		const arrives = options.deliver
 			? `Its result arrives as a new message in this thread when it ends (also written to ${file}). Continue with work that does not depend on it, or end your turn: its end wakes you. Do not call it again or poll for it.`
 			: `Its result is written to ${file} when it ends; the file does not exist before. Continue with work that does not depend on it, then read that file.`;

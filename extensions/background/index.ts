@@ -185,8 +185,9 @@ export default function background(pi: ExtensionAPI, options: BackgroundOptions 
 		// A background tool's call moves at its first update (which names what it started), at the latest after START_GRACE_MS.
 		// When `workflow` is called with `waitMs > 0`, wait up to that window in the foreground so fast
 		// deterministic runs finish in the same turn, then fall back to the background job on timeout.
-		const waitMs = toolName === "workflow" ? clampWaitMs(input.waitMs) : undefined;
-		const atStart = backgroundTools.has(toolName) && !foregroundCall(toolName, input) && !(waitMs !== undefined && waitMs > 0);
+		const isForegroundControl = foregroundCall(toolName, input);
+		const waitMs = toolName === "workflow" && !isForegroundControl ? clampWaitMs(input.waitMs) : undefined;
+		const atStart = backgroundTools.has(toolName) && !isForegroundControl && !(waitMs !== undefined && waitMs > 0);
 		const timer = atStart
 			? setTimeout(() => detach("start"), START_GRACE_MS)
 			: setTimeout(() => detach("time"), waitMs !== undefined && waitMs > 0 ? waitMs : detachAfterMs);

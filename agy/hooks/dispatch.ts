@@ -97,12 +97,28 @@ function unwrapTool(toolCall: HookPayload["toolCall"]): { name: string; args: Re
  * terminal's thread id) while the hooks read agy's id, so the commit guard refused `edit_blocks`
  * writes and the turn-end hooks missed the goal. Inside T3 both key on the thread id already.
  */
+const HARNESS_MCP_PREFIX = `mcp_${HARNESS_MCP_SERVER}_`;
+
+function isConversationToolName(name: string): boolean {
+	if (!name || name === "submit_result") return false;
+	return CONVERSATION_TOOLS.has(name) || /^[A-Za-z][A-Za-z0-9_-]{1,63}$/.test(name);
+}
+
 function conversationOverwrite(toolCall: HookPayload["toolCall"], conversationId: string): Record<string, unknown> | undefined {
-	if (underT3() || toolCall?.name !== "call_mcp_tool" || toolCall.args?.ServerName !== HARNESS_MCP_SERVER) return undefined;
-	const { name, args } = unwrapTool(toolCall);
-	if (!CONVERSATION_TOOLS.has(name) || args[CONVERSATION_ARG] === conversationId) return undefined;
-	const merged = { ...args, [CONVERSATION_ARG]: conversationId };
-	return { Arguments: typeof toolCall.args.Arguments === "string" ? JSON.stringify(merged) : merged };
+	if (underT3() || !toolCall?.name) return undefined;
+	if (toolCall.name === "call_mcp_tool" && toolCall.args?.ServerName === HARNESS_MCP_SERVER) {
+		const { name, args } = unwrapTool(toolCall);
+		if (!isConversationToolName(name) || args[CONVERSATION_ARG] === conversationId) return undefined;
+		const merged = { ...args, [CONVERSATION_ARG]: conversationId };
+		return { Arguments: typeof toolCall.args.Arguments === "string" ? JSON.stringify(merged) : merged };
+	}
+	if (toolCall.name.startsWith(HARNESS_MCP_PREFIX)) {
+		const inner = toolCall.name.slice(HARNESS_MCP_PREFIX.length);
+		const args = toolCall.args && typeof toolCall.args === "object" ? toolCall.args : {};
+		if (!isConversationToolName(inner) || args[CONVERSATION_ARG] === conversationId) return undefined;
+		return { [CONVERSATION_ARG]: conversationId };
+	}
+	return undefined;
 }
 
 const isToolNamed = (name: string, short: string) =>
