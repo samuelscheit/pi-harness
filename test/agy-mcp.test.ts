@@ -381,6 +381,45 @@ describe("calls that outlast the detach time move to the background", () => {
 		assert.equal(res.result.isError, true);
 		assert.match(res.result.content[0]!.text, /not available in this delegated thread/);
 	});
+
+	test("explore exceeding exploreWaitSliceMs returns a foreground wait handle and completes via explore({ wait }) across multiple slices", async () => {
+		const agentDir = join(dir, "agent");
+		const box = inbox();
+		const t3 = fakeT3(agentDir, [{ result: { answer: "finished after multiple slices", ranges: "" }, done: false, delayMs: 220 }]);
+		const config = createHarnessMcpConfig({
+			cwd: repoDir,
+			dataDir,
+			agentDir,
+			harnessRoot: dir,
+			conversationId: "mcp-explore-wait",
+			detachAfterMs: 30,
+			exploreWaitSliceMs: 80,
+			deliver: box.deliver,
+			t3Mcp: t3,
+			modelRuntime: async () => assert.fail("no in-process explorer inside T3"),
+		});
+		try {
+			const first = await call(config, 1, "explore", { question: "Long question?" });
+			assert.ok(!first.result.isError, first.result.content[0]?.text);
+			const id = /\{"wait": "(exp-[0-9a-f]{8})"\}/.exec(first.result.content[0]!.text)?.[1];
+			assert.ok(id, first.result.content[0]!.text);
+
+			const second = await call(config, 2, "explore", { wait: id });
+			assert.ok(!second.result.isError, second.result.content[0]?.text);
+			assert.match(second.result.content[0]!.text, new RegExp(`"wait": "${id}"`), "still running on slice 2");
+
+			const third = await call(config, 3, "explore", { wait: id });
+			assert.ok(!third.result.isError, third.result.content[0]?.text);
+			assert.equal(third.result.content[0]!.text, "finished after multiple slices");
+			assert.equal(box.messages.length, 0, "never moved to background or queued a message");
+
+			const stale = await call(config, 4, "explore", { wait: id });
+			assert.equal(stale.result.isError, true);
+			assert.match(stale.result.content[0]!.text, /No pending explore call/);
+		} finally {
+			disposeT3Explorers("mcp-explore-wait", agentDir);
+		}
+	});
 });
 
 /** Runs agy's `tool` CLI in `cwd` without blocking the event loop (a test server may answer it). */

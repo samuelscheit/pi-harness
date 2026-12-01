@@ -14,6 +14,7 @@
 //
 // A call that outlasts 2 minutes moves to the background (./detach.ts), except WAITING_TOOLS (e.g. `explore`).
 
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -60,6 +61,8 @@ export interface HarnessMcpOptions {
 	submitWaitMs?: number;
 	/** How long a call stays in the foreground before it moves to the background (tests). */
 	detachAfterMs?: number;
+	/** How long a foreground `explore` call waits before returning a `wait` handle to stay under Antigravity's 180 s MCP limit (tests). */
+	exploreWaitSliceMs?: number;
 	/** Hands a background call's result to the agent; default: queued to its T3 thread, inside T3. */
 	deliver?: (message: string) => Promise<void>;
 	/** T3's MCP endpoint, where `explore` starts its explorer as a t3 child thread; default inside T3 (`T3Mcp.fromEnv`); null or outside T3: in-process. */
@@ -67,6 +70,10 @@ export interface HarnessMcpOptions {
 }
 
 const SUBMIT_WAIT_MS = 30_000;
+/** Foreground wait slice for `explore` over MCP: 15 s under Antigravity's hardcoded 180 s MCP deadline. */
+export const EXPLORE_WAIT_SLICE_MS = 165_000;
+/** How long a finished `explore` result is kept if the caller never returns with `wait`. */
+const EXPLORE_RESULT_TTL_MS = 10 * 60_000;
 
 /** t3 names the threads of delegated tasks so: only there can a harness delegation run. */
 const DELEGATED_THREAD = "thread:delegated-task:";
@@ -269,7 +276,15 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 		{
 			name: EXPLORE_TOOL,
 			description: EXPLORE_DESCRIPTION,
-			inputSchema: withCwd(JSON.parse(JSON.stringify(EXPLORE_PARAMETERS)), "Directory the explorer works in, e.g. the worktree you work in; defaults to the MCP server cwd."),
+			inputSchema: (() => {
+				const base = withCwd(JSON.parse(JSON.stringify(EXPLORE_PARAMETERS)), "Directory the explorer works in, e.g. the worktree you work in; defaults to the MCP server cwd.");
+				const properties = {
+					...((base.properties as Record<string, unknown> | undefined) ?? {}),
+					wait: { type: "string", description: "Continue waiting for an in-flight explore call by its id (returned when a call approaches the 3-minute MCP limit)." },
+				};
+				const { required: _required, ...rest } = base;
+				return { ...rest, properties };
+			})(),
 		},
 	];
 
@@ -336,6 +351,52 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 			),
 		}));
 		return [...staticTools.map(withConversation), ...savedDefs, ...submitTool()].filter((tool) => !withheld.has(tool.name));
+	};
+
+	interface PendingExplore {
+		work: Promise<McpCallResult>;
+		controller: AbortController;
+		startedAt: number;
+		cleanup?: ReturnType<typeof setTimeout>;
+	}
+	const pendingExplores = new Map<string, PendingExplore>();
+	const exploreWaitSliceMs = options.exploreWaitSliceMs ?? EXPLORE_WAIT_SLICE_MS;
+
+	const awaitExploreSlice = async (id: string, entry: PendingExplore, signal?: AbortSignal): Promise<McpCallResult> => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let onAbort: (() => void) | undefined;
+		const outcome = await new Promise<{ kind: "done"; result: McpCallResult } | { kind: "slice" } | { kind: "aborted"; reason: unknown }>((resolve) => {
+			if (signal?.aborted) return resolve({ kind: "aborted", reason: signal.reason });
+			onAbort = () => resolve({ kind: "aborted", reason: signal?.reason });
+			signal?.addEventListener("abort", onAbort, { once: true });
+			timer = setTimeout(() => resolve({ kind: "slice" }), exploreWaitSliceMs);
+			void entry.work.then((result) => resolve({ kind: "done", result }));
+		});
+		clearTimeout(timer);
+		if (onAbort) signal?.removeEventListener("abort", onAbort);
+		if (outcome.kind === "done") {
+			if (entry.cleanup) clearTimeout(entry.cleanup);
+			pendingExplores.delete(id);
+			return outcome.result;
+		}
+		if (outcome.kind === "aborted") {
+			if (entry.cleanup) clearTimeout(entry.cleanup);
+			pendingExplores.delete(id);
+			entry.controller.abort(outcome.reason);
+			throw outcome.reason instanceof Error ? outcome.reason : new Error(String(outcome.reason ?? "explore aborted"));
+		}
+		if (!pendingExplores.has(id)) {
+			pendingExplores.set(id, entry);
+			void entry.work.finally(() => {
+				if (!pendingExplores.has(id)) return;
+				entry.cleanup = setTimeout(() => pendingExplores.delete(id), EXPLORE_RESULT_TTL_MS);
+				entry.cleanup.unref();
+			});
+		}
+		const elapsed = Math.max(1, Math.round((Date.now() - entry.startedAt) / 1000));
+		return ok(
+			`\`explore\` is still running (${elapsed} s elapsed; approaching the 3-minute MCP call limit). Call \`explore\` with \`{"wait": "${id}"}\` now to continue waiting for its result (do not start a duplicate explore).`,
+		);
 	};
 
 	const callTool = async (name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpCallResult> => {
@@ -417,6 +478,12 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 					return err("explore is not available in this delegated thread; inspect files directly with your read, search, and command tools.");
 				}
 			}
+			const waitId = typeof args.wait === "string" ? args.wait.trim() : "";
+			if (waitId) {
+				const pending = pendingExplores.get(waitId);
+				if (!pending) return err(`No pending explore call with id "${waitId}".`);
+				return awaitExploreSlice(waitId, pending, signal);
+			}
 			const question = typeof args.question === "string" ? args.question.trim() : "";
 			if (!question) return err("explore requires a non-empty `question`.");
 			const paths = Array.isArray(args.paths) ? args.paths.filter((p): p is string => typeof p === "string") : undefined;
@@ -425,22 +492,26 @@ export function createHarnessMcpConfig(options: HarnessMcpOptions = {}): McpServ
 			const t3 = t3Mcp();
 			const callerModel = readAgySessionRecords(dataDir).get(convId)?.modelName;
 			const modelOverride = typeof args.model === "string" ? args.model.trim() || undefined : undefined;
-			const { report, turns } = await askExplorer(
-				{
-					sessionId: convId,
-					cwd,
-					agentDir,
-					t3: t3 && mcpT3(t3),
-					harness: "agy",
-					...(callerModel ? { callerModel } : {}),
-					...(modelOverride ? { modelOverride } : {}),
-					options: { modelRuntime: getRuntime, ...(options.exploreModel ? { model: options.exploreModel } : {}) },
-				},
-				exploreQuestion(question, paths),
-				signal,
-			);
-			// No dedupe of earlier ranges: the server cannot see when Antigravity compacts the conversation.
-			return ok(exploreText(report, turns, selectRanges(cwd, report.ranges, budget, [])));
+			const controller = new AbortController();
+			const work = (async (): Promise<McpCallResult> => {
+				const { report, turns } = await askExplorer(
+					{
+						sessionId: convId,
+						cwd,
+						agentDir,
+						t3: t3 && mcpT3(t3),
+						harness: "agy",
+						...(callerModel ? { callerModel } : {}),
+						...(modelOverride ? { modelOverride } : {}),
+						options: { modelRuntime: getRuntime, ...(options.exploreModel ? { model: options.exploreModel } : {}) },
+					},
+					exploreQuestion(question, paths),
+					controller.signal,
+				);
+				// No dedupe of earlier ranges: the server cannot see when Antigravity compacts the conversation.
+				return ok(exploreText(report, turns, selectRanges(cwd, report.ranges, budget, [])));
+			})().catch((error) => err(error instanceof Error ? error.message : String(error)));
+			return awaitExploreSlice(`exp-${randomUUID().slice(0, 8)}`, { work, controller, startedAt: Date.now() }, signal);
 		}
 
 		// Saved workflow tool (e.g. fix_loop or project .pi/workflows/<name>.ts).
