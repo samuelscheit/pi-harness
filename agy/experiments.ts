@@ -2,10 +2,9 @@
 //
 // A session's arm is hashArm(conversation, experiment), as in Pi. Arm B gets the experiment's
 // body and its tools, arm A neither:
-// - the body: the SessionStart hook injects it (agy/hooks/dispatch.ts). The agy CLI runs that hook;
-//   `agy acp` does not, so T3 runs it before a thread's session starts and appends what it injects
-//   to the session's system prompt (t3code AntigravityPlugins.ts). MCP `instructions` and tool
-//   descriptions do not reach the model there: Antigravity only writes them to files.
+// - the body: the SessionStart hook injects it (agy/hooks/dispatch.ts), run natively by both the
+//   `agy` CLI and `agy acp` (>= 1.5.20) from the profile's `plugins.json`. MCP `instructions` and
+//   tool descriptions do not reach the model there: Antigravity only writes them to files.
 // - the tools: the pi-harness MCP server lists them in arm B only. It can only when it knows the
 //   session: inside T3 every agent process inherits the thread id, which hooks key on too. The agy
 //   CLI tells the server nothing, so there experiments with tools do not run (their tools are on).

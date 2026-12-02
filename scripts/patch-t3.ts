@@ -199,14 +199,13 @@
 //   `origin: "notification"` for such a message, and Pi (vendor/pi) gives its extensions input
 //   source "notification". A user's own server-relayed answer (`createdBy: "user"`, e.g. an async
 //   answer to a question) stays a user message.
-// - antigravity-plugins (branch feat/antigravity-plugins, "feat(server): Antigravity sessions load the
-//   plugins registered in their profile" and "feat(server): run Antigravity plugins' SessionStart
-//   hooks for ACP sessions"): `agy acp` never reads plugins.json, so T3's Antigravity threads got none
-//   of the pi-harness plugin (rules, MCP tools, hooks). A thread's session now gets its profile's
-//   plugins: their MCP servers, their rules and what their SessionStart hooks inject (experiment arms)
-//   appended to the system prompt, their hooks as the profile's `config/hooks.json`; text generation
-//   stays on when that file holds only those hooks. Applied to thread sessions only (t3 merges the
-//   thread environment, `T3CODE_THREAD_ID`, into the spawn; SessionStart hooks run with it).
+// - antigravity-plugins, antigravity-plugins-mcp-only (branch feat/antigravity-plugins): older
+//   `agy acp` ignored `plugins.json`, so `antigravity-plugins` applied MCP servers, rules,
+//   SessionStart, and `config/hooks.json` from T3. `agy >= 1.5.20` reads `plugins.json` natively
+//   (rules, hooks, SessionStart, and lazy MCP servers), which caused every hook, rule, and
+//   SessionStart to fire twice when `config/hooks.json` was also written. `antigravity-plugins-mcp-only`
+//   replaces the helper so T3 only injects eager MCP servers (`mcpServers`) and removes stale
+//   plugin entries from `config/hooks.json` (preserving any user-authored hook keys).
 // - antigravity-no-native-subagents (branch pi-dialogs-outlive-turns, "feat(antigravity): agy never
 //   spawns native subagents; T3 delegate_task only"): t3 disables no agy tool (it once disabled
 //   `run_workflow` on agy 1.4.2–1.4.5 only), so agy keeps `invoke_subagent` and spawns opaque,
@@ -548,6 +547,94 @@ function piHarnessApplyAntigravityPlugins(home, input, env) {
 		...input.acpMcpServers === void 0 ? {} : { acpMcpServers: withPlugins(input.acpMcpServers) },
 		...input.httpMcpServers === void 0 ? {} : { httpMcpServers: withPlugins(input.httpMcpServers) },
 		...prompt ? { sessionSystemPromptAppend: prompt } : {}
+	};
+}
+`;
+
+/**
+ * Upgraded `ANTIGRAVITY_PLUGINS` for `agy >= 1.5.20`: `agy acp` now reads `plugins.json` natively
+ * (rules, hooks, SessionStart, lazy MCP servers), so T3 only injects eager MCP servers and strips
+ * stale plugin keys left in `config/hooks.json` by earlier patch versions.
+ */
+export const ANTIGRAVITY_PLUGINS_MCP_ONLY = String.raw`/** pi-harness (scripts/patch-t3.ts antigravity-plugins-mcp-only): agy >= 1.5.20 loads plugins.json rules, hooks and SessionStart natively, so T3 only injects eager MCP servers and cleans stale plugin hooks from config/hooks.json. */
+function piHarnessReadJson(file) {
+	try {
+		return JSON.parse(NodeFS.readFileSync(file, "utf8"));
+	} catch {
+		return void 0;
+	}
+}
+const piHarnessIsRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+function piHarnessAntigravityPlugins(home) {
+	const registry = piHarnessReadJson(NodePath.join(home, "config", "plugins.json"));
+	const entries = piHarnessIsRecord(registry) && Array.isArray(registry.entries) ? registry.entries : [];
+	const directories = [];
+	for (const entry of entries) {
+		if (!piHarnessIsRecord(entry) || typeof entry.path !== "string") continue;
+		const root = NodePath.resolve(home, entry.path);
+		if (NodeFS.existsSync(NodePath.join(root, "plugin.json"))) {
+			directories.push(root);
+			continue;
+		}
+		let children = [];
+		try {
+			children = NodeFS.readdirSync(root).sort();
+		} catch {}
+		for (const child of children) if (NodeFS.existsSync(NodePath.join(root, child, "plugin.json"))) directories.push(NodePath.join(root, child));
+	}
+	const mcpServers = [];
+	const hookKeys = new Set();
+	for (const directory of directories) {
+		const config = piHarnessReadJson(NodePath.join(directory, "mcp_config.json"));
+		const servers = piHarnessIsRecord(config) && piHarnessIsRecord(config.mcpServers) ? config.mcpServers : {};
+		for (const [name, server] of Object.entries(servers)) {
+			if (!piHarnessIsRecord(server) || typeof server.command !== "string") continue;
+			mcpServers.push({
+				name,
+				command: server.command,
+				args: Array.isArray(server.args) ? server.args.filter((arg) => typeof arg === "string") : [],
+				env: piHarnessIsRecord(server.env) ? Object.entries(server.env).filter(([, value]) => typeof value === "string").map(([key, value]) => ({ name: key, value })) : []
+			});
+		}
+		const pluginHooks = piHarnessReadJson(NodePath.join(directory, "hooks.json"));
+		if (piHarnessIsRecord(pluginHooks)) for (const key of Object.keys(pluginHooks)) hookKeys.add(key);
+	}
+	return { mcpServers, hookKeys };
+}
+const piHarnessHooksText = (hooks) => JSON.stringify(hooks) + "\n";
+function piHarnessHooksArePluginHooks(home) {
+	const { hookKeys } = piHarnessAntigravityPlugins(home);
+	if (hookKeys.size === 0) return false;
+	const existing = piHarnessReadJson(NodePath.join(home, "config", "hooks.json"));
+	if (!piHarnessIsRecord(existing)) return false;
+	const keys = Object.keys(existing);
+	return keys.length > 0 && keys.every((key) => hookKeys.has(key));
+}
+function piHarnessApplyAntigravityPlugins(home, input) {
+	const plugins = piHarnessAntigravityPlugins(home);
+	const hooksFile = NodePath.join(home, "config", "hooks.json");
+	if (plugins.hookKeys.size > 0) {
+		const existing = piHarnessReadJson(hooksFile);
+		if (piHarnessIsRecord(existing)) {
+			const remaining = Object.entries(existing).filter(([key]) => !plugins.hookKeys.has(key));
+			if (remaining.length !== Object.keys(existing).length) {
+				try {
+					if (remaining.length === 0) NodeFS.rmSync(hooksFile, { force: true });
+					else {
+						const temporary = hooksFile + "." + process.pid + "." + Date.now() + ".tmp";
+						NodeFS.writeFileSync(temporary, piHarnessHooksText(Object.fromEntries(remaining)));
+						NodeFS.renameSync(temporary, hooksFile);
+					}
+				} catch {}
+			}
+		}
+	}
+	const withPlugins = (servers) => servers.length === 0 ? servers : [...servers, ...plugins.mcpServers];
+	return {
+		...input,
+		mcpServers: [...input.mcpServers ?? [], ...plugins.mcpServers],
+		...input.acpMcpServers === void 0 ? {} : { acpMcpServers: withPlugins(input.acpMcpServers) },
+		...input.httpMcpServers === void 0 ? {} : { httpMcpServers: withPlugins(input.httpMcpServers) }
 	};
 }
 `;
@@ -1781,6 +1868,12 @@ export const PATCHES: Patch[] = [
 				"\t\t\tconst runtime = yield* makeAntigravityAcpRuntime({\n\t\t\t\t...threadEnvironment?.T3CODE_THREAD_ID === void 0 ? runtimeInput : piHarnessApplyAntigravityPlugins(profileDirectory, runtimeInput, spawn.env ?? {}),\n\t\t\t\tauthMethod: auth.authMethod,",
 			],
 		],
+	},
+	{
+		name: "antigravity-plugins-mcp-only",
+		file: 'fn("AntigravityDriver.makeRuntime")',
+		marker: "antigravity-plugins-mcp-only",
+		edits: [[ANTIGRAVITY_PLUGINS, ANTIGRAVITY_PLUGINS_MCP_ONLY]],
 	},
 	{
 		name: "antigravity-no-native-subagents",

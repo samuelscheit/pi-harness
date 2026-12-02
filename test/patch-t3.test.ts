@@ -13,12 +13,12 @@ import { Agent, getGlobalDispatcher, setGlobalDispatcher, fetch as undiciFetch }
 import { integrity, packedFiles, readFile, readHeader, replaceFiles } from "../scripts/lib/asar.ts";
 import { withHugePs } from "./fixtures/huge-ps.ts";
 import { type AcpHarness, type AcpHarnessFactory, type AgyPromptAnswer, type FakeAgy, loadAcpHarness, type TurnEvent } from "./fixtures/t3-acp-harness.ts";
-import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import {
 	ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS,
 	ANTIGRAVITY_PLUGINS,
+	ANTIGRAVITY_PLUGINS_MCP_ONLY,
 	afterPatch,
 	elapsedSeconds,
 	keepPatched,
@@ -186,6 +186,7 @@ const ALL = [
 	"bridge-long-calls",
 	"notification-origin",
 	"antigravity-plugins",
+	"antigravity-plugins-mcp-only",
 	"antigravity-no-native-subagents",
 	"followup-held-for-child-work",
 	"followup-held-for-child-work-status",
@@ -317,39 +318,57 @@ describe("patchBundle", () => {
 		assert.deepEqual(patchBundle(text).applied, [], "the earlier patches' markers survive it");
 	});
 
-	test("antigravity-plugins: a profile's plugins applied to a thread's session as t3code does it", () => {
+	test("antigravity-plugins-mcp-only: injects eager MCP servers only, does not duplicate rules/hooks/SessionStart, and cleans stale config/hooks.json", () => {
 		const root = realpathSync(mkdtempSync(join(tmpdir(), "patch-t3-agy-")));
 		try {
 			const home = join(root, "home");
 			const plugin = join(root, "plugins", "harness");
+			const markerFile = join(root, "session-start-ran");
 			mkdirSync(join(plugin, "rules"), { recursive: true });
 			mkdirSync(join(root, "plugins", "stray"), { recursive: true });
 			mkdirSync(join(home, "config"), { recursive: true });
 			writeFileSync(join(plugin, "plugin.json"), "{}");
 			writeFileSync(join(plugin, "mcp_config.json"), JSON.stringify({ mcpServers: { harness: { command: "node", args: ["s.ts", 1], env: { A: "1", B: 2 } }, remote: { serverUrl: "https://x" } } }));
-			// Echoes the thread and the payload's event as one injected message.
-			const echo = `payload=$(cat); printf '{"injectSteps":[{"systemMessage":{"systemMessage":"%s %s"}}]}' "$T3CODE_THREAD_ID" "$(printf '%s' "$payload" | grep -o SessionStart)"`;
-			const hooks = { harness: { SessionStart: [{ type: "command", command: echo }, { type: "command", command: "exit 1" }, { command: "echo nope" }], PreToolUse: [] } };
+			const hooks = { harness: { SessionStart: [{ type: "command", command: `touch ${JSON.stringify(markerFile)}` }], PreToolUse: [] } };
 			writeFileSync(join(plugin, "hooks.json"), JSON.stringify(hooks));
 			writeFileSync(join(plugin, "rules", "b.md"), "Rule B.\n");
 			writeFileSync(join(plugin, "rules", "a.md"), "Rule A.\n");
 			writeFileSync(join(home, "config", "plugins.json"), JSON.stringify({ entries: [{ path: join(root, "plugins") }, { path: join(root, "missing") }] }));
-			const api = new Function("NodeFS", "NodePath", "NodeChildProcess", `${ANTIGRAVITY_PLUGINS}\nreturn { piHarnessApplyAntigravityPlugins, piHarnessHooksArePluginHooks };`)(NodeFS, NodePath, NodeChildProcess) as {
-				piHarnessApplyAntigravityPlugins: (home: string, input: Record<string, unknown>, env: Record<string, string | undefined>) => Record<string, unknown>;
+
+			const api = new Function("NodeFS", "NodePath", `${ANTIGRAVITY_PLUGINS_MCP_ONLY}\nreturn { piHarnessApplyAntigravityPlugins, piHarnessHooksArePluginHooks };`)(NodeFS, NodePath) as {
+				piHarnessApplyAntigravityPlugins: (home: string, input: Record<string, unknown>, env?: Record<string, string | undefined>) => Record<string, unknown>;
 				piHarnessHooksArePluginHooks: (home: string) => boolean;
 			};
+			const hooksFile = join(home, "config", "hooks.json");
 			assert.equal(api.piHarnessHooksArePluginHooks(home), false);
+
+			// Stale config/hooks.json left by an earlier release (different timeout/matcher) still counts as plugin-only and is removed on apply.
+			writeFileSync(hooksFile, JSON.stringify({ harness: { PreToolUse: [{ timeout: 15 }] } }));
+			assert.equal(api.piHarnessHooksArePluginHooks(home), true, "stale plugin-only hooks.json keeps text generation on");
+
 			const t3 = { name: "t3-code", command: "t3", args: [], env: [] };
 			const applied = api.piHarnessApplyAntigravityPlugins(home, { cwd: root, mcpServers: [t3], httpMcpServers: [], acpMcpServers: [t3], sessionSystemPromptAppend: "PR." }, { PATH: process.env.PATH, T3CODE_THREAD_ID: "thread-9" });
 			const harness = { name: "harness", command: "node", args: ["s.ts"], env: [{ name: "A", value: "1" }] };
 			assert.deepEqual(applied.mcpServers, [t3, harness]);
 			assert.deepEqual(applied.acpMcpServers, [t3, harness]);
 			assert.deepEqual(applied.httpMcpServers, [], "an unused list stays empty, so t3's own server is the one sent");
-			assert.equal(applied.sessionSystemPromptAppend, "PR.\n\nRule A.\n\nRule B.\n\nthread-9 SessionStart");
-			assert.deepEqual(JSON.parse(readFileSync(join(home, "config", "hooks.json"), "utf8")), hooks);
-			assert.equal(api.piHarnessHooksArePluginHooks(home), true, "text generation stays on");
-			writeFileSync(join(home, "config", "hooks.json"), JSON.stringify({ ...hooks, other: {} }));
+			assert.equal(applied.sessionSystemPromptAppend, "PR.", "rules and SessionStart are not duplicated into system prompt");
+			assert.equal(existsSync(markerFile), false, "SessionStart hook is not spawned by T3");
+			assert.equal(existsSync(hooksFile), false, "stale plugin-only config/hooks.json is removed");
+
+			// Custom user hooks alongside a stale plugin entry: only the plugin key is stripped.
+			writeFileSync(hooksFile, JSON.stringify({ harness: { PreToolUse: [] }, custom: { Stop: [] } }));
 			assert.equal(api.piHarnessHooksArePluginHooks(home), false);
+			api.piHarnessApplyAntigravityPlugins(home, { cwd: root, mcpServers: [t3] });
+			assert.deepEqual(JSON.parse(readFileSync(hooksFile, "utf8")), { custom: { Stop: [] } });
+
+			// Upgrading an archive that already had `antigravity-plugins` applies only `antigravity-plugins-mcp-only` and stays idempotent.
+			const before = patchBundle(bundle, PATCHES.filter((patch) => patch.name !== "antigravity-plugins-mcp-only"));
+			assert.ok(before.text.includes(ANTIGRAVITY_PLUGINS));
+			const upgraded = patchBundle(before.text);
+			assert.deepEqual(upgraded.applied, ["antigravity-plugins-mcp-only"]);
+			assert.ok(upgraded.text.includes(ANTIGRAVITY_PLUGINS_MCP_ONLY));
+			assert.deepEqual(patchBundle(upgraded.text).applied, []);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
@@ -2305,7 +2324,7 @@ describe("keeping t3 patched", () => {
 			const earlier = patchBundle(chunks[adapterChunk]!, chunkPatches[adapterChunk]!.filter((patch) => !fork(patch))).text;
 			writeArchive(archive, { ...chunks, [adapterChunk]: earlier });
 			const original = readFileSync(archive);
-			assert.match(await keepPatched(app, tell), /\(questions-capability, delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, handoff-waits-for-run, thread-identity-search, background-released, background-released-contract, background-released-holds, effect-slot-handback, keyed-lock-contended, background-tasks-from-pi, followup-after-disposed-delivery, task-id-resolution, promoted-task-delivered, promoted-run-wait, thread-wait-description, thread-wait-report-contract, thread-wait-report, bridge-long-calls, antigravity-plugins, antigravity-no-native-subagents, followup-held-for-child-work, followup-held-for-child-work-status, antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry, acp-steer-declined-while-agent-asks, antigravity-question-blocked-backstop, mcp-core-tools-listed, delegate-banned-models, task-failed-recovery-contract, task-failed-recovery, delegate-idle-children-contract, delegate-idle-children, isolation-guidance-schema, isolation-guidance-tool, isolation-guidance-prompt, pending-answers-in-order, secret-outlives-turn, secret-outlives-turn-answer, secret-outlives-turn-note;/);
+			assert.match(await keepPatched(app, tell), /\(questions-capability, delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, handoff-waits-for-run, thread-identity-search, background-released, background-released-contract, background-released-holds, effect-slot-handback, keyed-lock-contended, background-tasks-from-pi, followup-after-disposed-delivery, task-id-resolution, promoted-task-delivered, promoted-run-wait, thread-wait-description, thread-wait-report-contract, thread-wait-report, bridge-long-calls, antigravity-plugins, antigravity-plugins-mcp-only, antigravity-no-native-subagents, followup-held-for-child-work, followup-held-for-child-work-status, antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry, acp-steer-declined-while-agent-asks, antigravity-question-blocked-backstop, mcp-core-tools-listed, delegate-banned-models, task-failed-recovery-contract, task-failed-recovery, delegate-idle-children-contract, delegate-idle-children, isolation-guidance-schema, isolation-guidance-tool, isolation-guidance-prompt, pending-answers-in-order, secret-outlives-turn, secret-outlives-turn-answer, secret-outlives-turn-note;/);
 			assert.ok(!existsSync(`${archive}.pre-pi-harness`), "an already patched archive is not t3's own");
 			for (const path of Object.keys(chunks)) assert.equal(readFile(archive, path).toString(), patchedChunk(path), path);
 

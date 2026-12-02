@@ -6,10 +6,9 @@
 //   hooks.json         PreToolUse, PostToolUse, SessionStart, PreInvocation, PostInvocation, Stop -> agy/hooks/dispatch.ts
 //   mcp_config.json    pi-harness MCP server + vendor/pi-lens MCP server (with layered config)
 //
-// Inside T3, `agy acp` reads no plugins.json: T3 (apps/server/src/provider/acp/AntigravityPlugins.ts)
-// applies the plugins registered in its profile itself: MCP servers into the session, rules and what
-// SessionStart injects into `systemPrompt.append` (it runs that hook itself), hooks into the
-// profile's `config/hooks.json`. ACP ignores injected steps and names no tool in PostToolUse; so
+// Inside T3, `agy >= 1.5.20` reads `plugins.json` natively in `agy acp` (rules, hooks, SessionStart,
+// and lazy MCP servers), so T3's `antigravity-plugins-mcp-only` patch only injects eager MCP servers
+// and strips stale plugin keys from `config/hooks.json`. ACP names no tool in PostToolUse; so
 // there (agy/hooks/dispatch.ts) an edit completes at the next call. An active goal is held at a
 // turn's end by PostInvocation (once per turn, queueing its continuation to the thread through T3)
 // or by Stop (which agy runs at a turn's end there too, and whose `continue` it honours), whichever
