@@ -17,6 +17,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import {
 	ANTIGRAVITY_ALWAYS_LISTED_MCP_TOOLS,
+	ANTIGRAVITY_PLUGIN_AGENT,
 	ANTIGRAVITY_PLUGINS,
 	ANTIGRAVITY_PLUGINS_MCP_ONLY,
 	afterPatch,
@@ -187,6 +188,7 @@ const ALL = [
 	"notification-origin",
 	"antigravity-plugins",
 	"antigravity-plugins-mcp-only",
+	"antigravity-plugin-agent",
 	"antigravity-no-native-subagents",
 	"followup-held-for-child-work",
 	"followup-held-for-child-work-status",
@@ -368,6 +370,48 @@ describe("patchBundle", () => {
 			const upgraded = patchBundle(before.text);
 			assert.deepEqual(upgraded.applied, ["antigravity-plugins-mcp-only"]);
 			assert.ok(upgraded.text.includes(ANTIGRAVITY_PLUGINS_MCP_ONLY));
+			assert.deepEqual(patchBundle(upgraded.text).applied, []);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("antigravity-plugin-agent: passes --agent pi-harness to agy acp when a plugin provides agents/pi-harness/agent.md", () => {
+		const root = realpathSync(mkdtempSync(join(tmpdir(), "patch-t3-agy-agent-")));
+		try {
+			const home = join(root, "home");
+			const plugin = join(root, "plugins", "pi-harness");
+			mkdirSync(join(home, "config"), { recursive: true });
+			mkdirSync(plugin, { recursive: true });
+			writeFileSync(join(plugin, "plugin.json"), "{}");
+			writeFileSync(join(home, "config", "plugins.json"), JSON.stringify({ entries: [{ path: join(root, "plugins") }] }));
+
+			const api = new Function("NodeFS", "NodePath", `${ANTIGRAVITY_PLUGINS_MCP_ONLY}\n${ANTIGRAVITY_PLUGIN_AGENT}\nreturn { piHarnessApplyAntigravitySpawn };`)(NodeFS, NodePath) as {
+				piHarnessApplyAntigravitySpawn: (home: string, spawn: { command: string; args: string[] }) => { command: string; args: string[] };
+			};
+
+			const acpSpawn = { command: "/usr/local/bin/agy", args: ["acp", "--gemini-dir", home, "--app-data-dir", "antigravity-acp"] };
+			// Without agents/pi-harness/agent.md, spawn is untouched.
+			assert.deepEqual(api.piHarnessApplyAntigravitySpawn(home, acpSpawn), acpSpawn);
+
+			// Once the plugin provides agents/pi-harness/agent.md, --agent pi-harness is appended.
+			mkdirSync(join(plugin, "agents", "pi-harness"), { recursive: true });
+			writeFileSync(join(plugin, "agents", "pi-harness", "agent.md"), "---\nname: pi-harness\n---\n");
+			assert.deepEqual(api.piHarnessApplyAntigravitySpawn(home, acpSpawn), {
+				command: "/usr/local/bin/agy",
+				args: ["acp", "--gemini-dir", home, "--app-data-dir", "antigravity-acp", "--agent", "pi-harness"],
+			});
+
+			// Already specifying --agent or non-acp subcommands stay untouched.
+			const withAgent = { command: "/usr/local/bin/agy", args: ["acp", "--agent", "custom"] };
+			assert.deepEqual(api.piHarnessApplyAntigravitySpawn(home, withAgent), withAgent);
+			const nonAcp = { command: "/release/acp", args: ["--uid="] };
+			assert.deepEqual(api.piHarnessApplyAntigravitySpawn(home, nonAcp), nonAcp);
+
+			// Upgrading an archive that already had all earlier patches applies only antigravity-plugin-agent.
+			const before = patchBundle(bundle, PATCHES.filter((patch) => patch.name !== "antigravity-plugin-agent"));
+			const upgraded = patchBundle(before.text);
+			assert.deepEqual(upgraded.applied, ["antigravity-plugin-agent"]);
 			assert.deepEqual(patchBundle(upgraded.text).applied, []);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
@@ -2324,7 +2368,7 @@ describe("keeping t3 patched", () => {
 			const earlier = patchBundle(chunks[adapterChunk]!, chunkPatches[adapterChunk]!.filter((patch) => !fork(patch))).text;
 			writeArchive(archive, { ...chunks, [adapterChunk]: earlier });
 			const original = readFileSync(archive);
-			assert.match(await keepPatched(app, tell), /\(questions-capability, delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, handoff-waits-for-run, thread-identity-search, background-released, background-released-contract, background-released-holds, effect-slot-handback, keyed-lock-contended, background-tasks-from-pi, followup-after-disposed-delivery, task-id-resolution, promoted-task-delivered, promoted-run-wait, thread-wait-description, thread-wait-report-contract, thread-wait-report, bridge-long-calls, antigravity-plugins, antigravity-plugins-mcp-only, antigravity-no-native-subagents, followup-held-for-child-work, followup-held-for-child-work-status, antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry, acp-steer-declined-while-agent-asks, antigravity-question-blocked-backstop, mcp-core-tools-listed, delegate-banned-models, task-failed-recovery-contract, task-failed-recovery, delegate-idle-children-contract, delegate-idle-children, isolation-guidance-schema, isolation-guidance-tool, isolation-guidance-prompt, pending-answers-in-order, secret-outlives-turn, secret-outlives-turn-answer, secret-outlives-turn-note;/);
+			assert.match(await keepPatched(app, tell), /\(questions-capability, delegate-fork-runtime, delegate-fork-schema, delegate-fork-tool, delegate-template-schema, delegate-template-tool, delegate-template-runtime, background-items, background-items-contract, background-items-caller, handoff-waits-for-run, thread-identity-search, background-released, background-released-contract, background-released-holds, effect-slot-handback, keyed-lock-contended, background-tasks-from-pi, followup-after-disposed-delivery, task-id-resolution, promoted-task-delivered, promoted-run-wait, thread-wait-description, thread-wait-report-contract, thread-wait-report, bridge-long-calls, antigravity-plugins, antigravity-plugins-mcp-only, antigravity-plugin-agent, antigravity-no-native-subagents, followup-held-for-child-work, followup-held-for-child-work-status, antigravity-restart-after-interrupt, antigravity-lost-session-backstop, antigravity-session-lost-update, acp-session-lost-retry, acp-steer-declined-while-agent-asks, antigravity-question-blocked-backstop, mcp-core-tools-listed, delegate-banned-models, task-failed-recovery-contract, task-failed-recovery, delegate-idle-children-contract, delegate-idle-children, isolation-guidance-schema, isolation-guidance-tool, isolation-guidance-prompt, pending-answers-in-order, secret-outlives-turn, secret-outlives-turn-answer, secret-outlives-turn-note;/);
 			assert.ok(!existsSync(`${archive}.pre-pi-harness`), "an already patched archive is not t3's own");
 			for (const path of Object.keys(chunks)) assert.equal(readFile(archive, path).toString(), patchedChunk(path), path);
 

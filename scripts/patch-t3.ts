@@ -206,6 +206,13 @@
 //   SessionStart to fire twice when `config/hooks.json` was also written. `antigravity-plugins-mcp-only`
 //   replaces the helper so T3 only injects eager MCP servers (`mcpServers`) and removes stale
 //   plugin entries from `config/hooks.json` (preserving any user-authored hook keys).
+// - antigravity-plugin-agent: `agy 1.5.20` ACP ignores `_meta.antigravity.disabledTools` (its
+//   `NewSessionParams.DisableBuiltInTools()` is an all-or-nothing boolean), so native subagent,
+//   workflow, swarm, schedule, and checklist tools stayed declared on every turn. When an installed
+//   plugin provides `agents/pi-harness/agent.md`, T3 now appends `["--agent", "pi-harness"]` to
+//   `agy acp` for thread sessions, so agy exposes only its allowlisted core built-in tools
+//   (including `manage_task`) while preserving rules, skills, hooks, eager/lazy MCPs, and
+//   `_meta.antigravity.systemPrompt.append`.
 // - antigravity-no-native-subagents (branch pi-dialogs-outlive-turns, "feat(antigravity): agy never
 //   spawns native subagents; T3 delegate_task only"): t3 disables no agy tool (it once disabled
 //   `run_workflow` on agy 1.4.2–1.4.5 only), so agy keeps `invoke_subagent` and spawns opaque,
@@ -556,6 +563,39 @@ function piHarnessApplyAntigravityPlugins(home, input, env) {
  * (rules, hooks, SessionStart, lazy MCP servers), so T3 only injects eager MCP servers and strips
  * stale plugin keys left in `config/hooks.json` by earlier patch versions.
  */
+/**
+ * Appends `--agent pi-harness` to `agy acp` spawn args for thread sessions when an installed
+ * plugin provides `agents/pi-harness/agent.md`, stripping unused agy built-in tools cleanly.
+ */
+export const ANTIGRAVITY_PLUGIN_AGENT = String.raw`/** pi-harness (scripts/patch-t3.ts antigravity-plugin-agent): launch agy acp with --agent pi-harness when the plugin defines agents/pi-harness/agent.md. */
+function piHarnessAntigravityPluginAgent(home) {
+	const registry = piHarnessReadJson(NodePath.join(home, "config", "plugins.json"));
+	const entries = piHarnessIsRecord(registry) && Array.isArray(registry.entries) ? registry.entries : [];
+	for (const entry of entries) {
+		if (!piHarnessIsRecord(entry) || typeof entry.path !== "string") continue;
+		const root = NodePath.resolve(home, entry.path);
+		const candidates = [];
+		if (NodeFS.existsSync(NodePath.join(root, "plugin.json"))) candidates.push(root);
+		else {
+			try {
+				for (const child of NodeFS.readdirSync(root).sort()) {
+					if (NodeFS.existsSync(NodePath.join(root, child, "plugin.json"))) candidates.push(NodePath.join(root, child));
+				}
+			} catch {}
+		}
+		for (const directory of candidates) {
+			if (NodeFS.existsSync(NodePath.join(directory, "agents", "pi-harness", "agent.md"))) return "pi-harness";
+		}
+	}
+	return void 0;
+}
+function piHarnessApplyAntigravitySpawn(home, spawn) {
+	const agent = piHarnessAntigravityPluginAgent(home);
+	if (agent === void 0 || !Array.isArray(spawn.args) || spawn.args[0] !== "acp" || spawn.args.includes("--agent")) return spawn;
+	return { ...spawn, args: [...spawn.args, "--agent", agent] };
+}
+`;
+
 export const ANTIGRAVITY_PLUGINS_MCP_ONLY = String.raw`/** pi-harness (scripts/patch-t3.ts antigravity-plugins-mcp-only): agy >= 1.5.20 loads plugins.json rules, hooks and SessionStart natively, so T3 only injects eager MCP servers and cleans stale plugin hooks from config/hooks.json. */
 function piHarnessReadJson(file) {
 	try {
@@ -1874,6 +1914,18 @@ export const PATCHES: Patch[] = [
 		file: 'fn("AntigravityDriver.makeRuntime")',
 		marker: "antigravity-plugins-mcp-only",
 		edits: [[ANTIGRAVITY_PLUGINS, ANTIGRAVITY_PLUGINS_MCP_ONLY]],
+	},
+	{
+		name: "antigravity-plugin-agent",
+		file: 'fn("AntigravityDriver.makeRuntime")',
+		marker: "piHarnessApplyAntigravitySpawn",
+		edits: [
+			[TEXT_GENERATION_GATE, `${ANTIGRAVITY_PLUGIN_AGENT}${TEXT_GENERATION_GATE}`],
+			[
+				"\t\t\t\tchildProcessSpawner: spawner,\n\t\t\t\tspawn\n\t\t\t}).pipe(provideService(SecureRandom, random));",
+				"\t\t\t\tchildProcessSpawner: spawner,\n\t\t\t\tspawn: threadEnvironment?.T3CODE_THREAD_ID === void 0 ? spawn : piHarnessApplyAntigravitySpawn(profileDirectory, spawn)\n\t\t\t}).pipe(provideService(SecureRandom, random));",
+			],
+		],
 	},
 	{
 		name: "antigravity-no-native-subagents",

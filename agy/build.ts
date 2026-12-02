@@ -1,10 +1,11 @@
 // Builds, validates, and registers the native Antigravity (`agy`) plugin generated from pi-harness.
 //
 // Layout written under `<pluginsParentDir>/pi-harness/`:
-//   plugin.json        manifest
-//   rules/AGENTS.md    compiled prompt/AGENTS.md + prompt/rules/*.md (under agy's 24 KB limit)
-//   hooks.json         PreToolUse, PostToolUse, SessionStart, PreInvocation, PostInvocation, Stop -> agy/hooks/dispatch.ts
-//   mcp_config.json    pi-harness MCP server + vendor/pi-lens MCP server (with layered config)
+//   plugin.json                   manifest
+//   agents/pi-harness/agent.md    custom mainAgent allowlisting only useful agy built-in tools
+//   rules/AGENTS.md               compiled prompt/AGENTS.md + prompt/rules/*.md (under agy's 24 KB limit)
+//   hooks.json                    PreToolUse, PostToolUse, SessionStart, PreInvocation, PostInvocation, Stop -> agy/hooks/dispatch.ts
+//   mcp_config.json               pi-harness MCP server + vendor/pi-lens MCP server (with layered config)
 //
 // Inside T3, `agy >= 1.5.20` reads `plugins.json` natively in `agy acp` (rules, hooks, SessionStart,
 // and lazy MCP servers), so T3's `antigravity-plugins-mcp-only` patch only injects eager MCP servers
@@ -25,6 +26,22 @@ import { HARNESS_MCP_SERVER } from "./state.ts";
 
 export const AGY_PLUGINS_DIRNAME = "agy-plugins";
 export const AGY_PLUGIN_NAME = "pi-harness";
+export const AGY_AGENT_NAME = "pi-harness";
+/**
+ * Built-in agy tools kept for T3 Code sessions. Drops agy-native subagent/workflow/swarm/schedule/
+ * checklist tools (`invoke_subagent`, `define_subagent`, `manage_subagents`, `send_message`,
+ * `run_workflow`, `swarm`, `schedule`, `update_steps`) while keeping `manage_task` (needed to
+ * inspect, interact with, and kill backgrounded `run_command` tasks).
+ */
+export const AGY_AGENT_TOOLS = [
+	"read_file",
+	"edit_file",
+	"write_file",
+	"run_command",
+	"manage_task",
+	"ask_question",
+	"search_web",
+] as const;
 
 export interface BuildAgyPluginOptions {
 	/** Harness directory to read prompts/rules from (a release dir or the source checkout). */
@@ -54,7 +71,9 @@ export function buildAgyPlugin(options: BuildAgyPluginOptions = {}): BuildAgyPlu
 
 	const pluginDir = join(pluginsParentDir, AGY_PLUGIN_NAME);
 	const rulesDir = join(pluginDir, "rules");
+	const agentDir = join(pluginDir, "agents", AGY_AGENT_NAME);
 	mkdirSync(rulesDir, { recursive: true });
+	mkdirSync(agentDir, { recursive: true });
 
 	// 1. plugin.json (keep strictly to fields recognized by `agy plugin validate --strict`).
 	const manifest = {
@@ -63,6 +82,22 @@ export function buildAgyPlugin(options: BuildAgyPluginOptions = {}): BuildAgyPlu
 		repository: "https://github.com/samuelscheit/pi-harness",
 	};
 	writeFileSync(join(pluginDir, "plugin.json"), `${JSON.stringify(manifest, null, "\t")}\n`);
+
+	// 1b. agents/pi-harness/agent.md (selected via `agy acp --agent pi-harness` in T3 Code so
+	// agy omits unused native subagent/workflow/swarm/schedule/checklist built-in tool schemas).
+	const agentDoc = [
+		"---",
+		`name: ${AGY_AGENT_NAME}`,
+		"description: Coding agent for T3 Code without agy-native subagent, workflow, swarm, schedule, or checklist tools.",
+		"mainAgent: true",
+		"subagent: false",
+		"inheritCustomizations: true",
+		"tools:",
+		...AGY_AGENT_TOOLS.map((tool) => `  - ${tool}`),
+		"---",
+		"",
+	].join("\n");
+	writeFileSync(join(agentDir, "agent.md"), agentDoc);
 
 	// 2. rules/AGENTS.md
 	const rules = compileAgyRules(harnessRoot);

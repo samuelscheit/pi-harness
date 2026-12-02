@@ -8,6 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import {
+	AGY_AGENT_NAME,
+	AGY_AGENT_TOOLS,
 	AGY_PLUGINS_DIRNAME,
 	buildAgyPlugin,
 	installPostCommitHook,
@@ -34,6 +36,17 @@ describe("agy plugin build and registration", () => {
 		});
 
 		assert.ok(existsSync(join(built.pluginDir, "plugin.json")));
+		const agentFile = join(built.pluginDir, "agents", AGY_AGENT_NAME, "agent.md");
+		assert.ok(existsSync(agentFile));
+		const agentMd = readFileSync(agentFile, "utf8");
+		assert.match(agentMd, /^---\nname: pi-harness\n/);
+		assert.match(agentMd, /\nmainAgent: true\n/);
+		assert.match(agentMd, /\nsubagent: false\n/);
+		assert.match(agentMd, /\ninheritCustomizations: true\n/);
+		for (const tool of AGY_AGENT_TOOLS) assert.ok(agentMd.includes(`  - ${tool}\n`), `missing tool ${tool}`);
+		for (const dropped of ["invoke_subagent", "define_subagent", "manage_subagents", "send_message", "run_workflow", "swarm", "schedule", "update_steps"]) {
+			assert.ok(!agentMd.includes(`  - ${dropped}\n`), `should not allow ${dropped}`);
+		}
 		assert.ok(existsSync(join(built.pluginDir, "rules", "AGENTS.md")));
 		assert.ok(existsSync(join(built.pluginDir, "hooks.json")));
 		assert.ok(existsSync(join(built.pluginDir, "mcp_config.json")));
