@@ -7,16 +7,18 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import {
 	budgetLimitText,
+	CHECK_TIMEOUT_MS,
 	continueText,
 	describeGoal,
 	type Goal,
+	MAX_IDLE_CONTINUES,
 	MAX_OBJECTIVE,
 	overBudget,
 	type PendingJob,
 	sectionText,
 	type Spend,
+	WAIT_NUDGE_MS,
 } from "../extensions/goal/goal.ts";
-import { CHECK_TIMEOUT_MS, MAX_IDLE_CONTINUES, WAIT_NUDGE_MS } from "../extensions/goal/index.ts";
 import { type AskStatus, planWait, statusAnswer } from "../extensions/goal/wait.ts";
 import { runShell } from "../extensions/lib/process.ts";
 import { T3Mcp } from "./t3-mcp.ts";

@@ -831,31 +831,31 @@ describe("workflow waitMs, executeTool, and saved-workflow own-writes over MCP",
 			);
 
 		// Legitimate workflow edits (named in shell or explicitly declared in changed_files) commit cleanly.
-		assert.equal(preCommit("git commit --only clean.txt -m ok").decision, "allow");
-		assert.equal(preCommit("git commit --only declared.txt -m ok").decision, "allow");
-		assert.equal(preCommit("git add created.txt && git commit -m ok").decision, "allow");
+		assert.equal((await preCommit("git commit --only clean.txt -m ok")).decision, "allow");
+		assert.equal((await preCommit("git commit --only declared.txt -m ok")).decision, "allow");
+		assert.equal((await preCommit("git add created.txt && git commit -m ok")).decision, "allow");
 
 		// Concurrent foreign edit (not declared, not named in shell) stays strictly blocked!
-		const blockedConcurrent = preCommit("git commit --only concurrent-foreign.txt -m nope");
+		const blockedConcurrent = await preCommit("git commit --only concurrent-foreign.txt -m nope");
 		assert.equal(blockedConcurrent.decision, "deny");
 		assert.match(String(blockedConcurrent.reason), /concurrent-foreign\.txt/);
 
 		// File listed in changedByOthers (like fix_loop) stays strictly blocked!
-		const blockedOthers = preCommit("git commit --only other-flagged.txt -m nope");
+		const blockedOthers = await preCommit("git commit --only other-flagged.txt -m nope");
 		assert.equal(blockedOthers.decision, "deny");
 		assert.match(String(blockedOthers.reason), /other-flagged\.txt/);
 
 		// File edited by a throwing/failing workflow is NOT claimed!
-		const blockedFailed = preCommit("git commit --only fail-edit.txt -m nope");
+		const blockedFailed = await preCommit("git commit --only fail-edit.txt -m nope");
 		assert.equal(blockedFailed.decision, "deny");
 		assert.match(String(blockedFailed.reason), /fail-edit\.txt/);
 
 		// Pre-existing foreign edits stay strictly blocked, whether touched by the workflow or not.
-		const blockedTouched = preCommit("git commit --only foreign-touched.txt -m nope");
+		const blockedTouched = await preCommit("git commit --only foreign-touched.txt -m nope");
 		assert.equal(blockedTouched.decision, "deny");
 		assert.match(String(blockedTouched.reason), /foreign-touched\.txt.*had uncommitted changes before your first edit/);
 
-		const blockedUntouched = preCommit("git commit --only foreign-untouched.txt -m nope");
+		const blockedUntouched = await preCommit("git commit --only foreign-untouched.txt -m nope");
 		assert.equal(blockedUntouched.decision, "deny");
 		assert.match(String(blockedUntouched.reason), /foreign-untouched\.txt/);
 	});

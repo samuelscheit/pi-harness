@@ -51,7 +51,7 @@ function initGitRepo(cwd: string): void {
 }
 
 describe("agy lifecycle hooks", () => {
-	test("SessionStart assigns deterministic A/B prompt experiments, logs metadata, and seeds rules", () => {
+	test("SessionStart assigns deterministic A/B prompt experiments, logs metadata, and seeds rules", async () => {
 		writeFileSync(
 			join(harnessDir, "prompt", "experiments", "concise.md"),
 			[
@@ -75,7 +75,7 @@ describe("agy lifecycle hooks", () => {
 		let armBConv = "";
 		for (let i = 0; i < 100; i += 1) {
 			const conv = `conv-${i}`;
-			const res = handleHookEvent(
+			const res = await handleHookEvent(
 				{ hookEventName: "SessionStart", conversationId: conv, workspacePaths: [repoDir], modelName: "gemini-4-neon" },
 				{ dataDir, harnessRoot: harnessDir, now: 1_000 },
 			);
@@ -93,7 +93,7 @@ describe("agy lifecycle hooks", () => {
 		assert.equal(rec.arms.find((a) => a.experiment === "concise")?.arm, "B");
 	});
 
-	test("experiments with tools run only where the MCP server knows the session; settings and restricted ones never", () => {
+	test("experiments with tools run only where the MCP server knows the session; settings and restricted ones never", async () => {
 		const experiment = (name: string, ...frontmatter: string[]) =>
 			writeFileSync(join(harnessDir, "prompt", "experiments", `${name}.md`), ["---", "status: running", "hypothesis: test", ...frontmatter, "---", `Body of ${name}.`].join("\n"));
 		experiment("tooly", "tools: explore");
@@ -103,52 +103,52 @@ describe("agy lifecycle hooks", () => {
 		const start = (conversationId: string) => handleHookEvent({ hookEventName: "SessionStart", conversationId, workspacePaths: [repoDir] }, { dataDir, harnessRoot: harnessDir, now: 1 });
 		const armsOf = (id: string) => readAgySessionRecords(dataDir).get(id)!.arms.map((a) => a.experiment).sort();
 		// The agy CLI alone: the server cannot tell sessions apart.
-		start("cli-1");
+		await start("cli-1");
 		assert.deepEqual(armsOf("cli-1"), ["plain"]);
 		// From a T3 thread both know its id.
 		process.env.T3CODE_THREAD_ID = "thread-x";
-		const res = start("cli-2");
+		const res = await start("cli-2");
 		assert.deepEqual(armsOf("cli-2"), ["plain", "tooly"]);
 		const bodies = ((res.injectSteps ?? []) as { systemMessage: { systemMessage: string } }[]).map((s) => s.systemMessage.systemMessage);
 		for (const a of readAgySessionRecords(dataDir).get("cli-2")!.arms) assert.equal(bodies.some((b) => b.includes(`Body of ${a.experiment}.`)), a.arm === "B", `${a.experiment} arm ${a.arm}`);
 	});
 
-	test("an ACP session T3 ran no SessionStart for: recorded on its first PreInvocation without arms, its state kept under the T3 thread", () => {
+	test("an ACP session T3 ran no SessionStart for: recorded on its first PreInvocation without arms, its state kept under the T3 thread", async () => {
 		writeFileSync(join(harnessDir, "prompt", "experiments", "concise.md"), ["---", "status: running", "hypothesis: test", "---", "Keep replies extra concise."].join("\n"));
 		process.env.T3CODE_THREAD_ID = "thread-1";
 		process.env.AGY_ACP_FORCE_FILE_STORAGE = "1";
 		// ACP's PreInvocation payload: no SessionStart came before it.
 		const payload = { hookEventName: "PreInvocation", invocationNum: 1, initialNumSteps: 0, conversationId: "acp-session-1", workspacePaths: [repoDir] };
-		assert.deepEqual(handleHookEvent(payload, { dataDir, harnessRoot: harnessDir, now: 5 }), {});
+		assert.deepEqual(await handleHookEvent(payload, { dataDir, harnessRoot: harnessDir, now: 5 }), {});
 		const record = readAgySessionRecords(dataDir).get("acp-session-1");
 		assert.ok(record, "recorded under the Antigravity id, by which metrics find the transcript");
 		assert.deepEqual(record.arms, [], "no experiment: nothing delivered its prompt");
 		assert.equal(record.cwd, repoDir);
 		assert.ok(loadRulesSeen("thread-1", dataDir), "its rules state is the thread's");
 		// A second invocation records nothing new.
-		handleHookEvent({ ...payload, invocationNum: 2 }, { dataDir, harnessRoot: harnessDir, now: 6 });
+		await handleHookEvent({ ...payload, invocationNum: 2 }, { dataDir, harnessRoot: harnessDir, now: 6 });
 		assert.equal(readAgySessionRecords(dataDir).size, 1);
 	});
 
-	test("under ACP an edit completes at the agent's next call, so its own changes commit and foreign ones do not", () => {
+	test("under ACP an edit completes at the agent's next call, so its own changes commit and foreign ones do not", async () => {
 		initGitRepo(repoDir);
 		process.env.T3CODE_THREAD_ID = "thread-2";
 		process.env.AGY_ACP_FORCE_FILE_STORAGE = "1";
 		const fileA = join(repoDir, "a.txt");
 		const opts = { dataDir, harnessRoot: harnessDir };
 		// ACP payloads: PreToolUse has the call without an id; PostToolUse names no tool and says step 0.
-		handleHookEvent({ hookEventName: "PreToolUse", conversationId: "acp-2", stepIdx: 3, toolCall: { name: "replace_file_content", args: { TargetFile: fileA } } }, opts);
+		await handleHookEvent({ hookEventName: "PreToolUse", conversationId: "acp-2", stepIdx: 3, toolCall: { name: "replace_file_content", args: { TargetFile: fileA } } }, opts);
 		writeFileSync(fileA, "agent change\n");
-		assert.deepEqual(handleHookEvent({ hookEventName: "PostToolUse", conversationId: "acp-2", stepIdx: 0, error: "" }, opts), {});
+		assert.deepEqual(await handleHookEvent({ hookEventName: "PostToolUse", conversationId: "acp-2", stepIdx: 0, error: "" }, opts), {});
 		assert.equal(loadOwnWrites("thread-2", dataDir).pending.size, 1, "not known to be done yet");
 		writeFileSync(join(repoDir, "b.txt"), "foreign\n");
-		const all = handleHookEvent({ hookEventName: "PreToolUse", conversationId: "acp-2", stepIdx: 4, toolCall: { name: "run_command", args: { CommandLine: "git commit -am all", Cwd: repoDir } } }, opts);
+		const all = await handleHookEvent({ hookEventName: "PreToolUse", conversationId: "acp-2", stepIdx: 4, toolCall: { name: "run_command", args: { CommandLine: "git commit -am all", Cwd: repoDir } } }, opts);
 		assert.equal(all.decision, "deny");
 		assert.match(String(all.reason), /b\.txt/);
 		const own = loadOwnWrites("thread-2", dataDir);
 		assert.equal(own.pending.size, 0);
 		assert.equal(own.files.get(fileA)?.changes, 1);
-		const mine = handleHookEvent({ hookEventName: "PreToolUse", conversationId: "acp-2", stepIdx: 5, toolCall: { name: "run_command", args: { CommandLine: "git commit -m mine a.txt", Cwd: repoDir } } }, opts);
+		const mine = await handleHookEvent({ hookEventName: "PreToolUse", conversationId: "acp-2", stepIdx: 5, toolCall: { name: "run_command", args: { CommandLine: "git commit -m mine a.txt", Cwd: repoDir } } }, opts);
 		assert.equal(mine.decision, "allow");
 	});
 
@@ -157,15 +157,15 @@ describe("agy lifecycle hooks", () => {
 		const turnEnd = { hookEventName: "PostInvocation", invocationNum: 1, conversationId: "acp-goal" };
 		process.env.T3CODE_THREAD_ID = "thread-g";
 		process.env.AGY_ACP_FORCE_FILE_STORAGE = "1";
-		assert.deepEqual(handleHookEvent(turnEnd, opts), {}, "no goal: nothing to hold");
+		assert.deepEqual(await handleHookEvent(turnEnd, opts), {}, "no goal: nothing to hold");
 		await runGoalAction({ action: "set", objective: "Ship the parser" }, { conversationId: "thread-g", cwd: repoDir, dataDir });
-		assert.deepEqual(handleHookEvent(turnEnd, opts), {}, "without T3's endpoint (the agy CLI) Stop holds it");
+		assert.deepEqual(await handleHookEvent(turnEnd, opts), {}, "without T3's endpoint (the agy CLI) Stop holds it");
 		process.env.T3_ACP_MCP_ENDPOINT = "http://127.0.0.1:1/mcp";
 		try {
-			const held = handleHookEvent(turnEnd, opts);
+			const held = await handleHookEvent(turnEnd, opts);
 			assert.match(String(held.continueWith), /Ship the parser/);
 			await runGoalAction({ action: "achieved" }, { conversationId: "thread-g", cwd: repoDir, dataDir });
-			assert.deepEqual(handleHookEvent(turnEnd, opts), {}, "an achieved goal holds nothing");
+			assert.deepEqual(await handleHookEvent(turnEnd, opts), {}, "an achieved goal holds nothing");
 		} finally {
 			delete process.env.T3_ACP_MCP_ENDPOINT;
 		}
@@ -236,15 +236,15 @@ describe("agy lifecycle hooks", () => {
 			process.env.ANTIGRAVITY_CONVERSATION_ID = "agy-k";
 			writeFileSync(join(repoDir, "b.txt"), "foreign\n");
 			const commit = (command: string) => handleHookEvent({ hookEventName: "PreToolUse", conversationId: "agy-k", stepIdx: 3, toolCall: { name: "run_command", args: { CommandLine: command, Cwd: repoDir } } }, opts);
-			assert.equal(commit("git commit -m mine a.txt").decision, "allow", "edit_blocks' own write commits");
-			const all = commit("git commit -am all");
+			assert.equal((await commit("git commit -m mine a.txt")).decision, "allow", "edit_blocks' own write commits");
+			const all = await commit("git commit -am all");
 			assert.equal(all.decision, "deny");
 			assert.match(String(all.reason), /b\.txt/);
 			assert.doesNotMatch(String(all.reason), /a\.txt/);
 
-			const pre = handleHookEvent({ hookEventName: "PreInvocation", conversationId: "agy-k", lastUserInput: "go" }, opts);
+			const pre = await handleHookEvent({ hookEventName: "PreInvocation", conversationId: "agy-k", lastUserInput: "go" }, opts);
 			assert.match(JSON.stringify(pre.injectSteps), /Ship the parser/, "the goal is injected");
-			assert.match(String(handleHookEvent({ hookEventName: "PostInvocation", conversationId: "agy-k" }, opts).continueWith), /Ship the parser/, "and held at the turn's end");
+			assert.match(String((await handleHookEvent({ hookEventName: "PostInvocation", conversationId: "agy-k" }, opts)).continueWith), /Ship the parser/, "and held at the turn's end");
 			assert.equal(loadGoalState("agy-k", dataDir).goal, null, "nothing is kept under agy's id");
 			assert.ok(loadOwnWrites("thread-k", dataDir).files.has(fileA));
 		} finally {
@@ -263,7 +263,7 @@ describe("agy lifecycle hooks", () => {
 		const call = async (name: string, args: Record<string, unknown>) => {
 			const toolCall = { name: "call_mcp_tool", args: { ServerName: HARNESS_MCP_SERVER, ToolName: name, Arguments: args } };
 			process.env.ANTIGRAVITY_CONVERSATION_ID = "agy-c";
-			const pre = handleHookEvent({ hookEventName: "PreToolUse", conversationId: "agy-c", toolCall }, opts);
+			const pre = await handleHookEvent({ hookEventName: "PreToolUse", conversationId: "agy-c", toolCall }, opts);
 			delete process.env.ANTIGRAVITY_CONVERSATION_ID;
 			assert.equal(pre.decision, "allow");
 			const merged = { ...toolCall.args, ...(pre.overwrite as Record<string, unknown> | undefined) };
@@ -278,10 +278,10 @@ describe("agy lifecycle hooks", () => {
 		try {
 			writeFileSync(join(repoDir, "b.txt"), "foreign\n");
 			const commit = (command: string) => handleHookEvent({ hookEventName: "PreToolUse", conversationId: "agy-c", stepIdx: 3, toolCall: { name: "run_command", args: { CommandLine: command, Cwd: repoDir } } }, opts);
-			assert.equal(commit("git commit -m mine a.txt").decision, "allow", "edit_blocks' own write commits");
-			assert.match(String(commit("git commit -am all").reason), /b\.txt/);
-			assert.match(JSON.stringify(handleHookEvent({ hookEventName: "PreInvocation", conversationId: "agy-c", lastUserInput: "go" }, opts).injectSteps), /Ship the parser/, "the goal is injected");
-			const stop = handleHookEvent({ hookEventName: "Stop", conversationId: "agy-c" }, opts);
+			assert.equal((await commit("git commit -m mine a.txt")).decision, "allow", "edit_blocks' own write commits");
+			assert.match(String((await commit("git commit -am all")).reason), /b\.txt/);
+			assert.match(JSON.stringify((await handleHookEvent({ hookEventName: "PreInvocation", conversationId: "agy-c", lastUserInput: "go" }, opts)).injectSteps), /Ship the parser/, "the goal is injected");
+			const stop = await handleHookEvent({ hookEventName: "Stop", conversationId: "agy-c" }, opts);
 			assert.equal(stop.decision, "continue", "and held at the turn's end");
 			assert.match(String(stop.reason), /Ship the parser/);
 			assert.equal(loadGoalState("default", dataDir).goal, null, "nothing is kept under default");
@@ -291,42 +291,42 @@ describe("agy lifecycle hooks", () => {
 		}
 	});
 
-	test("the hook's conversation overwrite: only conversation-keyed pi-harness calls outside T3, in the form agy sent", () => {
+	test("the hook's conversation overwrite: only conversation-keyed pi-harness calls outside T3, in the form agy sent", async () => {
 		const opts = { dataDir, harnessRoot: harnessDir, now: 1_000 };
-		const pre = (args: Record<string, unknown>, conversationId = "agy-o") =>
-			handleHookEvent({ hookEventName: "PreToolUse", conversationId, toolCall: { name: "call_mcp_tool", args } }, opts).overwrite;
+		const pre = async (args: Record<string, unknown>, conversationId = "agy-o") =>
+			(await handleHookEvent({ hookEventName: "PreToolUse", conversationId, toolCall: { name: "call_mcp_tool", args } }, opts)).overwrite;
 		const harness = (ToolName: string, Arguments: unknown) => ({ ServerName: HARNESS_MCP_SERVER, ToolName, Arguments });
 
-		for (const tool of CONVERSATION_TOOLS) assert.deepEqual(pre(harness(tool, { cwd: "x" })), { Arguments: { cwd: "x", [CONVERSATION_ARG]: "agy-o" } }, tool);
-		assert.deepEqual(pre(harness("lexde_codemod", { file: "a.ts" })), { Arguments: { file: "a.ts", [CONVERSATION_ARG]: "agy-o" } }, "saved workflow via call_mcp_tool gets conversation_id");
+		for (const tool of CONVERSATION_TOOLS) assert.deepEqual(await pre(harness(tool, { cwd: "x" })), { Arguments: { cwd: "x", [CONVERSATION_ARG]: "agy-o" } }, tool);
+		assert.deepEqual(await pre(harness("lexde_codemod", { file: "a.ts" })), { Arguments: { file: "a.ts", [CONVERSATION_ARG]: "agy-o" } }, "saved workflow via call_mcp_tool gets conversation_id");
 		assert.deepEqual(
-			handleHookEvent({ hookEventName: "PreToolUse", conversationId: "agy-o", toolCall: { name: "mcp_pi-harness_workflow", args: { code: "return 1" } } }, opts).overwrite,
+			(await handleHookEvent({ hookEventName: "PreToolUse", conversationId: "agy-o", toolCall: { name: "mcp_pi-harness_workflow", args: { code: "return 1" } } }, opts)).overwrite,
 			{ [CONVERSATION_ARG]: "agy-o" },
 			"direct mcp_pi-harness_workflow gets conversation_id",
 		);
 		assert.deepEqual(
-			handleHookEvent({ hookEventName: "PreToolUse", conversationId: "agy-o", toolCall: { name: "mcp_pi-harness_lexde_codemod", args: { file: "a.ts" } } }, opts).overwrite,
+			(await handleHookEvent({ hookEventName: "PreToolUse", conversationId: "agy-o", toolCall: { name: "mcp_pi-harness_lexde_codemod", args: { file: "a.ts" } } }, opts)).overwrite,
 			{ [CONVERSATION_ARG]: "agy-o" },
 			"direct mcp_pi-harness_<saved> gets conversation_id",
 		);
-		assert.deepEqual(pre(harness("goal", '{"action":"show"}')), { Arguments: JSON.stringify({ action: "show", [CONVERSATION_ARG]: "agy-o" }) }, "string arguments stay a string");
-		assert.deepEqual(pre(harness("goal", undefined)), { Arguments: { [CONVERSATION_ARG]: "agy-o" } }, "no arguments");
-		assert.deepEqual(pre(harness("goal", { [CONVERSATION_ARG]: "made-up" })), { Arguments: { [CONVERSATION_ARG]: "agy-o" } }, "a model's own id is replaced");
-		assert.equal(pre(harness("goal", { [CONVERSATION_ARG]: "agy-o" })), undefined, "already right: no change notice");
-		assert.equal(pre(harness("submit_result", { ok: true })), undefined, "submit_result keys on threadId, not conversation_id");
+		assert.deepEqual(await pre(harness("goal", '{"action":"show"}')), { Arguments: JSON.stringify({ action: "show", [CONVERSATION_ARG]: "agy-o" }) }, "string arguments stay a string");
+		assert.deepEqual(await pre(harness("goal", undefined)), { Arguments: { [CONVERSATION_ARG]: "agy-o" } }, "no arguments");
+		assert.deepEqual(await pre(harness("goal", { [CONVERSATION_ARG]: "made-up" })), { Arguments: { [CONVERSATION_ARG]: "agy-o" } }, "a model's own id is replaced");
+		assert.equal(await pre(harness("goal", { [CONVERSATION_ARG]: "agy-o" })), undefined, "already right: no change notice");
+		assert.equal(await pre(harness("submit_result", { ok: true })), undefined, "submit_result keys on threadId, not conversation_id");
 		assert.equal(
-			handleHookEvent({ hookEventName: "PreToolUse", conversationId: "agy-o", toolCall: { name: "mcp_pi-harness_submit_result", args: { ok: true } } }, opts).overwrite,
+			(await handleHookEvent({ hookEventName: "PreToolUse", conversationId: "agy-o", toolCall: { name: "mcp_pi-harness_submit_result", args: { ok: true } } }, opts)).overwrite,
 			undefined,
 			"direct mcp_pi-harness_submit_result is not overwritten",
 		);
-		assert.equal(pre({ ServerName: "t3-code", ToolName: "goal", Arguments: {} }), undefined, "another server's tool");
+		assert.equal(await pre({ ServerName: "t3-code", ToolName: "goal", Arguments: {} }), undefined, "another server's tool");
 
 		process.env.T3CODE_THREAD_ID = "terminal-thread";
 		process.env.ANTIGRAVITY_CONVERSATION_ID = "agy-t";
-		assert.deepEqual(pre(harness("goal", {})), { Arguments: { [CONVERSATION_ARG]: "agy-t" } }, "the agy CLI in a T3 terminal: its server would key on the terminal's thread");
+		assert.deepEqual(await pre(harness("goal", {})), { Arguments: { [CONVERSATION_ARG]: "agy-t" } }, "the agy CLI in a T3 terminal: its server would key on the terminal's thread");
 		process.env.T3_ACP_MCP_ENDPOINT = "http://127.0.0.1:1/mcp";
 		try {
-			assert.equal(pre(harness("goal", {})), undefined, "inside T3 the server keys on the thread already");
+			assert.equal(await pre(harness("goal", {})), undefined, "inside T3 the server keys on the thread already");
 		} finally {
 			delete process.env.T3_ACP_MCP_ENDPOINT;
 			delete process.env.ANTIGRAVITY_CONVERSATION_ID;
@@ -355,22 +355,22 @@ describe("agy lifecycle hooks", () => {
 		const nextTurn = (input: string) => handleHookEvent({ hookEventName: "PreInvocation", conversationId: "acp-once", lastUserInput: input }, opts);
 		try {
 			await runGoalAction({ action: "set", objective: "Ship the parser" }, { conversationId: "thread-once", cwd: repoDir, dataDir });
-			nextTurn("go");
-			assert.match(String(postInvocation().continueWith), /Ship the parser/, "PostInvocation queues it");
-			assert.equal(stop().decision, "allow", "Stop does not continue the same end again");
+			await nextTurn("go");
+			assert.match(String((await postInvocation()).continueWith), /Ship the parser/, "PostInvocation queues it");
+			assert.equal((await stop()).decision, "allow", "Stop does not continue the same end again");
 			assert.equal(loadGoalState("thread-once", dataDir).idle, 1);
 
-			nextTurn("Your goal is still active");
-			assert.equal(stop().decision, "continue", "Stop first: it continues the run");
-			assert.deepEqual(postInvocation(), {}, "and nothing is queued for that end");
-			assert.equal(stop().decision, "continue", "a later end of the same turn Stop sees again");
+			await nextTurn("Your goal is still active");
+			assert.equal((await stop()).decision, "continue", "Stop first: it continues the run");
+			assert.deepEqual(await postInvocation(), {}, "and nothing is queued for that end");
+			assert.equal((await stop()).decision, "continue", "a later end of the same turn Stop sees again");
 			assert.equal(loadGoalState("thread-once", dataDir).idle, 3);
 		} finally {
 			delete process.env.T3_ACP_MCP_ENDPOINT;
 		}
 	});
 
-	test("under T3 without a goal, a turn ends even while background commands run", () => {
+	test("under T3 without a goal, a turn ends even while background commands run", async () => {
 		const opts = { dataDir, harnessRoot: harnessDir, now: Date.parse("2026-11-27T00:00:00Z") };
 		const transcript = join(dir, "pending-transcript.jsonl");
 		writeFileSync(transcript, JSON.stringify({ step_index: 0, type: "GENERIC", created_at: "2026-11-26T23:50:00Z", content: "Tool is running as a background task with task id: c/task-7148\nTask Description: python3 land.py" }));
@@ -378,7 +378,7 @@ describe("agy lifecycle hooks", () => {
 		process.env.T3CODE_THREAD_ID = "thread-pending";
 		process.env.T3_ACP_MCP_ENDPOINT = "http://127.0.0.1:1/mcp";
 		try {
-			assert.deepEqual(handleHookEvent({ hookEventName: "PostInvocation", invocationNum: 1, conversationId: "acp-pending", transcriptPath: transcript }, opts), {});
+			assert.deepEqual(await handleHookEvent({ hookEventName: "PostInvocation", invocationNum: 1, conversationId: "acp-pending", transcriptPath: transcript }, opts), {});
 		} finally {
 			for (const [name, value] of [["T3CODE_THREAD_ID", saved.thread], ["T3_ACP_MCP_ENDPOINT", saved.endpoint]] as const) {
 				if (value === undefined) delete process.env[name];
@@ -414,7 +414,7 @@ describe("agy lifecycle hooks", () => {
 				const asked: string[] = [];
 				const goal = (input: Parameters<typeof runGoalAction>[0]) => runGoalAction(input, { conversationId: conv, cwd: repoDir, dataDir, askStatus: t3Status(asked), underT3: true });
 				await goal({ action: "set", objective: "Ship the parser" });
-				assert.match(String(handleHookEvent(turnEnd, opts).continueWith), /Ship the parser/, "without a wait the goal holds the turn");
+				assert.match(String((await handleHookEvent(turnEnd, opts)).continueWith), /Ship the parser/, "without a wait the goal holds the turn");
 
 				// Note 2: a wait was accepted, yet the turn's end queued "Your goal is still active".
 				const accepted = await goal({ action: "wait", steps: [{ step: "Merge the fix", job: "task node:run" }] });
@@ -423,20 +423,20 @@ describe("agy lifecycle hooks", () => {
 				assert.match(accepted.text, /T3 says task node:run runs now/);
 				assert.deepEqual(asked, ["node:run"]);
 				assert.match((await goal({ action: "show" })).text, /Waiting this turn on: task node:run/);
-				assert.deepEqual(handleHookEvent(turnEnd, opts), {}, "the accepted wait lets the turn end: no continuation is queued");
-				assert.deepEqual(handleHookEvent(turnEnd, opts), {}, "also when the hook runs twice");
+				assert.deepEqual(await handleHookEvent(turnEnd, opts), {}, "the accepted wait lets the turn end: no continuation is queued");
+				assert.deepEqual(await handleHookEvent(turnEnd, opts), {}, "also when the hook runs twice");
 
 				// The child's completion starts the next turn: the wait is over and the task ended.
-				handleHookEvent({ hookEventName: "PreInvocation", conversationId: "acp-w", lastUserInput: "Delegated task node:run (Fix parser) [completed]: merged" }, opts);
+				await handleHookEvent({ hookEventName: "PreInvocation", conversationId: "acp-w", lastUserInput: "Delegated task node:run (Fix parser) [completed]: merged" }, opts);
 				const state = loadGoalState(conv, dataDir);
 				assert.equal(state.waiting, undefined);
 				assert.equal(state.delegatedTasks.find((t) => t.taskId === "node:run")?.active, false);
 				assert.doesNotMatch((await goal({ action: "show" })).text, /Waiting/);
-				assert.match(String(handleHookEvent(turnEnd, opts).continueWith), /Ship the parser/, "the woken turn is held again");
+				assert.match(String((await handleHookEvent(turnEnd, opts)).continueWith), /Ship the parser/, "the woken turn is held again");
 
 				// A step naming the child's thread is resolved to its newest task through T3.
 				asked.length = 0;
-				pre(conv, "run_command");
+				await pre(conv, "run_command");
 				const byThread = await goal({ action: "wait", steps: [{ step: "Review", job: "thread:run" }] });
 				assert.ok(!byThread.isError, byThread.text);
 				assert.deepEqual(asked, ["thread:run"]);
@@ -463,7 +463,7 @@ describe("agy lifecycle hooks", () => {
 			assert.match(mixed.text, /These steps name no running job: "Read the log" \(pid 4242\)/);
 			assert.match(mixed.text, /- background task:[\s\S]*agy's own background commands, timers or subagents as `background task`/);
 			assert.equal(loadGoalState("conv-refuse", dataDir).waiting, undefined, "nothing refused is recorded as a wait");
-			assert.match(String(handleHookEvent({ hookEventName: "Stop", conversationId: "conv-refuse", terminationReason: "NO_TOOL_CALL" }, { dataDir, harnessRoot: harnessDir }).reason), /goal is still active/);
+			assert.match(String((await handleHookEvent({ hookEventName: "Stop", conversationId: "conv-refuse", terminationReason: "NO_TOOL_CALL" }, { dataDir, harnessRoot: harnessDir })).reason), /goal is still active/);
 		});
 
 		test("under T3 a wait and the turn-end hooks agree on agy's background work: the wait names what Stop lists", async () => {
@@ -480,25 +480,25 @@ describe("agy lifecycle hooks", () => {
 			try {
 				const goal = (input: Parameters<typeof runGoalAction>[0]) => runGoalAction(input, { conversationId: conv, cwd: repoDir, dataDir, askStatus: t3Status([]), underT3: true });
 				await goal({ action: "set", objective: "Land the review" });
-				nextTurn("go");
-				const listed = stop(false);
+				await nextTurn("go");
+				const listed = await stop(false);
 				assert.equal(listed.decision, "continue");
 				assert.match(String(listed.reason), /- background task: `agy background command, timer or subagent`/);
 
-				nextTurn("Your goal is still active");
-				pre(conv, "run_command");
+				await nextTurn("Your goal is still active");
+				await pre(conv, "run_command");
 				const both = await goal({ action: "wait", steps: [{ step: "Merge the review", job: "task node:run" }, { step: "Fallback wake", job: "background task" }] });
 				assert.ok(!both.isError, both.text);
-				assert.deepEqual(postInvocation(), {}, "PostInvocation cannot tell whether agy's work runs: the wait stands");
-				assert.equal(stop(false).decision, "allow", "Stop: agy's work runs, the wait holds");
-				assert.equal(stop(true).decision, "continue", "Stop: nothing of agy's runs any more, the wait no longer holds");
+				assert.deepEqual(await postInvocation(), {}, "PostInvocation cannot tell whether agy's work runs: the wait stands");
+				assert.equal((await stop(false)).decision, "allow", "Stop: agy's work runs, the wait holds");
+				assert.equal((await stop(true)).decision, "continue", "Stop: nothing of agy's runs any more, the wait no longer holds");
 				assert.equal(loadGoalState(conv, dataDir).waiting, undefined);
 
-				nextTurn("Your goal is still active");
-				pre(conv, "run_command");
+				await nextTurn("Your goal is still active");
+				await pre(conv, "run_command");
 				assert.ok(!(await goal({ action: "wait", steps: [{ step: "Merge the review", job: "task node:run" }] })).isError);
-				assert.deepEqual(postInvocation(), {});
-				assert.equal(stop(false).decision, "allow", "a wait on the tasks alone holds while a timer also runs");
+				assert.deepEqual(await postInvocation(), {});
+				assert.equal((await stop(false)).decision, "allow", "a wait on the tasks alone holds while a timer also runs");
 			} finally {
 				delete process.env.T3_ACP_MCP_ENDPOINT;
 			}
@@ -511,15 +511,15 @@ describe("agy lifecycle hooks", () => {
 			await goal({ action: "set", objective: "Ship" });
 			assert.ok(!(await wait()).isError);
 			// ACP: the goal call's own PostToolUse names no tool, and its PreToolUse names the goal tool.
-			handleHookEvent({ hookEventName: "PostToolUse", conversationId: conv, stepIdx: 0, error: "" }, { dataDir, harnessRoot: harnessDir });
-			pre(conv, "mcp_pi-harness_goal");
+			await handleHookEvent({ hookEventName: "PostToolUse", conversationId: conv, stepIdx: 0, error: "" }, { dataDir, harnessRoot: harnessDir });
+			await pre(conv, "mcp_pi-harness_goal");
 			const again = await wait();
 			assert.equal(again.isError, true);
 			assert.match(again.text, /made no tool call since your last wait: waiting again is not progress/);
 			const reasoned = await wait("Everything left needs the merged fix.");
 			assert.ok(!reasoned.isError);
 			assert.match(reasoned.text, /Your reason to wait again: Everything left needs the merged fix\./);
-			pre(conv, "run_command");
+			await pre(conv, "run_command");
 			assert.ok(!(await wait()).isError, "after other work a wait is a new decision");
 		});
 
@@ -527,24 +527,24 @@ describe("agy lifecycle hooks", () => {
 			const conv = "conv-cli";
 			const transcriptPath = join(dir, "cli-transcript.jsonl");
 			writeFileSync(transcriptPath, `${JSON.stringify({ step_index: 7, content: JSON.stringify({ taskId: "task-1", childThreadId: "child-1", next: NEXT }) })}\n`);
-			handleHookEvent(
+			await handleHookEvent(
 				{ hookEventName: "PostToolUse", conversationId: conv, transcriptPath, stepIdx: 7, toolCall: { id: "d", name: "call_mcp_tool", args: { ServerName: "t3-code", ToolName: "delegate_task", Arguments: { task: "x", title: "Child X" } } } },
 				{ dataDir, harnessRoot: harnessDir, now: 2_000 },
 			);
 			const goal = (input: Parameters<typeof runGoalAction>[0]) => runGoalAction(input, { conversationId: conv, cwd: repoDir, dataDir, underT3: false });
 			const stop = (fullyIdle: boolean) => handleHookEvent({ hookEventName: "Stop", conversationId: conv, terminationReason: "NO_TOOL_CALL", fullyIdle }, { dataDir, harnessRoot: harnessDir, now: 9_000 });
 			await goal({ action: "set", objective: "Ship" });
-			assert.match(String(stop(true).reason), /task task-1: `delegated task: Child X`/, "the continue lists the running task");
+			assert.match(String((await stop(true)).reason), /task task-1: `delegated task: Child X`/, "the continue lists the running task");
 			assert.ok(!(await goal({ action: "wait", steps: [{ step: "Merge", job: "Child X" }] })).isError, "a part of its title names it");
-			assert.equal(stop(true).decision, "allow");
+			assert.equal((await stop(true)).decision, "allow");
 
-			handleHookEvent({ hookEventName: "PreInvocation", conversationId: conv, lastUserInput: "go on" }, { dataDir, harnessRoot: harnessDir });
-			pre(conv, "run_command");
+			await handleHookEvent({ hookEventName: "PreInvocation", conversationId: conv, lastUserInput: "go on" }, { dataDir, harnessRoot: harnessDir });
+			await pre(conv, "run_command");
 			assert.ok(!(await goal({ action: "wait", steps: [{ step: "Read the test log", job: "background task" }] })).isError);
-			assert.equal(stop(false).decision, "allow", "agy runs background work: the wait holds");
-			pre(conv, "run_command");
+			assert.equal((await stop(false)).decision, "allow", "agy runs background work: the wait holds");
+			await pre(conv, "run_command");
 			assert.ok(!(await goal({ action: "wait", steps: [{ step: "Read the test log", job: "background task" }] })).isError);
-			const ended = stop(true);
+			const ended = await stop(true);
 			assert.equal(ended.decision, "continue", "nothing runs any more: the wait no longer holds");
 			assert.equal(loadGoalState(conv, dataDir).waiting, undefined);
 
@@ -552,12 +552,12 @@ describe("agy lifecycle hooks", () => {
 			assert.match(unknown.text, /These steps name no running job[\s\S]*- background task:[\s\S]*`background task`/);
 		});
 
-		test("without a goal, a turn ends even while agy's background work runs", () => {
+		test("without a goal, a turn ends even while agy's background work runs", async () => {
 			const conv = "conv-pending";
 			const opts = { dataDir, harnessRoot: harnessDir };
 			const stop = (fullyIdle: boolean) => handleHookEvent({ hookEventName: "Stop", conversationId: conv, terminationReason: "NO_TOOL_CALL", fullyIdle }, opts);
-			assert.equal(stop(true).decision, "allow");
-			assert.equal(stop(false).decision, "allow");
+			assert.equal((await stop(true)).decision, "allow");
+			assert.equal((await stop(false)).decision, "allow");
 		});
 	});
 
@@ -571,20 +571,20 @@ describe("agy lifecycle hooks", () => {
 		assert.equal(JSON.parse(out).decision, "deny");
 	});
 
-	test("T3's own helper sessions (no thread) are left alone", () => {
+	test("T3's own helper sessions (no thread) are left alone", async () => {
 		process.env.AGY_ACP_FORCE_FILE_STORAGE = "1";
-		const res = handleHookEvent(
+		const res = await handleHookEvent(
 			{ hookEventName: "PreToolUse", conversationId: "helper", stepIdx: 1, toolCall: { name: "run_command", args: { CommandLine: "git reset --hard", Cwd: repoDir } } },
 			{ dataDir, harnessRoot: harnessDir },
 		);
 		assert.deepEqual(res, {});
-		handleHookEvent({ hookEventName: "PreInvocation", conversationId: "helper", invocationNum: 1 }, { dataDir, harnessRoot: harnessDir });
+		await handleHookEvent({ hookEventName: "PreInvocation", conversationId: "helper", invocationNum: 1 }, { dataDir, harnessRoot: harnessDir });
 		assert.equal(readAgySessionRecords(dataDir).size, 0);
 	});
 
-	test("PreToolUse blocks dangerous git commands, message files, and setsid", () => {
+	test("PreToolUse blocks dangerous git commands, message files, and setsid", async () => {
 		const conv = "conv-guards";
-		const gitReset = handleHookEvent(
+		const gitReset = await handleHookEvent(
 			{
 				hookEventName: "PreToolUse",
 				conversationId: conv,
@@ -595,7 +595,7 @@ describe("agy lifecycle hooks", () => {
 		assert.equal(gitReset.decision, "deny");
 		assert.match(String(gitReset.reason), /git|reset/i);
 
-		const msgFile = handleHookEvent(
+		const msgFile = await handleHookEvent(
 			{
 				hookEventName: "PreToolUse",
 				conversationId: conv,
@@ -606,7 +606,7 @@ describe("agy lifecycle hooks", () => {
 		assert.equal(msgFile.decision, "deny");
 		assert.match(String(msgFile.reason), /-m|file|heredoc/i);
 
-		const setsid = handleHookEvent(
+		const setsid = await handleHookEvent(
 			{
 				hookEventName: "PreToolUse",
 				conversationId: conv,
@@ -619,13 +619,13 @@ describe("agy lifecycle hooks", () => {
 
 		const chain = (CommandLine: string, id: string) =>
 			handleHookEvent({ hookEventName: "PreToolUse", conversationId: conv, toolCall: { id, name: "run_command", args: { CommandLine, Cwd: repoDir } } }, { dataDir, harnessRoot: harnessDir });
-		const backgrounded = chain("cd sub && make > log 2>&1 &", "c4");
+		const backgrounded = await chain("cd sub && make > log 2>&1 &", "c4");
 		assert.equal(backgrounded.decision, "deny");
 		assert.match(String(backgrounded.reason), /`&&`\/`\|\|` chain with `&`[^]*`cd sub && \{ make > log 2>&1 & \}`/);
-		assert.equal(chain("cd sub && { make > log 2>&1 & }", "c5").decision, "allow");
+		assert.equal((await chain("cd sub && { make > log 2>&1 & }", "c5")).decision, "allow");
 	});
 
-	test("PreToolUse refuses idle waits and polls with Pi's rules and agy's background wording", () => {
+	test("PreToolUse refuses idle waits and polls with Pi's rules and agy's background wording", async () => {
 		const decide = (CommandLine: string) =>
 			handleHookEvent({ hookEventName: "PreToolUse", conversationId: "conv-wait", toolCall: { id: `w-${CommandLine}`, name: "run_command", args: { CommandLine, Cwd: repoDir } } }, { dataDir, harnessRoot: harnessDir });
 		for (const [command, reason] of [
@@ -649,7 +649,7 @@ describe("agy lifecycle hooks", () => {
 			["until test -f done.flag; do sleep 5; done", /- `test -f done\.flag`/],
 			["until [[ -f done.flag ]]; do sleep 5; done", /- `\[\[ -f done\.flag \]\]`/],
 		] as const) {
-			const result = decide(command);
+			const result = await decide(command);
 			assert.equal(result.decision, "deny", command);
 			assert.match(String(result.reason), reason, command);
 			assert.match(String(result.reason), /`command_status`/, "agy's background wording");
@@ -676,11 +676,11 @@ describe("agy lifecycle hooks", () => {
 			"grep -q DONE land.log && echo done",
 			"echo 'until [ -s out ]; do sleep 1; done'",
 		]) {
-			assert.equal(decide(command).decision, "allow", command);
+			assert.equal((await decide(command)).decision, "allow", command);
 		}
 	});
 
-	test("PreToolUse + PostToolUse enforce own-writes commit scoping", () => {
+	test("PreToolUse + PostToolUse enforce own-writes commit scoping", async () => {
 		initGitRepo(repoDir);
 		const conv = "conv-own-writes";
 		const fileA = join(repoDir, "a.txt");
@@ -691,18 +691,20 @@ describe("agy lifecycle hooks", () => {
 
 		// Agent edits a.txt via replace_file_content.
 		assert.equal(
-			handleHookEvent(
-				{
-					hookEventName: "PreToolUse",
-					conversationId: conv,
-					toolCall: { id: "edit-1", name: "replace_file_content", args: { TargetFile: fileA } },
-				},
-				{ dataDir, harnessRoot: harnessDir },
+			(
+				await handleHookEvent(
+					{
+						hookEventName: "PreToolUse",
+						conversationId: conv,
+						toolCall: { id: "edit-1", name: "replace_file_content", args: { TargetFile: fileA } },
+					},
+					{ dataDir, harnessRoot: harnessDir },
+				)
 			).decision,
 			"allow",
 		);
 		writeFileSync(fileA, "agent change\n");
-		handleHookEvent(
+		await handleHookEvent(
 			{
 				hookEventName: "PostToolUse",
 				conversationId: conv,
@@ -712,7 +714,7 @@ describe("agy lifecycle hooks", () => {
 		);
 
 		// Blanket `git add -A && git commit` must be denied because b.txt has foreign changes.
-		const denied = handleHookEvent(
+		const denied = await handleHookEvent(
 			{
 				hookEventName: "PreToolUse",
 				conversationId: conv,
@@ -724,7 +726,7 @@ describe("agy lifecycle hooks", () => {
 		assert.match(String(denied.reason), /b\.txt/);
 
 		// Explicitly committing only a.txt is allowed.
-		const allowed = handleHookEvent(
+		const allowed = await handleHookEvent(
 			{
 				hookEventName: "PreToolUse",
 				conversationId: conv,
@@ -735,7 +737,7 @@ describe("agy lifecycle hooks", () => {
 		assert.equal(allowed.decision, "allow");
 	});
 
-	test("PreToolUse blocks t3_thread_wait on own delegated child and repeated idle waits", () => {
+	test("PreToolUse blocks t3_thread_wait on own delegated child and repeated idle waits", async () => {
 		const conv = "conv-tw";
 		const transcriptPath = join(dir, "transcript.jsonl");
 		writeFileSync(
@@ -747,7 +749,7 @@ describe("agy lifecycle hooks", () => {
 			})}\n`,
 		);
 
-		handleHookEvent(
+		await handleHookEvent(
 			{
 				hookEventName: "PostToolUse",
 				conversationId: conv,
@@ -762,7 +764,7 @@ describe("agy lifecycle hooks", () => {
 			{ dataDir, harnessRoot: harnessDir, now: 2_000 },
 		);
 
-		const waitOnChild = handleHookEvent(
+		const waitOnChild = await handleHookEvent(
 			{
 				hookEventName: "PreToolUse",
 				conversationId: conv,
@@ -780,7 +782,7 @@ describe("agy lifecycle hooks", () => {
 
 	test("PreInvocation injects live rule updates and active goals; Stop holds until goal achieved or wait", async () => {
 		const conv = "conv-goal";
-		handleHookEvent(
+		await handleHookEvent(
 			{ hookEventName: "SessionStart", conversationId: conv, workspacePaths: [repoDir] },
 			{ dataDir, harnessRoot: harnessDir, now: 1_000 },
 		);
@@ -794,12 +796,12 @@ describe("agy lifecycle hooks", () => {
 
 		// Modify a rule mid-session: PreInvocation should inject the diff once.
 		writeFileSync(join(harnessDir, "prompt", "rules", "r2.md"), "---\nname: r2\n---\nBrand new mid-session rule.\n");
-		const pre1 = handleHookEvent(
+		const pre1 = await handleHookEvent(
 			{ hookEventName: "PreInvocation", conversationId: conv, lastUserInput: "keep going" },
 			{ dataDir, harnessRoot: harnessDir },
 		);
 		assert.match(injectedText(pre1), /Brand new mid-session rule\./);
-		const pre2 = handleHookEvent(
+		const pre2 = await handleHookEvent(
 			{ hookEventName: "PreInvocation", conversationId: conv, lastUserInput: "keep going" },
 			{ dataDir, harnessRoot: harnessDir },
 		);
@@ -812,7 +814,7 @@ describe("agy lifecycle hooks", () => {
 		);
 
 		// Stop should force continuation while goal is active.
-		const stop1 = handleHookEvent(
+		const stop1 = await handleHookEvent(
 			{ hookEventName: "Stop", conversationId: conv, terminationReason: "NO_TOOL_CALL", fullyIdle: true },
 			{ dataDir, harnessRoot: harnessDir },
 		);
@@ -829,14 +831,14 @@ describe("agy lifecycle hooks", () => {
 		assert.ok(!okAchieve.isError);
 		assert.equal(loadGoalState(conv, dataDir).goal?.status, "achieved");
 
-		const stop2 = handleHookEvent(
+		const stop2 = await handleHookEvent(
 			{ hookEventName: "Stop", conversationId: conv, terminationReason: "NO_TOOL_CALL", fullyIdle: true },
 			{ dataDir, harnessRoot: harnessDir },
 		);
 		assert.equal(stop2.decision, "allow");
 	});
 
-	test("PreToolUse parses a 15 KB inline Python heredoc command only once across all guards and finishes in < 500 ms", () => {
+	test("PreToolUse parses a 15 KB inline Python heredoc command only once across all guards and finishes in < 500 ms", async () => {
 		clearParseCache();
 		const line = 'def fn_x(a, b="git reset --hard && setsid sleep 60 && git commit -F /tmp/msg && foo &"):\n    return a + len(b)\n';
 		const body = line.repeat(Math.ceil(16_000 / line.length));
@@ -845,7 +847,7 @@ describe("agy lifecycle hooks", () => {
 
 		const parsesBefore = bashParseStats().parses;
 		const t0 = performance.now();
-		const res = handleHookEvent(
+		const res = await handleHookEvent(
 			{
 				hookEventName: "PreToolUse",
 				conversationId: "conv-large-heredoc",
@@ -861,7 +863,7 @@ describe("agy lifecycle hooks", () => {
 
 		// Bounded LRU cache: parsing > 8 distinct commands evicts the oldest entry.
 		for (let i = 0; i < 10; i++) {
-			handleHookEvent(
+			await handleHookEvent(
 				{
 					hookEventName: "PreToolUse",
 					conversationId: "conv-large-heredoc",
@@ -871,7 +873,7 @@ describe("agy lifecycle hooks", () => {
 			);
 		}
 		const parsesBeforeReplay = bashParseStats().parses;
-		const replay = handleHookEvent(
+		const replay = await handleHookEvent(
 			{
 				hookEventName: "PreToolUse",
 				conversationId: "conv-large-heredoc",
@@ -881,5 +883,54 @@ describe("agy lifecycle hooks", () => {
 		);
 		assert.equal(replay.decision, "allow");
 		assert.equal(bashParseStats().parses - parsesBeforeReplay, 1, "evicted entry re-parses cleanly once");
+	});
+
+	test("hook subprocesses never load @earendil-works/pi-coding-agent and skip unused parsers per event", () => {
+		const dispatchPath = join(HARNESS_ROOT, "agy", "hooks", "dispatch.ts");
+		const probe = (payload: Record<string, unknown>, forbidden: string[]) => {
+			const script = `
+				import { registerHooks } from "node:module";
+				const seen = [];
+				registerHooks({
+					resolve(specifier, context, next) {
+						seen.push(specifier);
+						return next(specifier, context);
+					},
+				});
+				const { handleHookEvent } = await import(${JSON.stringify(dispatchPath)});
+				const res = await handleHookEvent(${JSON.stringify(payload)}, { dataDir: ${JSON.stringify(dataDir)}, harnessRoot: ${JSON.stringify(harnessDir)}, now: 1_000 });
+				console.log(JSON.stringify({ res, seen }));
+			`;
+			const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+				env: { ...process.env, PLUGIN_DATA: dataDir },
+				encoding: "utf8",
+			});
+			const { res, seen } = JSON.parse(out) as { res: Record<string, unknown>; seen: string[] };
+			for (const bad of forbidden) {
+				const hit = seen.find((s) => s === bad || s.includes(bad));
+				assert.equal(hit, undefined, `${String(payload.hookEventName)} must not load ${bad}, resolved: ${hit}`);
+			}
+			return res;
+		};
+
+		const heavy = ["@earendil-works/pi-coding-agent", "@earendil-works/pi-ai", "@earendil-works/pi-tui", "typebox"];
+		assert.equal(
+			probe({ hookEventName: "PreToolUse", conversationId: "iso-1", toolCall: { id: "c1", name: "run_command", args: { CommandLine: "ls -la", Cwd: repoDir } } }, [...heavy, "yaml"]).decision,
+			"allow",
+		);
+		assert.deepEqual(
+			probe({ hookEventName: "PostToolUse", conversationId: "iso-2", stepIdx: 0, error: "" }, [...heavy, "yaml", "unbash"]),
+			{},
+		);
+		assert.equal(
+			probe({ hookEventName: "Stop", conversationId: "iso-3", terminationReason: "NO_TOOL_CALL", fullyIdle: true }, [...heavy, "yaml", "unbash"]).decision,
+			"allow",
+		);
+		assert.equal(
+			probe({ hookEventName: "PreToolUse", conversationId: "iso-4", toolCall: { id: "c2", name: "call_mcp_tool", args: { ServerName: "pi-harness", ToolName: "goal", Arguments: { action: "show" } } } }, [...heavy, "yaml", "unbash"]).decision,
+			"allow",
+		);
+		probe({ hookEventName: "SessionStart", conversationId: "iso-5", workspacePaths: [repoDir] }, [...heavy, "unbash"]);
+		probe({ hookEventName: "PreInvocation", conversationId: "iso-5", lastUserInput: "hi" }, [...heavy, "unbash"]);
 	});
 });

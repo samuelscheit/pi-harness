@@ -11,6 +11,11 @@ import { ago, contentText, parseObject, str, T3_TOOL } from "../lib/t3-result.ts
 export const GOAL_ENTRY = "harness-goal";
 export const GOAL_SECTION = "goal";
 export const MAX_OBJECTIVE = 4000;
+/** Forced continues in a row without a tool call before the guard lets the turn end. */
+export const MAX_IDLE_CONTINUES = 3;
+export const CHECK_TIMEOUT_MS = 10 * 60_000;
+/** Idle waiting on jobs after which the agent is woken to use the time; each later wake-up comes after twice the time. */
+export const WAIT_NUDGE_MS = 15 * 60_000;
 
 export type GoalStatus = "active" | "paused" | "achieved" | "blocked" | "budget-limited";
 

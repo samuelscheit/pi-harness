@@ -12,7 +12,7 @@
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { parseFrontmatter } from "./frontmatter.ts";
 import { type ArmState, EXPERIMENTS_DIR, type Experiment, type FileChange, listExperiments, NAME, nameList, recordedArms, TOOL, withFrontmatter } from "./experiments.ts";
 import { HARNESS_ROOT, inSource } from "./repository.ts";
 import { hasSettings, matchesKind, mergeSettings, parseSessionKind, parseSettings, type SessionKind, type SessionSettings, sessionFacts } from "./variants.ts";

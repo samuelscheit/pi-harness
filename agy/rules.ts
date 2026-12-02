@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { parseFrontmatter } from "../extensions/lib/frontmatter.ts";
 import { HARNESS_ROOT } from "../extensions/lib/repository.ts";
 import { listRules, type Rule } from "../extensions/lib/rules.ts";
 

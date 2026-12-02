@@ -13,7 +13,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
-import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { parseFrontmatter } from "../../extensions/lib/frontmatter.ts";
 import { stringify } from "yaml";
 import { type Committed, commitFiles, dirty, firstLine, isRepository } from "./commit.ts";
 import type { Delta } from "./curate.ts";

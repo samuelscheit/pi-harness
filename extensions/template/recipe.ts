@@ -22,7 +22,7 @@
 // Example turns are only ever the author's words: the build never asks a model to write them.
 
 import { createHash } from "node:crypto";
-import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { parseFrontmatter } from "../lib/frontmatter.ts";
 import { THINKING, type Thinking } from "../workflow/models.ts";
 
 /** Template names: file names that are also safe path segments and session ids. */

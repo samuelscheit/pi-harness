@@ -7,21 +7,10 @@
 
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { changeEnds, changeStarts, commitRefusal, toolPath } from "../../extensions/bash/commit.ts";
-import { setsidCommands } from "../../extensions/bash/detach.ts";
-import { chainRefusal } from "../../extensions/bash/chain.ts";
-import { refusalText } from "../../extensions/bash/commands.ts";
-import { gitRefusal } from "../../extensions/bash/git.ts";
-import { messageFileRefusal } from "../../extensions/bash/message.ts";
-import { type WaitHint, waitRefusal } from "../../extensions/bash/wait.ts";
-import { sectionText } from "../../extensions/goal/goal.ts";
-import { agyArms, armBodies } from "../experiments.ts";
+import type { WaitHint } from "../../extensions/bash/wait.ts";
 import { HARNESS_ROOT, RELEASE } from "../../extensions/lib/repository.ts";
 import { ago, parseObject, str } from "../../extensions/lib/t3-result.ts";
 import { isEntry } from "../entry.ts";
-import { evaluateGoalStop, goalSectionHash } from "../goal-runtime.ts";
-import { queueToThread } from "../t3-mcp.ts";
-import { compileAgyRules, diffRuleSections } from "../rules.ts";
 import {
 	agyConversationId,
 	CONVERSATION_ARG,
@@ -124,9 +113,8 @@ function conversationOverwrite(toolCall: HookPayload["toolCall"], conversationId
 const isToolNamed = (name: string, short: string) =>
 	name === short || name.endsWith(`_${short}`) || name.endsWith(`__${short}`);
 
-function extractTargetFile(args: Record<string, unknown>, cwd: string): string | undefined {
-	const raw = str(args.TargetFile) ?? str(args.AbsolutePath) ?? str(args.path) ?? str(args.file_path);
-	return raw ? toolPath(raw, cwd) : undefined;
+function extractRawTargetFile(args: Record<string, unknown>): string | undefined {
+	return str(args.TargetFile) ?? str(args.AbsolutePath) ?? str(args.path) ?? str(args.file_path);
 }
 
 /** Read the JSON content of a specific `stepIdx` (or the last entry) from `transcriptPath`. */
@@ -156,9 +144,10 @@ function readTranscriptStepContent(transcriptPath: string | undefined, stepIdx: 
  * without one (a T3 that does not run it) is recorded by its first PreInvocation, without arms:
  * nothing can deliver their bodies.
  */
-function startSession(payload: HookPayload, dataDir: string, harnessRoot: string, now: number, experiments: boolean): Record<string, unknown> {
+async function startSession(payload: HookPayload, dataDir: string, harnessRoot: string, now: number, experiments: boolean): Promise<Record<string, unknown>> {
 	const key = agyConversationId(payload.conversationId);
 	const cwd = payload.cwd || payload.workspacePaths?.[0] || process.cwd();
+	const { compileAgyRules } = await import("../rules.ts");
 	const compiled = compileAgyRules(harnessRoot);
 
 	saveRulesSeen(
@@ -170,9 +159,10 @@ function startSession(payload: HookPayload, dataDir: string, harnessRoot: string
 		dataDir,
 	);
 
-	const assigned = experiments ? agyArms(key, harnessRoot, sharedConversationId() !== undefined) : [];
+	const { agyArms, armBodies } = experiments ? await import("../experiments.ts") : { agyArms: undefined, armBodies: undefined };
+	const assigned = agyArms ? agyArms(key, harnessRoot, sharedConversationId() !== undefined) : [];
 	const arms = assigned.map(({ experiment, arm }) => ({ experiment: experiment.name, arm, forced: false, assignedAt: now }));
-	const injectSteps = armBodies(assigned).map((systemMessage) => ({ systemMessage: { systemMessage } }));
+	const injectSteps = armBodies ? armBodies(assigned).map((systemMessage) => ({ systemMessage: { systemMessage } })) : [];
 
 	recordAgySession(
 		{
@@ -199,9 +189,10 @@ const callIdOf = (payload: HookPayload, now: number) => payload.toolCall?.id ?? 
  * ACP (T3) gives PostToolUse no tool and step 0, so an edit's end is known only when the next call
  * comes (the agent runs its tools one after another): then its pending changes are done.
  */
-function endPendingChanges(conversationId: string, dataDir: string): void {
+async function endPendingChanges(conversationId: string, dataDir: string): Promise<void> {
 	const files = loadOwnWrites(conversationId, dataDir);
 	if (files.pending.size === 0) return;
+	const { changeEnds } = await import("../../extensions/bash/commit.ts");
 	for (const callId of [...files.pending.keys()]) changeEnds(files, callId, false);
 	saveOwnWrites(conversationId, files, dataDir);
 }
@@ -212,9 +203,9 @@ const AGY_WAIT_HINT: WaitHint = {
 		"It runs on while you continue; read its log (or `command_status`) once, when every independent step is done. If every remaining step depends on it, end your turn naming what you wait for, instead of sleeping or polling.",
 };
 
-function handlePreToolUse(payload: HookPayload, dataDir: string, now: number): Record<string, unknown> {
+async function handlePreToolUse(payload: HookPayload, dataDir: string, now: number): Promise<Record<string, unknown>> {
 	const conversationId = agyConversationId(payload.conversationId);
-	if (payload.toolCall && payload.toolCall.id === undefined) endPendingChanges(conversationId, dataDir);
+	if (payload.toolCall && payload.toolCall.id === undefined) await endPendingChanges(conversationId, dataDir);
 	const cwd = payload.cwd || payload.workspacePaths?.[0] || process.cwd();
 	const rawName = payload.toolCall?.name ?? "";
 	const rawArgs = payload.toolCall?.args && typeof payload.toolCall.args === "object" ? payload.toolCall.args : {};
@@ -237,8 +228,10 @@ function handlePreToolUse(payload: HookPayload, dataDir: string, now: number): R
 
 	// 1. Track own-writes before any file editing/writing tool runs.
 	if (EDIT_TOOLS.has(rawName)) {
-		const target = extractTargetFile(rawArgs, cwd);
-		if (target) {
+		const rawTarget = extractRawTargetFile(rawArgs);
+		if (rawTarget) {
+			const { changeStarts, toolPath } = await import("../../extensions/bash/commit.ts");
+			const target = toolPath(rawTarget, cwd);
 			const files = loadOwnWrites(conversationId, dataDir);
 			changeStarts(files, callId, target);
 			saveOwnWrites(conversationId, files, dataDir);
@@ -251,6 +244,24 @@ function handlePreToolUse(payload: HookPayload, dataDir: string, now: number): R
 		const command = str(rawArgs.CommandLine) ?? str(rawArgs.command) ?? "";
 		const commandCwd = str(rawArgs.Cwd) ? resolve(cwd, str(rawArgs.Cwd)!) : cwd;
 		if (command) {
+			const [
+				{ gitRefusal },
+				{ messageFileRefusal },
+				{ setsidCommands },
+				{ refusalText },
+				{ chainRefusal },
+				{ waitRefusal },
+				{ commitRefusal },
+			] = await Promise.all([
+				import("../../extensions/bash/git.ts"),
+				import("../../extensions/bash/message.ts"),
+				import("../../extensions/bash/detach.ts"),
+				import("../../extensions/bash/commands.ts"),
+				import("../../extensions/bash/chain.ts"),
+				import("../../extensions/bash/wait.ts"),
+				import("../../extensions/bash/commit.ts"),
+			]);
+
 			const gitDenied = gitRefusal(command);
 			if (gitDenied) return { decision: "deny", reason: gitDenied };
 
@@ -328,7 +339,7 @@ function handlePreToolUse(payload: HookPayload, dataDir: string, now: number): R
 	return overwrite ? { decision: "allow", overwrite } : { decision: "allow" };
 }
 
-function handlePostToolUse(payload: HookPayload, dataDir: string, now: number): Record<string, unknown> {
+async function handlePostToolUse(payload: HookPayload, dataDir: string, now: number): Promise<Record<string, unknown>> {
 	const conversationId = agyConversationId(payload.conversationId);
 	// Under ACP (T3) the payload names no tool: only the work counter applies (endPendingChanges).
 	const toolCall = payload.toolCall;
@@ -338,6 +349,7 @@ function handlePostToolUse(payload: HookPayload, dataDir: string, now: number): 
 
 	// 1. Complete own-writes tracking.
 	if (EDIT_TOOLS.has(rawName)) {
+		const { changeEnds } = await import("../../extensions/bash/commit.ts");
 		const files = loadOwnWrites(conversationId, dataDir);
 		changeEnds(files, callId, failed);
 		saveOwnWrites(conversationId, files, dataDir);
@@ -402,10 +414,10 @@ function handlePostToolUse(payload: HookPayload, dataDir: string, now: number): 
 	return {};
 }
 
-function handlePreInvocation(payload: HookPayload, dataDir: string, harnessRoot: string, now: number): Record<string, unknown> {
+async function handlePreInvocation(payload: HookPayload, dataDir: string, harnessRoot: string, now: number): Promise<Record<string, unknown>> {
 	const conversationId = agyConversationId(payload.conversationId);
 	// No SessionStart before it: an ACP (T3) session, recorded now.
-	if (!loadRulesSeen(conversationId, dataDir)) startSession(payload, dataDir, harnessRoot, now, false);
+	if (!loadRulesSeen(conversationId, dataDir)) await startSession(payload, dataDir, harnessRoot, now, false);
 	const injectSteps: { systemMessage: { systemMessage: string } }[] = [];
 
 	// 1. Active goal injection & blocked-goal reactivation on new user input.
@@ -433,6 +445,10 @@ function handlePreInvocation(payload: HookPayload, dataDir: string, harnessRoot:
 		}
 	}
 	if (goalState.goal?.status === "active") {
+		const [{ goalSectionHash }, { sectionText }] = await Promise.all([
+			import("../goal-runtime.ts"),
+			import("../../extensions/goal/goal.ts"),
+		]);
 		const hash = goalSectionHash(goalState.goal);
 		if (goalState.injectedHash !== hash) {
 			injectSteps.push({ systemMessage: { systemMessage: sectionText(goalState.goal) } });
@@ -446,6 +462,7 @@ function handlePreInvocation(payload: HookPayload, dataDir: string, harnessRoot:
 	//    inject only the newly added or modified rule sections.
 	const seen = loadRulesSeen(conversationId, dataDir);
 	if (seen) {
+		const { compileAgyRules, diffRuleSections } = await import("../rules.ts");
 		const compiled = compileAgyRules(harnessRoot);
 		if (compiled.hash !== seen.hash) {
 			const updated = diffRuleSections(compiled, seen.sections);
@@ -473,8 +490,11 @@ function handlePreInvocation(payload: HookPayload, dataDir: string, harnessRoot:
 	return injectSteps.length > 0 ? { injectSteps } : {};
 }
 
-function handleStop(payload: HookPayload, dataDir: string, now: number): Record<string, unknown> {
+async function handleStop(payload: HookPayload, dataDir: string, now: number): Promise<Record<string, unknown>> {
 	const conversationId = agyConversationId(payload.conversationId);
+	const goal = loadGoalState(conversationId, dataDir).goal;
+	if (!goal || goal.status !== "active") return { decision: "allow" };
+	const { evaluateGoalStop } = await import("../goal-runtime.ts");
 	const decision = evaluateGoalStop(conversationId, { ...payload, hook: "Stop" }, dataDir, now);
 	return decision.decision === "continue"
 		? { decision: "continue", ...(decision.reason ? { reason: decision.reason } : {}) }
@@ -488,9 +508,13 @@ function handleStop(payload: HookPayload, dataDir: string, now: number): Record<
  * it with Stop alone. Without a goal the turn ends: the "turn about to end while background work
  * runs" note Pi gives was removed for agy, whose transcript-based job detection was unreliable.
  */
-function handlePostInvocation(payload: HookPayload, dataDir: string, now: number): Record<string, unknown> {
+async function handlePostInvocation(payload: HookPayload, dataDir: string, now: number): Promise<Record<string, unknown>> {
 	if (!underT3()) return {};
-	const decision = evaluateGoalStop(agyConversationId(payload.conversationId), { transcriptPath: payload.transcriptPath, hook: "PostInvocation" }, dataDir, now);
+	const conversationId = agyConversationId(payload.conversationId);
+	const goal = loadGoalState(conversationId, dataDir).goal;
+	if (!goal || goal.status !== "active") return {};
+	const { evaluateGoalStop } = await import("../goal-runtime.ts");
+	const decision = evaluateGoalStop(conversationId, { transcriptPath: payload.transcriptPath, hook: "PostInvocation" }, dataDir, now);
 	return decision.decision === "continue" && decision.reason ? { continueWith: decision.reason } : {};
 }
 
@@ -502,7 +526,7 @@ function handlePostInvocation(payload: HookPayload, dataDir: string, now: number
 const t3HelperSession = () => process.env.AGY_ACP_FORCE_FILE_STORAGE === "1" && !process.env.T3CODE_THREAD_ID;
 
 /** Pure entrypoint for all agy hook events (also called directly by unit tests). */
-export function handleHookEvent(payload: HookPayload, options: DispatchOptions = {}): Record<string, unknown> {
+export async function handleHookEvent(payload: HookPayload, options: DispatchOptions = {}): Promise<Record<string, unknown>> {
 	if (t3HelperSession()) return {};
 	const dataDir = options.dataDir ?? pluginDataDir();
 	const harnessRoot = options.harnessRoot ?? HARNESS_ROOT;
@@ -536,8 +560,11 @@ async function main(): Promise<void> {
 	if (!payload.hookEventName && eventFlagIdx >= 0 && process.argv[eventFlagIdx + 1]) {
 		payload.hookEventName = process.argv[eventFlagIdx + 1];
 	}
-	const { continueWith, ...result } = handleHookEvent(payload);
-	if (typeof continueWith === "string") await queueToThread(continueWith, "the turn's continuation", undefined, undefined, true);
+	const { continueWith, ...result } = await handleHookEvent(payload);
+	if (typeof continueWith === "string") {
+		const { queueToThread } = await import("../t3-mcp.ts");
+		await queueToThread(continueWith, "the turn's continuation", undefined, undefined, true);
+	}
 	process.stdout.write(`${JSON.stringify(result)}\n`);
 }
 

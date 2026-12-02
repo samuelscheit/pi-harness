@@ -35,7 +35,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { parseFrontmatter } from "./frontmatter.ts";
 import { stringify } from "yaml";
 import { HARNESS_ROOT, inSource } from "./repository.ts";
 import { hasSettings, matchesKind, parseSessionKind, parseSettings, type SessionFacts, type SessionKind, type SessionSettings } from "./variants.ts";

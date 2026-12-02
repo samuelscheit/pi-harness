@@ -61,6 +61,7 @@ import { T3_TOOL } from "../lib/t3-result.ts";
 import { isUserInput } from "../lib/user-input.ts";
 import {
 	budgetLimitText,
+	CHECK_TIMEOUT_MS,
 	continueText,
 	delegatedTasks,
 	describeGoal,
@@ -69,6 +70,7 @@ import {
 	type Goal,
 	type GoalEntryData,
 	goalState,
+	MAX_IDLE_CONTINUES,
 	MAX_OBJECTIVE,
 	overBudget,
 	type PendingJob,
@@ -77,17 +79,14 @@ import {
 	sectionText,
 	spendText,
 	statusLine,
+	WAIT_NUDGE_MS,
 	waitNudgeText,
 	type WaitDetails,
 } from "./goal.ts";
 import { type AskStatus, planWait, statusAnswer, type WaitRecord } from "./wait.ts";
 
 export const MESSAGE_TYPE = "goal";
-/** Forced continues in a row without a tool call before the guard lets the turn end. */
-export const MAX_IDLE_CONTINUES = 3;
-export const CHECK_TIMEOUT_MS = 10 * 60_000;
-/** Idle waiting on jobs after which the agent is woken to use the time; each later wake-up comes after twice the time. */
-export const WAIT_NUDGE_MS = 15 * 60_000;
+export { CHECK_TIMEOUT_MS, MAX_IDLE_CONTINUES, WAIT_NUDGE_MS };
 
 /** Output of a failed check shown to the agent, from its end. */
 const CHECK_TAIL = 4000;

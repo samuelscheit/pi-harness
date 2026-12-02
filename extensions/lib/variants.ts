@@ -31,8 +31,20 @@
 // a session's own /context-limit wins over it.
 
 import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
-import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
+
+const CONFIG_DIR_NAME = ".pi";
+
+function defaultAgentDir(): string {
+	const envDir = process.env.PI_CODING_AGENT_DIR;
+	if (envDir) {
+		if (envDir === "~") return homedir();
+		if (envDir.startsWith("~/")) return join(homedir(), envDir.slice(2));
+		return envDir;
+	}
+	return join(homedir(), CONFIG_DIR_NAME, "agent");
+}
 
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type Thinking = (typeof THINKING_LEVELS)[number];
@@ -146,7 +158,7 @@ function readDefaults(file: string): DefaultKeys {
  * Pi's defaults: the model as `provider/id` (when one is named) and the thinking level, from the
  * agent's settings.json with the project's (`<cwd>/.pi/settings.json`) over it, key by key.
  */
-export function piDefaults(agentDir = getAgentDir(), cwd?: string): { model?: string; thinking: string } {
+export function piDefaults(agentDir = defaultAgentDir(), cwd?: string): { model?: string; thinking: string } {
 	const global = readDefaults(join(agentDir, "settings.json"));
 	const project = cwd ? readDefaults(join(cwd, CONFIG_DIR_NAME, "settings.json")) : {};
 	const pick = <K extends keyof DefaultKeys>(key: K) => (project[key] !== undefined ? project[key] : global[key]);

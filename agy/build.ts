@@ -74,22 +74,22 @@ export function buildAgyPlugin(options: BuildAgyPluginOptions = {}): BuildAgyPlu
 	const hookCmd = (event: string) => `${shellQuote(nodePath)} ${shellQuote(dispatchScript)} --event ${event}`;
 	const hooks = {
 		[AGY_PLUGIN_NAME]: {
-			SessionStart: [{ type: "command", command: hookCmd("SessionStart"), timeout: 15 }],
+			SessionStart: [{ type: "command", command: hookCmd("SessionStart"), timeout: 30 }],
 			PreToolUse: [
 				{
 					matcher: "run_command|replace_file_content|multi_replace_file_content|write_to_file|call_mcp_tool|mcp_pi-harness_.*|.*t3_thread_wait.*",
-					hooks: [{ type: "command", command: hookCmd("PreToolUse"), timeout: 15 }],
+					hooks: [{ type: "command", command: hookCmd("PreToolUse"), timeout: 30 }],
 				},
 			],
 			PostToolUse: [
 				{
 					matcher: "*",
-					hooks: [{ type: "command", command: hookCmd("PostToolUse"), timeout: 15 }],
+					hooks: [{ type: "command", command: hookCmd("PostToolUse"), timeout: 30 }],
 				},
 			],
-			PreInvocation: [{ type: "command", command: hookCmd("PreInvocation"), timeout: 15 }],
-			PostInvocation: [{ type: "command", command: hookCmd("PostInvocation"), timeout: 15 }],
-			Stop: [{ type: "command", command: hookCmd("Stop"), timeout: 15 }],
+			PreInvocation: [{ type: "command", command: hookCmd("PreInvocation"), timeout: 30 }],
+			PostInvocation: [{ type: "command", command: hookCmd("PostInvocation"), timeout: 30 }],
+			Stop: [{ type: "command", command: hookCmd("Stop"), timeout: 30 }],
 		},
 	};
 	writeFileSync(join(pluginDir, "hooks.json"), `${JSON.stringify(hooks, null, "\t")}\n`);

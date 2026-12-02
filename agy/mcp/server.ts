@@ -36,9 +36,24 @@ import { phaseStatus } from "../../extensions/workflow/render.ts";
 import { clampWaitMs, INLINE_FILE, MAX_WAIT_MS, type ResumeRequest, type RunEnv, resumeWorkflow, runWorkflow, type ToolOutcome, workflowOwnPaths } from "../../extensions/workflow/run.ts";
 import { steerRun } from "../../extensions/workflow/steer.ts";
 import { lockHeld, stopRun } from "../../extensions/workflow/stop.ts";
+import { T3, T3_PREFIX, t3CallVia } from "../../extensions/workflow/t3.ts";
 import { applyEditBlocks } from "../edit-runtime.ts";
 import { type GoalActionInput, runGoalAction } from "../goal-runtime.ts";
-import { mcpT3, queueToThread, T3Mcp } from "../t3-mcp.ts";
+import { queueToThread, T3Mcp } from "../t3-mcp.ts";
+
+/**
+ * The harness's t3 caller (extensions/workflow/t3.ts `T3`) over `T3Mcp`, as Pi builds it from its
+ * session's `mcp__t3-code__*` tools: so agy's MCP server runs `explore` as the same t3 child thread.
+ */
+function mcpT3(client: Pick<T3Mcp, "callTool">): T3 {
+	return new T3(
+		t3CallVia(async (name, args) => {
+			const value = await client.callTool(name.slice(T3_PREFIX.length), args);
+			const text = (value.content ?? []).flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
+			return { isError: value.isError === true, text, value };
+		}),
+	);
+}
 import { detachLongCalls } from "./detach.ts";
 import { isEntry } from "../entry.ts";
 import { agyArms, withheldTools } from "../experiments.ts";
