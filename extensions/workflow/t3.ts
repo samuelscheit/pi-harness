@@ -101,13 +101,14 @@ function envelopeText(value: unknown): string | undefined {
 }
 
 /**
- * t3's data from a tool's outcome: the MCP result's `structuredContent`, else its text as JSON.
- * t3's bridge may hand back a whole MCP result as the data (structured content or text holding
+ * t3's data from a tool's outcome: the data itself (a workflow's executor unwraps the MCP result),
+ * the MCP result's `structuredContent` (a tool context's raw result), else its text as JSON. t3's
+ * bridge may hand back a whole MCP result as the data (structured content or text holding
  * `{ content: [{ type: "text", text: "<json>" }] }`): such envelopes are unwrapped.
  */
 export function t3Data(name: string, value: unknown, text: string): T3Data {
 	const structured = (value as { structuredContent?: unknown } | undefined)?.structuredContent;
-	let data: unknown = structured && typeof structured === "object" ? structured : undefined;
+	let data: unknown = structured && typeof structured === "object" ? structured : value && typeof value === "object" ? value : undefined;
 	if (data === undefined) {
 		try {
 			data = JSON.parse(text);

@@ -17,7 +17,8 @@
 /**
  * The session's tools, called as you call them (same validation, hooks, permissions), each awaited
  * until its answer exists. A tool with a structured result resolves to it, also when it fails
- * (bash: `{ output, exit_code }`); others resolve to their text and reject with their error.
+ * (bash: `{ output, exit_code }`); others reject with their error and resolve to their text, an MCP
+ * tool (t3's) to its structured content when it has one.
  * `ask_user` resolves to the answers (it waits until answered or the run stops); t3's
  * `delegate_task` is `delegate`.
  */

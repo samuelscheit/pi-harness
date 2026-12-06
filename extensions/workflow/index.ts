@@ -93,9 +93,34 @@ export interface WorkflowExtensionOptions {
 
 let sharedRuntime: Promise<ModelRuntime> | undefined;
 
-/** What a nested call resolves to for the script: structured content when the tool declares an output schema, else its text. */
-function outcome(tool: AgentTool | undefined, result: { content: { type: string; text?: string }[]; structuredContent?: unknown; details?: unknown }, isError: boolean): ToolOutcome {
-	const text = result.content.flatMap((block) => (block.type === "text" && block.text ? [block.text] : [])).join("\n");
+type Blocks = { type: string; text?: string }[];
+
+const textOf = (blocks: Blocks) => blocks.flatMap((block) => (block.type === "text" && block.text ? [block.text] : [])).join("\n");
+
+/**
+ * The `CallToolResult` of an MCP tool call: Pi's MCP adapter (`details: { server, tool }`) declares it
+ * as every MCP tool's output and returns it whole as `structuredContent`, also when the call failed.
+ */
+function mcpResult(result: { structuredContent?: unknown; details?: unknown }): { content: Blocks; structuredContent?: unknown } | undefined {
+	const details = result.details as { server?: unknown; tool?: unknown } | undefined;
+	const envelope = result.structuredContent as { content?: unknown } | undefined;
+	return typeof details?.server === "string" && typeof details.tool === "string" && Array.isArray(envelope?.content) ? (envelope as { content: Blocks }) : undefined;
+}
+
+/**
+ * What a nested call resolves to for the script. An MCP tool (t3's): its own `structuredContent`,
+ * else its whole text, and its error (`isError`) rejects; the envelope as the value made a failed t3
+ * call resolve, so a script's try/catch never saw it (run 20261206-162507-8a1781 sent five
+ * `t3_thread_send`s and could not tell whether any failed). Other tools: structured content when the
+ * tool declares an output schema (bash's `exit_code`, also on failure), else their text.
+ */
+function outcome(tool: AgentTool | undefined, result: { content: Blocks; structuredContent?: unknown; details?: unknown }, isError: boolean): ToolOutcome {
+	const mcp = mcpResult(result);
+	if (mcp) {
+		const text = textOf(mcp.content);
+		return { value: mcp.structuredContent ?? text, structured: false, text, isError, details: result.details };
+	}
+	const text = textOf(result.content);
 	const structured = Boolean(tool?.outputSchema) && result.structuredContent !== undefined;
 	return { value: structured ? result.structuredContent : text, structured, text, isError, details: result.details };
 }

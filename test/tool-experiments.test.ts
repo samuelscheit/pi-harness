@@ -9,14 +9,18 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, before, beforeEach, describe, test } from "node:test";
+import { type JsonRpcRequest, LATEST_PROTOCOL_VERSION } from "@earendil-works/pi-mcp";
+import { createInMemoryTransportPair } from "@earendil-works/pi-mcp/testing";
 import type { JsonObject } from "@earendil-works/pi-ai";
 import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@earendil-works/pi-ai/compat";
 import {
 	type AgentSession,
 	createAgentSession,
 	createCodemodeExtension,
+	createMcpExtension,
 	DefaultResourceLoader,
 	type ExtensionAPI,
+	type ExtensionFactory,
 	ModelRuntime,
 	SessionManager,
 	SettingsManager,
@@ -27,6 +31,7 @@ import prompt, { toolGuidelinesSection } from "../extensions/prompt/index.ts";
 import workflow from "../extensions/workflow/index.ts";
 import { HARNESS_WORKFLOWS } from "../extensions/workflow/library.ts";
 import { sh } from "../extensions/workflow/sh.ts";
+import { t3Data } from "../extensions/workflow/t3.ts";
 
 let faux: ReturnType<typeof registerFauxProvider>;
 let runtime: ModelRuntime;
@@ -75,7 +80,7 @@ function idIn(arm: Arm, experiment: string, prefix = "0190a000-0000-7000-8000-")
 }
 
 /** A Pi session with the harness's prompt, workflow and the built-in codemode extensions. */
-async function session(sessionManager: SessionManager): Promise<AgentSession> {
+async function session(sessionManager: SessionManager, extra: ExtensionFactory[] = []): Promise<AgentSession> {
 	const settingsManager = SettingsManager.inMemory({});
 	const resourceLoader = new DefaultResourceLoader({
 		cwd: repo,
@@ -88,6 +93,7 @@ async function session(sessionManager: SessionManager): Promise<AgentSession> {
 			createCodemodeExtension({ mode: "on" }),
 			(pi: ExtensionAPI) => prompt(pi, experimentsDir, rulesDir),
 			(pi: ExtensionAPI) => workflow(pi, { experimentsDir, workflowDirs: () => [HARNESS_WORKFLOWS, join(repo, ".pi", "workflows")], modelRuntime: async () => runtime, agentDir: dir }),
+			...extra,
 		],
 	});
 	await resourceLoader.reload();
@@ -104,7 +110,7 @@ async function session(sessionManager: SessionManager): Promise<AgentSession> {
 	open.push(session);
 	return session;
 }
-const newSession = (id: string) => session(SessionManager.create(repo, join(dir, "sessions"), { id }));
+const newSession = (id: string, extra?: ExtensionFactory[]) => session(SessionManager.create(repo, join(dir, "sessions"), { id }), extra);
 
 const call = (name: string, args: JsonObject) => fauxAssistantMessage([fauxToolCall(name, args)], { stopReason: "toolUse" });
 const respond = (...steps: FauxResponseStep[]) => faux.setResponses(steps);
@@ -236,6 +242,70 @@ describe("workflow in a session", () => {
 		const message = s.messages.find((m) => m.role === "toolResult")!;
 		assert.ok(message.role === "toolResult");
 		assert.deepEqual(message.nestedCalls?.calls.map((c) => c.name), ["read", "bash", "bash", "read", "no_such_tool"]);
+	});
+
+	test("an MCP tool resolves to its structured content, else its text, and its error rejects", async () => {
+		// A server like t3's bridge: data as structuredContent (and JSON text with a note), text only, and an error
+		// result. Pi's MCP adapter hands each to the session as the whole CallToolResult, also the error.
+		const replies = {
+			data: { content: [{ type: "text", text: '{"threadId":"t1"} and a note' }], structuredContent: { threadId: "t1", status: "running" } },
+			text: { content: [{ type: "text", text: "first" }, { type: "text", text: "second" }] },
+			error: { content: [{ type: "text", text: '{"_tag":"OrchestratorMcpFailure","code":"thread_not_sendable"}' }], isError: true },
+		};
+		let listed!: () => void;
+		const tools = new Promise<void>((resolve) => (listed = resolve));
+		const mcp = createMcpExtension({
+			loadConfig: () => ({ servers: [{ name: "fake", config: { url: "http://unused.invalid", exposure: "direct" }, source: "test" }], errors: [] }),
+			createTransport: () => {
+				const pair = createInMemoryTransportPair();
+				const answer = (request: JsonRpcRequest): unknown =>
+					request.method === "initialize"
+						? { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: "fake", version: "1.0.0" } }
+						: request.method === "tools/list"
+							? { tools: [{ name: "probe", inputSchema: { type: "object", properties: { mode: { type: "string" } }, required: ["mode"] } }] }
+							: request.method === "tools/call"
+								? replies[(request.params as { arguments: { mode: keyof typeof replies } }).arguments.mode]
+								: {};
+				pair.server.onMessage((message) => {
+					if (!("id" in message) || !("method" in message)) return;
+					const request = message as JsonRpcRequest;
+					queueMicrotask(() => {
+						void pair.server.send({ jsonrpc: "2.0", id: request.id, result: answer(request) });
+						if (request.method === "tools/list") listed();
+					});
+				});
+				void pair.server.start();
+				return pair.client;
+			},
+		});
+		const s = await newSession(idIn("B", "workflow"), [mcp]);
+		await tools;
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(s.getAllTools().some((t) => t.name === "mcp__fake__probe"), true);
+		const code = [
+			"const data = await tools.mcp__fake__probe({ mode: 'data' });",
+			"const text = await tools.mcp__fake__probe({ mode: 'text' });",
+			"let failed = 'resolved';",
+			"try { failed = JSON.stringify(await tools.mcp__fake__probe({ mode: 'error' })); } catch (e) { failed = (e as Error).message; }",
+			"return JSON.stringify({ data, text, failed });",
+		].join("\n");
+		respond(call("workflow", { code, budget: 0.1 }), fauxAssistantMessage("done"));
+		await s.prompt("go");
+		const [result] = results(s);
+		assert.equal(result!.error, false, result!.text);
+		assert.deepEqual(JSON.parse(result!.text.slice(result!.text.indexOf("\n\n") + 2)), {
+			data: { threadId: "t1", status: "running" },
+			text: "first\nsecond",
+			failed: '{"_tag":"OrchestratorMcpFailure","code":"thread_not_sendable"}',
+		});
+	});
+
+	test("t3Data reads t3's data as a workflow's executor gives it, and a tool context's raw MCP result", () => {
+		const data = { threadId: "t1", runId: "r1" };
+		assert.deepEqual(t3Data("t3_thread_send", data, `${JSON.stringify(data)}Sent with mode auto.`), data);
+		assert.deepEqual(t3Data("t3_thread_send", { content: [{ type: "text", text: "x" }], structuredContent: { content: [{ type: "text", text: "x" }], structuredContent: data } }, "x"), data);
+		assert.deepEqual(t3Data("task_status", JSON.stringify(data), JSON.stringify(data)), data);
+		assert.throws(() => t3Data("task_status", "not json", "not json"), /t3 task_status returned no data: not json/);
 	});
 
 	const workflowResults = (s: AgentSession) => results(s).filter((r) => r.tool === "workflow");
