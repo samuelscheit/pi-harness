@@ -1,0 +1,185 @@
+// The landing configuration of a repository: `.pi/land.json` at its top level. Every repository only
+// declares this file; the landing, the affected tests and the verifier are the harness's (land.ts,
+// affected.ts, verifier.ts), so a landing never runs code of the branch it lands.
+//
+//   {
+//     "target": "main",                 // the branch landings advance
+//     "mode": "local",                  // "local": compare-and-swap of refs/heads/<target>;
+//                                       // "push": `git push <remote> HEAD:<target>` (server-side CAS)
+//     "remote": "origin",               // push mode only
+//     "env": { "CARGO_TERM_COLOR": "never" },
+//     "timeoutMinutes": 20,             // one affected command, at most
+//     "rules": [                        // changed path globs → commands (affected.ts)
+//       { "match": ["rust/crates/{crate}/**"], "run": ["cargo test -p {crate}"] },
+//       { "match": ["site/**"], "exclude": ["site/**/*.md"], "run": ["cd site && bun test {files}"] }
+//     ],
+//     "everything": { "match": ["Cargo.lock", "rust-toolchain.toml"], "run": ["cargo test --workspace"] },
+//     "full": ["cargo test --workspace", "lake build"],   // the whole suite: verifier only
+//     "fullTimeoutMinutes": 180,
+//     "verifier": { "pollSeconds": 15, "idleLoad": 0.25, "idleMinutes": 20, "fullEveryHours": 24,
+//                   "nightlyHour": 3, "notifyThread": "<T3 thread id of the orchestrator>",
+//                   "worktree": "<path of the verifier's own checkout>" }
+//   }
+//
+// Globs are anchored at the repository root: `*` matches within one path segment, `**` any number of
+// segments, `?` one character, `{a,b}` either, and `{name}` one whole or partial segment captured as
+// `name` for the commands (`{files}` in a command is the matched files, quoted).
+
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
+
+export const CONFIG_PATH = ".pi/land.json";
+
+export interface Rule {
+	match: string[];
+	exclude: string[];
+	run: string[];
+}
+
+export interface VerifierConfig {
+	pollSeconds: number;
+	/** The 1-minute load average per CPU below which the machine counts as idle. */
+	idleLoad: number;
+	/** How long the machine has to be idle before the whole suite starts. */
+	idleMinutes: number;
+	/** The whole suite runs at most this often (and when it is this old, at night or when idle). */
+	fullEveryHours: number;
+	/** The local hour (0-23) from which the whole suite may run without the machine being idle. */
+	nightlyHour: number;
+	/** A T3 thread told about new and closed reds (the orchestrator's). */
+	notifyThread?: string;
+	/** The verifier's own checkout; default ~/.pi/agent/land/<repo>/worktree. */
+	worktree?: string;
+}
+
+export interface LandConfig {
+	target: string;
+	mode: "local" | "push";
+	remote: string;
+	env: Record<string, string>;
+	timeoutMinutes: number;
+	rules: Rule[];
+	everything?: { match: string[]; run: string[] };
+	full: string[];
+	fullTimeoutMinutes: number;
+	verifier: VerifierConfig;
+}
+
+const strings = (value: unknown, where: string): string[] => {
+	if (value === undefined) return [];
+	const list = typeof value === "string" ? [value] : value;
+	if (!Array.isArray(list) || list.some((item) => typeof item !== "string" || !item.trim())) throw new Error(`${CONFIG_PATH}: ${where} must be a string or a list of non-empty strings`);
+	return list as string[];
+};
+
+const number = (value: unknown, fallback: number, where: string, min = 0): number => {
+	if (value === undefined) return fallback;
+	if (typeof value !== "number" || !Number.isFinite(value) || value < min) throw new Error(`${CONFIG_PATH}: ${where} must be a number >= ${min}`);
+	return value;
+};
+
+/** The configuration from the file's JSON; throws naming the first invalid field. */
+export function parseConfig(text: string): LandConfig {
+	let raw: Record<string, any>;
+	try {
+		raw = JSON.parse(text);
+	} catch (error) {
+		throw new Error(`${CONFIG_PATH} is not JSON: ${(error as Error).message}`);
+	}
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error(`${CONFIG_PATH} must hold an object`);
+	const mode = raw.mode ?? "local";
+	if (mode !== "local" && mode !== "push") throw new Error(`${CONFIG_PATH}: mode must be "local" or "push"`);
+	const target = raw.target ?? "main";
+	if (typeof target !== "string" || !/^[\w./-]+$/.test(target) || target.startsWith("refs/")) throw new Error(`${CONFIG_PATH}: target must be a branch name such as "main"`);
+	if (!Array.isArray(raw.rules ?? [])) throw new Error(`${CONFIG_PATH}: rules must be a list`);
+	const rules = (raw.rules ?? []).map((rule: any, i: number) => {
+		const match = strings(rule?.match, `rules[${i}].match`);
+		const run = strings(rule?.run, `rules[${i}].run`);
+		if (!match.length || !run.length) throw new Error(`${CONFIG_PATH}: rules[${i}] needs match and run`);
+		for (const glob of match) globRegex(glob);
+		return { match, exclude: strings(rule.exclude, `rules[${i}].exclude`), run };
+	});
+	const everything = raw.everything === undefined ? undefined : { match: strings(raw.everything.match, "everything.match"), run: strings(raw.everything.run, "everything.run") };
+	const env = raw.env ?? {};
+	if (typeof env !== "object" || Array.isArray(env) || Object.values(env).some((v) => typeof v !== "string")) throw new Error(`${CONFIG_PATH}: env must map names to strings`);
+	const v = raw.verifier ?? {};
+	return {
+		target,
+		mode,
+		remote: typeof raw.remote === "string" ? raw.remote : "origin",
+		env,
+		timeoutMinutes: number(raw.timeoutMinutes, 20, "timeoutMinutes", 0.01),
+		rules,
+		everything,
+		full: strings(raw.full, "full"),
+		fullTimeoutMinutes: number(raw.fullTimeoutMinutes, 180, "fullTimeoutMinutes", 0.01),
+		verifier: {
+			pollSeconds: number(v.pollSeconds, 15, "verifier.pollSeconds", 1),
+			idleLoad: number(v.idleLoad, 0.25, "verifier.idleLoad"),
+			idleMinutes: number(v.idleMinutes, 20, "verifier.idleMinutes"),
+			fullEveryHours: number(v.fullEveryHours, 24, "verifier.fullEveryHours"),
+			nightlyHour: number(v.nightlyHour, 3, "verifier.nightlyHour"),
+			notifyThread: typeof v.notifyThread === "string" && v.notifyThread ? v.notifyThread : undefined,
+			worktree: typeof v.worktree === "string" && v.worktree ? v.worktree : undefined,
+		},
+	};
+}
+
+/** The configuration of the checkout at `top`; throws when it has none. */
+export function loadConfig(top: string): LandConfig {
+	let text: string;
+	try {
+		text = readFileSync(join(top, CONFIG_PATH), "utf8");
+	} catch {
+		throw new Error(`${top} has no ${CONFIG_PATH}: this repository does not land with the harness's land tool`);
+	}
+	return parseConfig(text);
+}
+
+/** The verifier's checkout of the repository whose main checkout is `mainCheckout`. */
+export const verifierWorktree = (config: LandConfig, mainCheckout: string) => config.verifier.worktree ?? join(homedir(), ".pi", "agent", "land", basename(mainCheckout), "worktree");
+
+export interface Glob {
+	regex: RegExp;
+	names: string[];
+}
+
+const globCache = new Map<string, Glob>();
+
+/** The anchored regular expression of a glob, with the names of its `{name}` captures in order. */
+export function globRegex(glob: string): Glob {
+	const cached = globCache.get(glob);
+	if (cached) return cached;
+	const names: string[] = [];
+	let source = "";
+	for (let i = 0; i < glob.length; i++) {
+		const c = glob[i]!;
+		if (c === "*") {
+			if (glob[i + 1] === "*") {
+				const slash = glob[i + 2] === "/";
+				// `**/` any leading directories (none too); a final `**` everything below.
+				source += slash ? "(?:[^/]+/)*" : ".*";
+				i += slash ? 2 : 1;
+			} else source += "[^/]*";
+		} else if (c === "?") source += "[^/]";
+		else if (c === "{") {
+			const end = glob.indexOf("}", i);
+			if (end < 0) throw new Error(`${CONFIG_PATH}: unclosed { in glob ${glob}`);
+			const body = glob.slice(i + 1, end);
+			if (/^[A-Za-z_]\w*$/.test(body)) {
+				if (body === "files") throw new Error(`${CONFIG_PATH}: {files} is reserved, not a capture (glob ${glob})`);
+				names.push(body);
+				source += "([^/]+)";
+			} else source += `(?:${body.split(",").map(escape).join("|")})`;
+			i = end;
+		} else source += escape(c);
+	}
+	const compiled = { regex: new RegExp(`^${source}$`), names };
+	globCache.set(glob, compiled);
+	return compiled;
+}
+
+const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+export const matches = (globs: readonly string[], path: string) => globs.some((glob) => globRegex(glob).regex.test(path));
