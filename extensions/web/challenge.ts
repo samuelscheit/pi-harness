@@ -1,10 +1,13 @@
-// Detects pages that only a real browser can read: bot challenges (AWS WAF, Cloudflare, DataDome,
-// PerimeterX) and JavaScript-only shells. Anthropic's fetcher returns such a page as an empty or
-// near-empty document (or as url_not_accessible), which web_fetch would otherwise pass on as the
-// page, or have summarized as if it were the page.
+// Decides when web_fetch reads a page from this machine instead of taking the document of
+// Anthropic's fetcher: when the fetcher could not get it (its shared IPs are blocked or rate
+// limited), and for pages only a real browser can read: bot challenges (AWS WAF, Cloudflare,
+// DataDome, PerimeterX) and JavaScript-only shells, which the fetcher returns as an empty or
+// near-empty document that web_fetch would otherwise pass on as the page.
 
-/** A page as fetched over plain HTTP: what a non-browser client gets. `body` is undefined when not read (not HTML). */
+/** A page as fetched over plain HTTP: what a non-browser client gets. `body` is undefined when not read (not text). */
 export interface RawPage {
+	/** The URL after redirects. */
+	url: string;
 	status: number;
 	headers: Headers;
 	body?: string;
@@ -88,7 +91,10 @@ export function documentBlock(text: string): string | undefined {
 	return undefined;
 }
 
-/** Fetches the page as a plain HTTP client to see the status, headers and HTML; undefined when that fails. */
+/** Text-like content types, whose body the probe reads: a challenge shows there, and a non-HTML one is the document itself. */
+const TEXT_TYPE = /html|^text\/|json|xml|javascript|markdown|yaml/i;
+
+/** Fetches the page as a plain HTTP client to see the status, headers and text; undefined when that fails. */
 export async function probePage(url: string, signal?: AbortSignal): Promise<RawPage | undefined> {
 	const timeout = AbortSignal.timeout(PROBE_TIMEOUT_MS);
 	try {
@@ -98,29 +104,58 @@ export async function probePage(url: string, signal?: AbortSignal): Promise<RawP
 			headers: { "user-agent": BROWSER_USER_AGENT, accept: "text/html,application/xhtml+xml,*/*;q=0.8" },
 		});
 		const type = response.headers.get("content-type") ?? "";
-		// Only HTML, plain text and empty bodies show a challenge; documents such as PDFs are not read.
-		if ((type && !/html|text\/plain/i.test(type)) || Number(response.headers.get("content-length")) > PROBE_MAX_BYTES) {
+		const page = { url: response.url || url, status: response.status, headers: response.headers };
+		// Binary documents such as PDFs are not read.
+		if ((type && !TEXT_TYPE.test(type)) || Number(response.headers.get("content-length")) > PROBE_MAX_BYTES) {
 			await response.body?.cancel();
-			return { status: response.status, headers: response.headers };
+			return page;
 		}
-		return { status: response.status, headers: response.headers, body: (await response.text()).slice(0, PROBE_MAX_BYTES) };
+		return { ...page, body: (await response.text()).slice(0, PROBE_MAX_BYTES) };
 	} catch (error) {
 		if (signal?.aborted) throw error;
 		return undefined;
 	}
 }
 
+/** Errors of Anthropic's fetcher for a page its shared IPs could not get, which a fetch from this machine may get. */
+const FETCHER_FAILURES = new Set(["url_not_accessible", "too_many_requests", "unavailable"]);
+
+/** Why web_fetch reads the page from this machine, with what a plain HTTP fetch from here got. */
+export interface Fallback {
+	/** What web_fetch got instead of the page. */
+	reason: string;
+	/** The page over plain HTTP from this machine; undefined when that fetch failed. */
+	raw?: RawPage;
+	/** Plain HTTP gets no content either: only a real browser reads the page. */
+	browserOnly: boolean;
+}
+
 /**
- * Why the fetched page is no content and needs a real browser, or undefined when it is the page.
- * Only an inaccessible or thin document is probed: the probe shows the status and headers the
- * fetcher hides (an AWS WAF 202, a challenge header) and the HTML of a JavaScript shell.
+ * Why the fetcher's document is not the page and web_fetch reads it from this machine, or
+ * undefined when the document (or the fetcher's error) stands. Only a failed, inaccessible or thin
+ * document is probed: the probe shows the status and headers the fetcher hides (an AWS WAF 202, a
+ * challenge header), the HTML of a JavaScript shell, and whether this machine gets the page the
+ * fetcher could not. A page this machine gets an HTTP error or no text for keeps the fetcher's error.
  */
-export async function pageBlock(url: string, page: FetchedPage, signal?: AbortSignal, probe = probePage): Promise<string | undefined> {
+export async function localFallback(url: string, page: FetchedPage, signal?: AbortSignal, probe = probePage): Promise<Fallback | undefined> {
+	const failed = page.error !== undefined && FETCHER_FAILURES.has(page.error);
 	const fromText = page.text === undefined ? undefined : documentBlock(page.text);
 	const thin = page.text !== undefined && documentBody(page.text).length < THIN_TEXT;
-	if (page.error !== "url_not_accessible" && !thin && !fromText) return undefined;
+	if (!failed && !thin && !fromText) return undefined;
 	const raw = await probe(url, signal);
-	return (raw && rawPageBlock(raw)) ?? fromText;
+	const blocked = raw && rawPageBlock(raw);
+	if (blocked) return { reason: blocked, raw, browserOnly: true };
+	if (fromText) return { reason: fromText, raw, browserOnly: false };
+	if (failed && raw?.body !== undefined && raw.status < 400) return { reason: `${page.error} from Anthropic's fetcher`, raw, browserOnly: false };
+	return undefined;
+}
+
+/** The probed page's text as the document, when it is a readable non-HTML text (plain text, JSON, Markdown). */
+export function plainDocument(fallback: Fallback): { url: string; text: string } | undefined {
+	const raw = fallback.raw;
+	if (fallback.browserOnly || !raw || raw.body === undefined || raw.status >= 400) return undefined;
+	if (/html/i.test(raw.headers.get("content-type") ?? "") || /^\s*<(!doctype html|html)\b/i.test(raw.body)) return undefined;
+	return { url: raw.url, text: raw.body };
 }
 
 export const PREVIEW_TOOLS = { open: "mcp__t3-code__preview_open", evaluate: "mcp__t3-code__preview_evaluate" };
@@ -130,8 +165,9 @@ export const PREVIEW_TOOLS = { open: "mcp__t3-code__preview_open", evaluate: "mc
  * either. A tab left open holds a challenge the user can solve; otherwise the session's browser
  * tools are named when it has them.
  */
-export function browserNeeded(url: string, reason: string, render: { message: string; tabOpen: boolean }, toolNames: readonly string[]): string {
-	const head = `${url} needs a real browser: web_fetch got ${reason}, not the page content; curl and other plain HTTP clients get the same. Rendering it in the fabric browser failed: ${render.message}.`;
+export function browserNeeded(url: string, fallback: Fallback, render: { message: string; tabOpen: boolean }, toolNames: readonly string[]): string {
+	const plain = fallback.browserOnly ? "; curl and other plain HTTP clients get the same" : "";
+	const head = `${url} needs a real browser: web_fetch got ${fallback.reason}, not the page content${plain}. Rendering it in the fabric browser failed: ${render.message}.`;
 	if (render.tabOpen) {
 		return `${head} The page stays open in the fabric browser window: ask the user to solve the challenge there, then call web_fetch again (the browser keeps the cookies).`;
 	}

@@ -8,12 +8,18 @@
 //
 // web_fetch always fetches fresh (use_cache: false): Anthropic's fetch cache served a PDF months out
 // of date. A PDF comes back as bytes; without a prompt its text is extracted locally (pdf.ts).
+//
+// Some documents are read on this machine instead (a local document): github.com through the GitHub
+// API with the user's auth (github.ts), and pages the fetcher could not get or only a browser can
+// read, over plain HTTP or rendered in the fabric browser (challenge.ts, browser.ts). They all take
+// the same path: the text itself without a prompt, else an answer from a plain request to the model.
 
 import { calculateCost } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, type ExtensionContext, truncateHead } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { RenderError, renderPage } from "./browser.ts";
-import { browserNeeded, pageBlock } from "./challenge.ts";
+import { browserNeeded, localFallback, plainDocument } from "./challenge.ts";
+import { GitHubApiError, githubDocument, githubToken } from "./github.ts";
 import { PdfTextError, pdfText } from "./pdf.ts";
 
 export const WEB_MODEL = { provider: "anthropic", id: "claude-haiku-5-5" };
@@ -21,8 +27,22 @@ export const WEB_MODEL = { provider: "anthropic", id: "claude-haiku-5-5" };
 const SEARCH_REQUEST_COST = 10 / 1000;
 const MAX_CONTINUATIONS = 4;
 const MAX_FETCH_TOKENS = 100_000;
-/** About MAX_FETCH_TOKENS of rendered page text, at roughly four characters a token. */
-const MAX_RENDERED_CHARS = MAX_FETCH_TOKENS * 4;
+/** About MAX_FETCH_TOKENS of a local document's text, at roughly four characters a token. */
+const MAX_LOCAL_CHARS = MAX_FETCH_TOKENS * 4;
+
+/** Where a local document came from, how its Source line names that, and how the answer request introduces it. */
+const LOCAL_SOURCES = {
+	"github-api": { label: "GitHub API", intro: "read through the GitHub API" },
+	http: { label: "fetched from this machine", intro: "fetched over plain HTTP from this machine" },
+	browser: { label: "rendered in a browser", intro: "rendered in a browser" },
+};
+
+/** A document read on this machine instead of through Anthropic's fetcher. */
+interface LocalDocument {
+	url: string;
+	text: string;
+	source: keyof typeof LOCAL_SOURCES;
+}
 
 type Block = Record<string, any>;
 
@@ -160,12 +180,26 @@ const fetchParameters = Type.Object({
 const ANSWER_SYSTEM =
 	"You read web pages for a coding agent. Answer the request from the page's content only, quoting code and exact values, and dates exactly as the document states them (including its own date, such as \"last updated\", when it has one). When the request asks for the exact, full or verbatim text of a part of the page, reproduce that part verbatim and complete, without summarizing or paraphrasing. Say so when the page doesn't answer it.";
 
+/** The text of a document as a tool result: truncated, with how to read the rest. */
+function documentText(text: string): string {
+	const truncated = truncateHead(text);
+	return truncated.truncated
+		? `${truncated.content}\n\n[Truncated: showing ${truncated.outputLines} of ${truncated.totalLines} lines. For the rest, pass a prompt that names the part you need (asking for its verbatim text if you need the exact wording).]`
+		: text;
+}
+
+/** What web_fetch reads on this machine with: a browser render and the GitHub token (tests pass their own). */
+export interface WebDeps {
+	render: typeof renderPage;
+	githubToken: () => Promise<string | undefined>;
+}
+
 export default function web(pi: ExtensionAPI) {
 	registerWeb(pi);
 }
 
-/** Registers web_search and web_fetch; `render` opens a page in a real browser (tests pass their own). */
-export function registerWeb(pi: ExtensionAPI, render: typeof renderPage = renderPage) {
+/** Registers web_search and web_fetch. */
+export function registerWeb(pi: ExtensionAPI, deps: WebDeps = { render: renderPage, githubToken }) {
 	pi.registerTool({
 		name: "web_search",
 		label: "Web search",
@@ -197,10 +231,34 @@ export function registerWeb(pi: ExtensionAPI, render: typeof renderPage = render
 		name: "web_fetch",
 		label: "Web fetch",
 		description:
-			"Fetch a web page or PDF by URL. Without a prompt, returns the page text itself: use that when you need exact wording (statutes, specs, code). With a prompt, returns an answer extracted from the page. Only fetches URLs that came from the user, a search or fetch result, or the workspace. A page behind a bot challenge or rendered only by JavaScript is rendered in a real browser.",
+			"Fetch a web page or PDF by URL. Without a prompt, returns the page text itself: use that when you need exact wording (statutes, specs, code). With a prompt, returns an answer extracted from the page. Only fetches URLs that came from the user, a search or fetch result, or the workspace. GitHub repositories, files, directories, issues, pull requests, releases and commits are read through the GitHub API. A page behind a bot challenge or rendered only by JavaScript is rendered in a real browser.",
 		promptSnippet: "Fetch a URL and read it or answer a question about it",
 		parameters: fetchParameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
+			/** The result for a local document: its text, or the model's answer to the prompt from it. */
+			const localResult = async (document: LocalDocument, replies: ServerToolReply[], details: Record<string, unknown> = {}) => {
+				const source = LOCAL_SOURCES[document.source];
+				let text = documentText(document.text);
+				if (params.prompt) {
+					const page = `The page ${document.url}, ${source.intro}:\n\n<page>\n${document.text.slice(0, MAX_LOCAL_CHARS)}\n</page>`;
+					const reply = await messagesRequest(ctx, undefined, ANSWER_SYSTEM, `${page}\n\nRequest: ${params.prompt}`, signal);
+					replies = [...replies, reply];
+					text = `${textOf(reply.content)}\n\nSource: ${document.url} (${source.label})`;
+				}
+				return { content: [{ type: "text" as const, text }], details: { url: document.url, source: document.source, ...details }, usage: piUsage(ctx, ...replies) };
+			};
+
+			// The GitHub API first; when it fails, the fetch below still may get the page, and the error is kept for the result.
+			let githubError: string | undefined;
+			try {
+				const text = await githubDocument(params.url, deps.githubToken, signal);
+				if (text !== undefined) return await localResult({ url: params.url, text, source: "github-api" }, []);
+			} catch (error) {
+				if (!(error instanceof GitHubApiError)) throw error;
+				githubError = error.message;
+			}
+			const github = githubError ? { githubError } : {};
+
 			// use_cache: false (from web_fetch_20260309) bypasses Anthropic's fetch cache, which served stale copies.
 			// That version also lets the model call the fetch from code execution (dynamic filtering), which
 			// returns no document block; allowed_callers: direct keeps it a plain fetch whose result we read.
@@ -221,40 +279,30 @@ export function registerWeb(pi: ExtensionAPI, render: typeof renderPage = render
 					signal,
 				),
 			];
-			let document = fetchedDocument(replies[0].content);
-			let answer = textOf(replies[0].content);
-			const blocked = await pageBlock(params.url, document, signal);
-			let rendered = false;
-			if (blocked) {
-				const url = document.url ?? params.url;
+			const document = fetchedDocument(replies[0].content);
+			const url = document.url ?? params.url;
+			const fallback = await localFallback(url, document, signal);
+			if (fallback) {
+				const details = { reason: fallback.reason, ...github };
+				const plain = plainDocument(fallback);
+				if (plain) return localResult({ ...plain, source: "http" }, replies, details);
 				let page: Awaited<ReturnType<typeof renderPage>>;
 				try {
-					page = await render(url, signal);
+					page = await deps.render(url, signal);
 				} catch (error) {
 					if (signal?.aborted) throw error;
 					const failure = { message: (error as Error).message, tabOpen: error instanceof RenderError && error.tabOpen };
-					const text = browserNeeded(url, blocked, failure, pi.getAllTools().map((tool) => tool.name));
-					return { content: [{ type: "text", text }], details: { url, blocked, render: failure }, usage: piUsage(ctx, ...replies), isError: true };
+					const text = browserNeeded(url, fallback, failure, pi.getAllTools().map((tool) => tool.name));
+					return { content: [{ type: "text", text }], details: { url, ...details, render: failure }, usage: piUsage(ctx, ...replies), isError: true };
 				}
-				rendered = true;
-				document = { url: page.url, text: page.title ? `# ${page.title}\n\n${page.text}` : page.text };
-				if (params.prompt) {
-					const reply = await messagesRequest(
-						ctx,
-						undefined,
-						ANSWER_SYSTEM,
-						`The page ${page.url}, rendered in a browser:\n\n<page>\n${document.text!.slice(0, MAX_RENDERED_CHARS)}\n</page>\n\nRequest: ${params.prompt}`,
-						signal,
-					);
-					replies.push(reply);
-					answer = textOf(reply.content);
-				}
+				return localResult({ url: page.url, text: page.title ? `# ${page.title}\n\n${page.text}` : page.text, source: "browser" }, replies, details);
 			}
 			const usage = piUsage(ctx, ...replies);
 			if (document.error) {
-				return { content: [{ type: "text", text: `Could not fetch ${params.url}: ${document.error}` }], details: document, usage, isError: true };
+				const text = `Could not fetch ${params.url}: ${document.error}${githubError ? `. The GitHub API failed too: ${githubError}` : ""}`;
+				return { content: [{ type: "text", text }], details: { ...document, ...github }, usage, isError: true };
 			}
-			const url = document.url ?? params.url;
+			const details = { url, source: "anthropic", ...github };
 			// With a prompt the model already answered from the fetched PDF itself; without one, its text is the result.
 			if (!params.prompt && document.pdf !== undefined) {
 				try {
@@ -262,23 +310,18 @@ export function registerWeb(pi: ExtensionAPI, render: typeof renderPage = render
 				} catch (error) {
 					if (!(error instanceof PdfTextError)) throw error;
 					const text = `Could not extract the text of the PDF ${url}: ${error.message}. Pass a prompt to have the model read the PDF instead.`;
-					return { content: [{ type: "text", text }], details: { url, rendered, pdf: true }, usage, isError: true };
+					return { content: [{ type: "text", text }], details: { ...details, pdf: true }, usage, isError: true };
 				}
 				if (!document.text) {
 					const text = `The PDF ${url} has no text layer (a scanned document?). Pass a prompt to have the model read its pages.`;
-					return { content: [{ type: "text", text }], details: { url, rendered, pdf: true }, usage };
+					return { content: [{ type: "text", text }], details: { ...details, pdf: true }, usage };
 				}
 			}
 			let text: string;
-			if (params.prompt) text = `${answer}\n\nSource: ${url}${rendered ? " (rendered in a browser)" : ""}`;
+			if (params.prompt) text = `${textOf(replies[0].content)}\n\nSource: ${url}`;
 			else if (document.text === undefined) text = `${url} is not a text document; pass a prompt to read it.`;
-			else {
-				const truncated = truncateHead(document.text);
-				text = truncated.truncated
-					? `${truncated.content}\n\n[Truncated: showing ${truncated.outputLines} of ${truncated.totalLines} lines. For the rest, pass a prompt that names the part you need (asking for its verbatim text if you need the exact wording).]`
-					: document.text;
-			}
-			return { content: [{ type: "text", text }], details: { url, rendered, ...(document.pdf !== undefined ? { pdf: true } : {}) }, usage };
+			else text = documentText(document.text);
+			return { content: [{ type: "text", text }], details: { ...details, ...(document.pdf !== undefined ? { pdf: true } : {}) }, usage };
 		},
 	});
 }
