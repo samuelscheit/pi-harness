@@ -1,7 +1,7 @@
 // delegate() children as t3 delegated tasks: each child is a thread of its own under the calling thread,
 // where the user can watch, steer and stop it. Used when the session has t3's tools (the t3 MCP
 // bridge registers them as `mcp__t3-code__<name>`); a workflow script reaches them like any session
-// tool (ctx.executeTool), where they resolve to the MCP result: `structuredContent` is t3's data.
+// tool (ctx.executeTool); the MCP result there is unwrapped (mcpAnswer): t3's structured data, else its text.
 //
 // The first run is `delegate_task` in wait mode, waiting only START_WAIT_MS, so the task, thread
 // and run ids reach the workflow's journal within seconds (a resume after a crash reattaches with
@@ -30,6 +30,7 @@
 // session, and is repeated (parent-turn.ts). The other calls need no active run.
 
 import { type ExtensionToolContext, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { blockText, mcpAnswer } from "../lib/t3-result.ts";
 import type { ParentTurn } from "./parent-turn.ts";
 
 export const T3_PREFIX = "mcp__t3-code__";
@@ -101,14 +102,16 @@ function envelopeText(value: unknown): string | undefined {
 }
 
 /**
- * t3's data from a tool's outcome: the data itself (a workflow's executor unwraps the MCP result),
- * the MCP result's `structuredContent` (a tool context's raw result), else its text as JSON. t3's
- * bridge may hand back a whole MCP result as the data (structured content or text holding
- * `{ content: [{ type: "text", text: "<json>" }] }`): such envelopes are unwrapped.
+ * t3's data from a tool's outcome: the data itself (a session's executors unwrap the MCP result with
+ * mcpAnswer), the `structuredContent` of a raw MCP result (Antigravity's t3 client), else its text
+ * as JSON. t3's bridge may hand back a whole MCP result as the data (structured content or text
+ * holding `{ content: [{ type: "text", text: "<json>" }] }`): such envelopes are unwrapped. An empty
+ * object, an array or a bare result (`{ isError: false }`) is no data.
  */
 export function t3Data(name: string, value: unknown, text: string): T3Data {
 	const structured = (value as { structuredContent?: unknown } | undefined)?.structuredContent;
-	let data: unknown = structured && typeof structured === "object" ? structured : value && typeof value === "object" ? value : undefined;
+	const own = value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length > 0 && !("content" in value) && !("isError" in value) ? value : undefined;
+	let data: unknown = structured && typeof structured === "object" ? structured : own;
 	if (data === undefined) {
 		try {
 			data = JSON.parse(text);
@@ -156,9 +159,10 @@ export function contextT3(ctx: Pick<ExtensionToolContext, "tools" | "executeTool
 	if (!inT3(ctx.tools.map((t) => t.name))) return undefined;
 	const execute: ToolExecute = async (name, args, signal) => {
 		const outcome = await ctx.executeTool(name, args, { signal });
-		const result = outcome.result as { content?: { type: string; text?: string }[] };
-		const text = (result.content ?? []).flatMap((block) => (block.type === "text" && block.text ? [block.text] : [])).join("\n");
-		return { isError: outcome.isError, text, value: result };
+		const result = outcome.result as Parameters<typeof mcpAnswer>[0];
+		const answer = mcpAnswer(result);
+		const text = answer?.text ?? blockText(result.content ?? []);
+		return { isError: outcome.isError, text, value: answer ? (answer.data ?? text) : result };
 	};
 	return new T3(t3CallVia(execute), { waitMs: t3WaitMs(ctx.cwd, agentDir), ...options });
 }

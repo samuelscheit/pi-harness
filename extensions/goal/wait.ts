@@ -11,7 +11,7 @@
 // know as a task of this thread is no child. Reading a finished task delivers its result, so the line
 // carries it.
 
-import { contentText, parseObject, str } from "../lib/t3-result.ts";
+import { contentText, mcpAnswer, parseObject, str } from "../lib/t3-result.ts";
 import { findJob, jobLines, type PendingJob, type ResolvedTask } from "./goal.ts";
 
 export interface ChildLookup {
@@ -30,11 +30,13 @@ export interface StatusAnswer {
 /** Asks t3's `task_status` about a task id or a child's thread; undefined when it cannot be asked. */
 export type AskStatus = (taskId: string) => Promise<StatusAnswer | undefined>;
 
-/** An MCP tool result as a {@link StatusAnswer}. */
-export function statusAnswer(result: { content?: readonly { type: string; text?: string }[]; structuredContent?: unknown; isError?: boolean }): StatusAnswer {
-	const text = contentText([...(result.content ?? [])] as Parameters<typeof contentText>[0]).trim();
-	const structured = result.structuredContent && typeof result.structuredContent === "object" ? (result.structuredContent as Record<string, unknown>) : undefined;
-	return { isError: result.isError === true, text, data: structured ?? parseObject(text) };
+/** A session's `task_status` result as a {@link StatusAnswer}: t3's own data, unwrapped from Pi's MCP result (mcpAnswer). */
+export function statusAnswer(result: Parameters<typeof mcpAnswer>[0], isError: boolean): StatusAnswer {
+	const answer = mcpAnswer(result);
+	const text = (answer?.text ?? contentText([...(result.content ?? [])] as Parameters<typeof contentText>[0])).trim();
+	const own = answer ? answer.data : result.structuredContent;
+	const structured = own && typeof own === "object" && !Array.isArray(own) ? (own as Record<string, unknown>) : undefined;
+	return { isError, text, data: structured ?? parseObject(text) };
 }
 
 /** The name a step gives a job, without backticks and a `task`/`thread` prefix. */

@@ -200,7 +200,10 @@ export async function runGoalAction(input: GoalActionInput, options: GoalActionO
 			}
 			const now = Date.now();
 			const t3 = options.askStatus === undefined && underT3() ? T3Mcp.fromEnv() : undefined;
-			const ask: AskStatus = options.askStatus ?? (t3 ? async (taskId) => statusAnswer(await t3.callTool("task_status", { taskId })) : async () => undefined);
+			const ask: AskStatus = options.askStatus ?? (t3 ? async (taskId) => {
+				const result = await t3.callTool("task_status", { taskId });
+				return statusAnswer(result, result.isError === true);
+			} : async () => undefined);
 			const known = state.delegatedTasks.map(taskJob);
 			const waits = new Map(Object.entries(state.waits));
 			const reason = input.reason?.trim();

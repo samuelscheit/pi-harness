@@ -31,6 +31,8 @@ import prompt, { toolGuidelinesSection } from "../extensions/prompt/index.ts";
 import workflow from "../extensions/workflow/index.ts";
 import { HARNESS_WORKFLOWS } from "../extensions/workflow/library.ts";
 import { sh } from "../extensions/workflow/sh.ts";
+import { statusAnswer } from "../extensions/goal/wait.ts";
+import { mcpAnswer } from "../extensions/lib/t3-result.ts";
 import { t3Data } from "../extensions/workflow/t3.ts";
 
 let faux: ReturnType<typeof registerFauxProvider>;
@@ -251,6 +253,12 @@ describe("workflow in a session", () => {
 			data: { content: [{ type: "text", text: '{"threadId":"t1"} and a note' }], structuredContent: { threadId: "t1", status: "running" } },
 			text: { content: [{ type: "text", text: "first" }, { type: "text", text: "second" }] },
 			error: { content: [{ type: "text", text: '{"_tag":"OrchestratorMcpFailure","code":"thread_not_sendable"}' }], isError: true },
+			// Over the adapter's 20 KB cut of the model's copy: the script gets all of it.
+			big: { content: [{ type: "text", text: `${"a".repeat(15_000)}|${"b".repeat(15_000)}` }] },
+			// An error with no text: its structured content as JSON is its message.
+			dataError: { content: [], structuredContent: { code: "task_not_found" }, isError: true },
+			// A block that is no text: the adapter's text for it.
+			resource: { content: [{ type: "resource", resource: { uri: "docs://a", mimeType: "text/plain", text: "resource body" } }] },
 		};
 		let listed!: () => void;
 		const tools = new Promise<void>((resolve) => (listed = resolve));
@@ -287,25 +295,50 @@ describe("workflow in a session", () => {
 			"const text = await tools.mcp__fake__probe({ mode: 'text' });",
 			"let failed = 'resolved';",
 			"try { failed = JSON.stringify(await tools.mcp__fake__probe({ mode: 'error' })); } catch (e) { failed = (e as Error).message; }",
-			"return JSON.stringify({ data, text, failed });",
+			"const big = await tools.mcp__fake__probe({ mode: 'big' });",
+			"let dataError = 'resolved';",
+			"try { await tools.mcp__fake__probe({ mode: 'dataError' }); } catch (e) { dataError = (e as Error).message; }",
+			"const resource = await tools.mcp__fake__probe({ mode: 'resource' });",
+			"return JSON.stringify({ data, text, failed, big: [big.length, big.slice(14_998, 15_003)], dataError, resource });",
 		].join("\n");
 		respond(call("workflow", { code, budget: 0.1 }), fauxAssistantMessage("done"));
 		await s.prompt("go");
 		const [result] = results(s);
 		assert.equal(result!.error, false, result!.text);
-		assert.deepEqual(JSON.parse(result!.text.slice(result!.text.indexOf("\n\n") + 2)), {
+		const got = JSON.parse(result!.text.slice(result!.text.indexOf("\n\n") + 2)) as Record<string, unknown>;
+		assert.match(String(got.dataError), /task_not_found/, "the error's structured content is its message");
+		assert.match(String(got.resource), /resource body/);
+		assert.deepEqual({ ...got, dataError: undefined, resource: undefined }, {
 			data: { threadId: "t1", status: "running" },
 			text: "first\nsecond",
 			failed: '{"_tag":"OrchestratorMcpFailure","code":"thread_not_sendable"}',
+			big: [30_001, "aa|bb"],
+			dataError: undefined,
+			resource: undefined,
 		});
 	});
 
-	test("t3Data reads t3's data as a workflow's executor gives it, and a tool context's raw MCP result", () => {
+	test("t3Data reads t3's data as a session's executor gives it, and a raw MCP result; no data is an error", () => {
 		const data = { threadId: "t1", runId: "r1" };
 		assert.deepEqual(t3Data("t3_thread_send", data, `${JSON.stringify(data)}Sent with mode auto.`), data);
+		assert.deepEqual(t3Data("t3_thread_send", { content: [{ type: "text", text: "x" }], structuredContent: data }, "x"), data);
 		assert.deepEqual(t3Data("t3_thread_send", { content: [{ type: "text", text: "x" }], structuredContent: { content: [{ type: "text", text: "x" }], structuredContent: data } }, "x"), data);
 		assert.deepEqual(t3Data("task_status", JSON.stringify(data), JSON.stringify(data)), data);
 		assert.throws(() => t3Data("task_status", "not json", "not json"), /t3 task_status returned no data: not json/);
+		for (const none of [{}, [], { isError: false }, [data]]) assert.throws(() => t3Data("task_status", none, ""), /returned no data/, JSON.stringify(none));
+	});
+
+	test("mcpAnswer and statusAnswer read a tool's own answer from Pi's MCP result", () => {
+		const data = { taskId: "node:a", status: "completed" };
+		const pi = (envelope: Record<string, unknown>, content = [{ type: "text", text: "model copy" }]) => ({ content, details: { server: "t3-code", tool: "task_status" }, structuredContent: envelope });
+		assert.deepEqual(mcpAnswer(pi({ content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data })), { data, text: JSON.stringify(data) });
+		assert.deepEqual(mcpAnswer(pi({ content: [] })), { data: undefined, text: "model copy" }, "no blocks: the adapter's text");
+		assert.equal(mcpAnswer({ content: [], details: { server: "s", tool: "read_mcp_resource" }, structuredContent: { contents: [] } }), undefined, "no CallToolResult");
+		assert.equal(mcpAnswer({ content: [], structuredContent: { content: [] } }), undefined, "no MCP tool");
+		// The goal asks t3's task_status through the session: t3's data, not Pi's envelope.
+		assert.deepEqual(statusAnswer(pi({ content: [{ type: "text", text: "x" }], structuredContent: data }), false), { isError: false, text: "x", data });
+		assert.deepEqual(statusAnswer(pi({ content: [{ type: "text", text: JSON.stringify(data) }] }), true), { isError: true, text: JSON.stringify(data), data });
+		assert.deepEqual(statusAnswer({ content: [{ type: "text", text: "plain" }], structuredContent: data }, false), { isError: false, text: "plain", data }, "a raw MCP result (Antigravity)");
 	});
 
 	const workflowResults = (s: AgentSession) => results(s).filter((r) => r.tool === "workflow");

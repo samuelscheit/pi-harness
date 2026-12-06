@@ -170,7 +170,7 @@ function askStatus(ctx: ExtensionToolContext, signal: AbortSignal | undefined): 
 	return async (taskId) => {
 		if (!tool) return undefined;
 		const outcome = await ctx.executeTool(tool, { taskId }, signal ? { signal } : {});
-		return statusAnswer({ ...(outcome.result as Parameters<typeof statusAnswer>[0]), isError: outcome.isError });
+		return statusAnswer(outcome.result as Parameters<typeof statusAnswer>[0], outcome.isError);
 	};
 }
 

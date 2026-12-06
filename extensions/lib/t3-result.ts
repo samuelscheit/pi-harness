@@ -7,6 +7,28 @@ export const T3_TOOL = /^mcp__t3[-_]code__/;
 /** The text of a message's content. */
 export const contentText = (content: string | readonly { type: string; text?: string }[]) => (typeof content === "string" ? content : content.map((c) => (c.type === "text" ? (c.text ?? "") : "")).join(""));
 
+type Block = { type: string; text?: string };
+
+/** The text blocks of a content list, one per line. */
+export const blockText = (blocks: readonly Block[]) => blocks.flatMap((block) => (block.type === "text" && block.text ? [block.text] : [])).join("\n");
+
+/**
+ * An MCP tool's own answer in a session's tool result. Pi's MCP adapter (`details: { server, tool }`)
+ * returns the whole `CallToolResult` as `structuredContent`, also for an error: `data` is the tool's
+ * own structured content; `text` its text blocks untruncated (the model's copy cuts the middle of a
+ * text over 20 KB), else the model's content when the tool sent other blocks (resources, links,
+ * images) or none (its structured content as JSON, the error fallback). Undefined for other tools
+ * and for MCP results that are no `CallToolResult` (`read_mcp_resource`).
+ */
+export function mcpAnswer(result: { content?: readonly Block[]; structuredContent?: unknown; details?: unknown }): { data: unknown; text: string } | undefined {
+	const details = result.details as { server?: unknown; tool?: unknown } | undefined;
+	const envelope = result.structuredContent as { content?: unknown; structuredContent?: unknown } | undefined;
+	if (typeof details?.server !== "string" || typeof details.tool !== "string" || !Array.isArray(envelope?.content)) return undefined;
+	const blocks = envelope.content as Block[];
+	const own = blocks.length > 0 && blocks.every((block) => block.type === "text");
+	return { data: envelope.structuredContent, text: own ? blockText(blocks) : blockText(result.content ?? []) };
+}
+
 /** The JSON object a text holds, if it is one. */
 export const parseObject = (text: string): Record<string, unknown> | undefined => {
 	try {
