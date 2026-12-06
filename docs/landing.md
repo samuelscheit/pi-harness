@@ -6,7 +6,7 @@ Built once in the harness ([extensions/land/](../extensions/land)); a repository
 - No pre-merge check: `land` takes seconds.
 - Agents test only what they changed (`test_changed`), never the whole suite.
 - The whole suite runs on the target only, owned by the verifier, nightly or when the machine is idle.
-- Red is fixed forward, never reverted. The verifier sends the failure to the thread that landed it.
+- Red is fixed forward, never reverted. The verifier sends every red to one fix thread.
 
 ## Tools
 
@@ -38,7 +38,7 @@ Commands run with `LAND_RUNNER=test_changed` or `LAND_RUNNER=verifier`.
 
 `verifier.setup` runs once in the verifier's checkout when it is made, `verifier.prepare` at every
 commit it checks out (generated files). `verifier.fix` (`provider`, `model`; default `pi`,
-`anthropic/claude-opus-5-5`) is the model of new fix threads.
+`anthropic/claude-opus-5-5`) is the model of the fix thread.
 
 ## Verifier
 
@@ -72,17 +72,20 @@ confirmed (it fails again, its parent passes again; otherwise nobody is blamed),
 landing, or to how it reached the target without one. The red and the state of its fix request are
 written in one atomic write to `land-red.json`.
 
-At the end of a round the requests go out: one per culprit (reds without one: per signature),
-listing its reds with the culprit's diff, to the landing's thread (`t3 thread send`; a subagent's
-orchestrator sees it there). Where that thread cannot take it, or there is none, one new thread in
-the project (`t3 thread start` on `verifier.fix`), never one per landing. What T3 refuses is retried,
-backing off from 30 s to an hour, for as long as the red is open. Never reverted.
+At the end of a round the new reds go out in one request to the one fix thread, whatever their
+culprits: the thread the open reds went to (`t3 thread send`). While no red is open there is none,
+and the next red starts it (`t3 thread start` on `verifier.fix`); a fix thread that was deleted
+(T3 refuses the message) is replaced by a new one that gets every open red. Never one thread per
+red, culprit or landing: a lint rule that fails every file is one request (30 commands listed, 4
+outputs, 3 culprit diffs; the rest in `land-red.json`). Each cause is named with the landing that
+brought it (time, branch, thread). While T3 is unreachable nothing is started; the request is
+retried, backing off from 30 s to an hour, for as long as its reds are open. Never reverted.
 
 **The guard** (local mode, installed with the verifier): a `reference-transaction` hook that refuses
 every move of the target that is not a landing's ([guard.ts](../extensions/land/guard.ts)): a
 commit, merge or `branch -f` onto main fails, naming `land`. `LAND_DIRECT=1` moves it on purpose;
-such a move is logged with its T3 thread (`land-direct.jsonl`), and a red it causes goes to that
-thread. Push mode has no guard (the target is the remote's; people pull into the local branch); a
+such a move is logged with its T3 thread (`land-direct.jsonl`), and the fix request of a red it
+causes names that thread. Push mode has no guard (the target is the remote's; people pull into the local branch); a
 culprit pushed without `land` is named as such.
 
 When nothing moved and it is night (`nightlyHour`, local time) or the load stayed below `idleLoad`

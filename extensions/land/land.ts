@@ -1,6 +1,6 @@
 // Land a worktree's committed branch on the repository's target branch, in seconds and without any
-// test (the user's design, 06.12.2026: the verifier tests the target after the landing and routes a
-// red back to the thread that landed it; red is always fixed forward, never reverted).
+// test (the user's design, 06.12.2026: the verifier tests the target after the landing and sends
+// every red to its one fix thread; red is always fixed forward, never reverted).
 //
 // 1. The checkout must be clean (untracked files are fine) and not inside a rebase or merge. The
 //    configuration is the target's (`.pi/land.json` at the target), not the branch's own.
@@ -218,8 +218,8 @@ export function describeLanding(result: LandResult): string {
 			return [
 				`Landed ${n} commit${n === 1 ? "" : "s"} on ${landing.target} (${landing.before.slice(0, 10)}..${landing.after.slice(0, 10)}, ${landing.paths.length + (landing.pathsTruncated ?? 0)} paths) in ${((landing.ms ?? 0) / 1000).toFixed(1)} s${landing.attempt > 1 ? ` after ${landing.attempt - 1} lost race(s)` : ""}.`,
 				...notes.map((note) => `Note: ${note}`),
-				"You are done with this landing: do not wait for verification and do not run the whole suite. The verifier tests main after the landing; if your commits turn it red, a fix request arrives in this thread as a new message (fix forward, never revert).",
-				...(openReds ? [`${landing.target} has ${openReds} open red(s) right now (\`test_changed\` names them); they are not yours unless a fix request says so.`] : []),
+				`You are done with this landing: do not wait for verification and do not run the whole suite. The verifier tests ${landing.target} after the landing; a red goes to its one fix thread, which fixes it forward.`,
+				...(openReds ? [`${landing.target} has ${openReds} open red(s) right now (\`test_changed\` names them); the fix thread has them, not you.`] : []),
 			].join("\n");
 		}
 		case "conflict":

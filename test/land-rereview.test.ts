@@ -12,7 +12,7 @@ import { readReds } from "../extensions/land/ledger.ts";
 import { testChanged } from "../extensions/land/test-changed.ts";
 import { type VerifierDeps, Verifier } from "../extensions/land/verifier.ts";
 import { runShell } from "../extensions/lib/process.ts";
-import { commit, type Fixture, git, landRepo, write } from "./fixtures/land-repo.ts";
+import { askedAbout, commit, type Fixture, git, landRepo, write } from "./fixtures/land-repo.ts";
 
 let fixture: Fixture | undefined;
 afterEach(() => {
@@ -147,7 +147,7 @@ function harness(rules: unknown[], files: Record<string, string> = {}, verifier:
 	config.verifier.worktree = join(f.root, "verifier");
 	commit(f.main, { ".pi/land.json": JSON.stringify(config) }, "verifier worktree");
 	const dispatch: Dispatcher = {
-		send: async (thread, message) => (sends.push({ thread, message }), true),
+		send: async (thread, message) => (sends.push({ thread, message }), "sent"),
 		start: async (_project, message) => (starts.push({ message }), `new-${starts.length}`),
 		notify: async (_title, text) => void announced.push(text),
 	};
@@ -183,7 +183,8 @@ function harness(rules: unknown[], files: Record<string, string> = {}, verifier:
 
 const put = (files: Record<string, string>) => (wt: string) => write(wt, files);
 const reds = (h: Harness) => readReds(join(h.f.main, ".git"));
-const asked = (h: Harness, thread: string) => h.sends.filter((s) => s.thread === thread).length;
+/** The fix requests naming `thread`'s landing as a red's cause (the fix thread's start and the sends to it). */
+const asked = (h: Harness, thread: string) => askedAbout([...h.starts, ...h.sends], thread);
 
 describe("verifier: failure signatures", () => {
 	test("P1: a landing that only shifts the line of an open red's error closes it as fixed and reopens it without culprit (a new fix thread)", async () => {
@@ -198,7 +199,7 @@ describe("verifier: failure signatures", () => {
 		await v.tick();
 		assert.deepEqual(
 			{ toT1: asked(h, "T1"), toT2: asked(h, "T2"), newThreads: h.starts.length, open: reds(h).open.length, closed: reds(h).closed.length, green: h.announced.filter((a) => a.startsWith("GREEN")).length },
-			{ toT1: 1, toT2: 0, newThreads: 0, open: 1, closed: 0, green: 0 },
+			{ toT1: 1, toT2: 0, newThreads: 1, open: 1, closed: 0, green: 0 },
 			"the line number is part of the signature: T1's red closes as fixed (GREEN) and a new one opens for the same breakage",
 		);
 	});
@@ -267,7 +268,7 @@ describe("verifier: items", () => {
 		// another file set is known, nobody else is blamed.
 		assert.deepEqual(
 			{ toT2: asked(h, "T2"), toT3: asked(h, "T3"), newThreads: h.starts.length, open: reds(h).open.map((r) => r.key) },
-			{ toT2: 0, toT3: 0, newThreads: 0, open: ["sh pkg.sh {files}"] },
+			{ toT2: 0, toT3: 0, newThreads: 1, open: ["sh pkg.sh {files}"] },
 		);
 	});
 

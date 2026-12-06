@@ -21,7 +21,7 @@ import { t3Cli, t3Dispatcher } from "./dispatch.ts";
 import { checkout, holdForLife } from "./git.ts";
 import { installGuard, uninstallGuard } from "./guard.ts";
 import { describeLanding, land } from "./land.ts";
-import { readReds, updateReds } from "./ledger.ts";
+import { fixThread, readReds, updateReds } from "./ledger.ts";
 import { describeTestChanged, testChanged, withEnv } from "./test-changed.ts";
 import { readState, Verifier } from "./verifier.ts";
 
@@ -176,10 +176,10 @@ function status(repo: string): string {
 		`verifier ${label(repo)}: ${running}; log ${logPath(repo)}`,
 		`verified ${state.verified?.slice(0, 10) ?? "nothing yet"}${state.round ? `; round to ${state.round.target.slice(0, 10)} since ${state.round.startedAt}` : ""}`,
 		`whole suite: ${state.full ? `${state.full.ok ? "green" : "red"} at ${state.full.sha.slice(0, 10)}, ${new Date(state.full.at).toISOString()}` : "not run yet"}${state.fullCycle ? `; running: ${state.fullCycle.done.length} done` : ""}; flakes ${state.flakes.length}`,
-		`open reds: ${reds.open.length}`,
+		`open reds: ${reds.open.length}${reds.open.length ? `; fix thread ${fixThread(reds.open) ?? "not started yet"}` : ""}`,
 		...reds.open.map((r) => {
 			const d = r.dispatch;
-			const where = d.state === "sent" ? `fix sent to ${d.thread} (${d.via})` : `fix request pending${d.attempts ? ` (${d.attempts} failed, next ${new Date(d.nextAt).toISOString()})` : ""}`;
+			const where = d.state === "sent" ? `fix sent to ${d.thread}` : `fix request pending${d.attempts ? ` (${d.attempts} failed, next ${new Date(d.nextAt).toISOString()})` : ""}`;
 			return `- ${r.command} (${r.kind}) since ${r.culprit?.sha.slice(0, 10) ?? "?"} ${r.culprit?.subject ?? ""}${r.culprit?.unlanded ? ` [${r.culprit.unlanded}]` : ""}; ${where}`;
 		}),
 		...reds.closed.slice(-5).map((r) => `closed ${r.closed?.at}: ${r.command}`),

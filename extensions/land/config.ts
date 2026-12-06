@@ -71,7 +71,7 @@ export interface VerifierConfig {
 	fullEveryHours: number;
 	/** The local hour (0-23) from which the whole suite may run without the machine being idle. */
 	nightlyHour: number;
-	/** Where fix requests go when the landing's thread cannot take them, or there is none. */
+	/** The provider and model of the one fix thread every red goes to. */
 	fix: FixConfig;
 	/** The verifier's own checkout; default ~/.pi/agent/land/<repo>/worktree. */
 	worktree?: string;
@@ -135,7 +135,6 @@ export function parseConfig(text: string): LandConfig {
 	const env = raw.env ?? {};
 	if (typeof env !== "object" || Array.isArray(env) || Object.values(env).some((v) => typeof v !== "string")) throw new Error(`${CONFIG_PATH}: env must map names to strings`);
 	const v = raw.verifier ?? {};
-	if ("notifyThread" in v) throw new Error(`${CONFIG_PATH}: verifier.notifyThread is gone: fix requests go to the landing's thread`);
 	const fix = v.fix ?? {};
 	return {
 		target,

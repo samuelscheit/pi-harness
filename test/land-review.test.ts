@@ -14,7 +14,7 @@ import { readReds } from "../extensions/land/ledger.ts";
 import { testChanged } from "../extensions/land/test-changed.ts";
 import { type VerifierDeps, Verifier } from "../extensions/land/verifier.ts";
 import { runShell } from "../extensions/lib/process.ts";
-import { clone, commit, type Fixture, git, landRepo, write } from "./fixtures/land-repo.ts";
+import { askedAbout, clone, commit, type Fixture, git, landRepo, write } from "./fixtures/land-repo.ts";
 
 let fixture: Fixture | undefined;
 const cleanups: (() => void)[] = [];
@@ -207,7 +207,7 @@ function harness(rules: unknown[], files: Record<string, string> = {}): Harness 
 	config.verifier.worktree = join(f.root, "verifier");
 	commit(f.main, { ".pi/land.json": JSON.stringify(config) }, "verifier worktree");
 	const dispatch: Dispatcher = {
-		send: async (thread, message) => (sends.push({ thread, message }), true),
+		send: async (thread, message) => (sends.push({ thread, message }), "sent"),
 		start: async (_project, message) => (starts.push({ message }), `new-${starts.length}`),
 		notify: async () => {},
 	};
@@ -241,6 +241,8 @@ function harness(rules: unknown[], files: Record<string, string> = {}): Harness 
 }
 
 const put = (files: Record<string, string>) => (wt: string) => write(wt, files);
+/** The fix requests naming `thread`'s landing as a red's cause (the fix thread's start and the sends to it). */
+const asked = (h: Harness, thread: string) => askedAbout([...h.starts, ...h.sends], thread);
 
 describe("verifier: attribution", () => {
 	test("P1: a second breakage of a command that is already red is never attributed (the open red masks it)", async () => {
@@ -249,7 +251,7 @@ describe("verifier: attribution", () => {
 		await v.tick();
 		await h.landAs("T1", put({ "m/1.flag": "bad" }));
 		await v.tick();
-		assert.equal(h.sends.filter((s) => s.thread === "T1").length, 1, "T1 is asked to fix its red");
+		assert.equal(asked(h, "T1"), 1, "T1's red is asked to be fixed");
 
 		// T2 breaks the same command another way. Its own test_changed calls that "known red, not yours".
 		const wt2 = h.f.worktree("t2-check");
@@ -264,7 +266,7 @@ describe("verifier: attribution", () => {
 		await v.tick();
 		assert.equal(readReds(join(h.f.main, ".git")).open.length, 1, "main is still red");
 		assert.ok(
-			h.sends.some((s) => s.thread === "T2") || h.starts.some((s) => /T2/.test(s.message)),
+			asked(h, "T2") > 0,
 			`nobody tells T2 it broke main; T2's own test_changed said: ${t2Says}; the red stays attributed to T1, who already fixed its part`,
 		);
 	});
@@ -282,7 +284,7 @@ describe("verifier: attribution", () => {
 		const reds = readReds(join(h.f.main, ".git")).open;
 		assert.deepEqual(
 			{ reds: reds.map((r) => r.command), newThreads: h.starts.length },
-			{ reds: ["sh dirs.sh 'd/A'"], newThreads: 0 },
+			{ reds: ["sh dirs.sh 'd/A'"], newThreads: 1 },
 			"one breakage (T1's) became several reds and new-thread fix requests 'since before the verified range'",
 		);
 	});
@@ -312,7 +314,7 @@ describe("verifier: attribution", () => {
 		await v.tick();
 		await h.landAs("T1", put({ "m/1.flag": "bad" }));
 		await v.tick();
-		assert.equal(h.sends.filter((s) => s.thread === "T1").length, 1, "one culprit, one fix request (listing its failing commands)");
+		assert.deepEqual([h.starts.length, h.sends.length, asked(h, "T1")], [1, 0, 1], "one culprit, one fix request (listing its failing commands)");
 	});
 });
 
@@ -332,6 +334,6 @@ describe("verifier: restart safety", () => {
 		await second.tick();
 		const [red] = readReds(join(h.f.main, ".git")).open;
 		assert.ok(red, "the red is open");
-		assert.ok(h.sends.some((s) => s.thread === "T1") || h.starts.length > 0, "but its fix request never goes out (status shows 'fix request pending' forever)");
+		assert.ok(asked(h, "T1") > 0, "but its fix request never goes out (status shows 'fix request pending' forever)");
 	});
 });

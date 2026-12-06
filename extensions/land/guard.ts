@@ -2,10 +2,10 @@
 // that refuses every move of `refs/heads/<target>` that is not a landing's (move.ts sets LAND_MOVE).
 // In law-formalization's shared repository agents kept committing straight onto main (reflog
 // `commit:` entries after land was the rule, 06.12.2026): their commits had no landing record, so a
-// red they caused went to a new thread instead of to them. `LAND_DIRECT=1` lets a person move it on
-// purpose; such a move is logged with its T3 thread (`land-direct.jsonl`), and the verifier sends a
-// red it caused there. Not installed for push mode, where the target is the remote's and a person
-// pulls into the local branch.
+// red they caused named nobody. `LAND_DIRECT=1` lets a person move it on purpose; such a move is
+// logged with its T3 thread (`land-direct.jsonl`), and the fix request of a red it caused names that
+// thread. Not installed for push mode, where the target is the remote's and a person pulls into the
+// local branch.
 
 import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

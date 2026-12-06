@@ -19,9 +19,11 @@
 //    A new breakage runs once more (passing: a flake), then the first-parent range is bisected with
 //    that command alone, the culprit confirmed (it fails again, its parent passes again), mapped to
 //    its landing (landings.jsonl) or to how it reached the target without one, and the red opened.
-//    At the end of the round the requests go out, one per culprit (or, without one, per signature):
-//    to the thread that landed it, else to one new thread on the fix model; what T3 refuses is
-//    retried, backing off up to an hour. Never reverted.
+//    At the end of the round the new reds go out in one request to the one fix thread: the thread
+//    the open reds went to, else (none open, or it was deleted) a new thread on the fix model that
+//    gets every open red. Never one thread per red, culprit or landing: a breakage of many items
+//    (a lint rule over every file) is one request. What T3 cannot take now is retried, backing
+//    off up to an hour. Never reverted.
 // 3. Otherwise, at night or when the machine has been idle, the whole suite runs once it is older
 //    than `fullEveryHours` (and open reds of the whole suite on a newer commit), at background
 //    priority, yielding to a round between commands and bisection steps whenever the target moved.
@@ -35,7 +37,7 @@ import type { Dispatcher } from "./dispatch.ts";
 import { changedPaths, checkout, git, isAncestor, lines, out, revParse } from "./git.ts";
 import { directMove } from "./guard.ts";
 import { recoverMoves } from "./move.ts";
-import { type Culprit, landingOf, type Red, readJson, readReds, updateReds, writeJsonAtomic } from "./ledger.ts";
+import { type Culprit, fixThread, landingOf, type Red, readJson, readReds, redPath, updateReds, writeJsonAtomic } from "./ledger.ts";
 import { newLines, signature } from "./signature.ts";
 import { tail, targetRef } from "./test-changed.ts";
 
@@ -76,6 +78,10 @@ export interface VerifierState {
 const MAX_FLAKES = 50;
 const MAX_PASSED = 5_000;
 const DIFF_LINES = 300;
+/** A fix request lists at most this many commands, shows this many outputs and this many culprit diffs (one breakage can fail every file). */
+const MESSAGE_COMMANDS = 30;
+const MESSAGE_OUTPUTS = 4;
+const MESSAGE_DIFFS = 3;
 /** Delivery attempts after which an undelivered request is announced (it keeps being retried). */
 const ANNOUNCE_AFTER = 6;
 /** The pause before the next delivery attempt of a fix request: 30 s doubling up to an hour, for good. */
@@ -419,20 +425,48 @@ export class Verifier {
 		return `${stat}\n\n${shown.join("\n")}`;
 	}
 
-	/** The fix request for the reds of one culprit (or of one signature, without a culprit). */
-	private async fixMessage(reds: Red[]): Promise<string> {
+	/** Where a red comes from: its culprit and how it reached the target, or why it has none. */
+	private origin(red: Red): string {
+		const culprit = red.culprit;
+		if (!culprit) return `With no culprit: ${red.note ?? "it already failed before the commits the verifier checked"}`;
+		const by = culprit.landing;
+		const how = culprit.unlanded
+			? `${culprit.unlanded}${by?.thread ? `, by thread ${by.thread}` : ""}`
+			: `landed ${by!.time} from branch ${by!.branch ?? "detached"}${by!.thread ? ` by thread ${by!.thread}` : ""}`;
+		return `Since ${culprit.sha.slice(0, 10)} "${culprit.subject}" (${how})`;
+	}
+
+	/**
+	 * The fix request for `reds`, grouped by where they come from: the fix thread's first message
+	 * (`first`) or more reds for it. Bounded: one breakage can fail a command per file.
+	 */
+	private async fixMessage(reds: Red[], first: boolean): Promise<string> {
 		const { target } = this.config;
-		const culprit = reds[0]!.culprit;
-		const by = culprit?.landing;
-		const origin = !culprit
-			? `with no culprit: ${reds[0]!.note ?? "it already failed before the commits the verifier checked"}`
-			: `since ${culprit.sha.slice(0, 10)} "${culprit.subject}"${by ? `, which your landing brought (${by.time}, branch ${by.branch ?? "detached"})` : ` (${culprit.unlanded})`}`;
-		return [
-			`The land verifier found ${target} red ${origin}: ${reds.length === 1 ? `\`${reds[0]!.command}\` fails` : `${reds.length} checks fail`} at ${reds[0]!.lastSeen.slice(0, 10)}.`,
-			`Fix it forward: a new commit on top of ${target} that makes ${reds.length === 1 ? "this command" : "these commands"} pass, landed with \`land\` (never revert, never wait for verification). The verifier reruns ${reds.length === 1 ? "it" : "them"} after every landing and closes each red when it passes.`,
-			...reds.flatMap((red) => ["", `\`${red.command}\`, failing with (end of the output):`, "```", red.output, "```"]),
-			...(culprit ? ["", `Culprit ${culprit.sha}:`, "```diff", await this.culpritDiff(culprit.sha), "```"] : []),
-		].join("\n");
+		const causes = new Map<string, Red[]>();
+		for (const red of reds) causes.set(this.origin(red), [...(causes.get(this.origin(red)) ?? []), red]);
+		const what = reds.length === 1 ? `\`${reds[0]!.command}\` fails` : `${reds.length} checks fail`;
+		const body = [
+			first
+				? `The land verifier found ${target} red: ${what}. This is ${target}'s fix thread: every red the verifier finds while one is open comes here, so nobody else works on them.`
+				: `The land verifier found more of ${target} red: ${what}.`,
+			`Fix it forward: commits on top of ${target} that make these commands pass, landed with \`land\` (never revert, never wait for verification). The verifier reruns every open red after each landing and closes it when it passes; one cause failing many commands needs one fix.`,
+		];
+		let listed = 0;
+		for (const [origin, group] of causes) {
+			body.push("", `${origin}${group.length > 1 ? `, ${group.length} checks` : ""}:`);
+			const room = Math.max(0, MESSAGE_COMMANDS - listed);
+			for (const red of group.slice(0, room)) body.push(`- \`${red.command}\``);
+			listed += Math.min(room, group.length);
+			if (group.length > room) body.push(`- … and ${group.length - room} more`);
+		}
+		if (listed < reds.length) body.push("", `Every open red, with its command and output: ${redPath(this.commonDir)}`);
+		const groups = [...causes.values()];
+		const outputs = [...groups.map((group) => group[0]!), ...groups.flatMap((group) => group.slice(1))].slice(0, MESSAGE_OUTPUTS);
+		for (const red of outputs) body.push("", `\`${red.command}\`, failing with (end of the output):`, "```", red.output, "```");
+		const culprits = [...new Set(reds.flatMap((red) => (red.culprit ? [red.culprit.sha] : [])))];
+		for (const sha of culprits.slice(0, MESSAGE_DIFFS)) body.push("", `Culprit ${sha}:`, "```diff", await this.culpritDiff(sha), "```");
+		if (culprits.length > MESSAGE_DIFFS) body.push("", `${culprits.length - MESSAGE_DIFFS} more culprits: ${culprits.slice(MESSAGE_DIFFS).join(", ")}`);
+		return body.join("\n");
 	}
 
 	/** A note to the user: the log and a macOS notification. */
@@ -442,47 +476,44 @@ export class Verifier {
 	}
 
 	/**
-	 * Deliver the pending fix requests: one per culprit (reds without one: per signature) to the
-	 * thread that landed it; where it cannot take it, or there is none, to one new thread on the fix
-	 * model. What T3 refuses backs off (up to an hour) and is retried for as long as the red is open.
+	 * Deliver the pending fix requests, all in one message, to the one fix thread: the thread the
+	 * open reds went to. Without one (no red open, or that thread was deleted) a new thread on the fix
+	 * model gets every open red. While T3 is unreachable nothing is started (that would make a second
+	 * thread): the request backs off (up to an hour) and is retried for as long as its reds are open.
 	 */
 	async flush(): Promise<void> {
 		const now = this.deps.now();
-		const due = readReds(this.commonDir).open.filter((red) => red.dispatch.state === "pending" && red.dispatch.nextAt <= now);
-		const groups = new Map<string, Red[]>();
-		for (const red of due) {
-			const key = red.culprit ? `culprit ${red.culprit.sha}` : `signature ${red.signature.join("\n") || red.command}`;
-			groups.set(key, [...(groups.get(key) ?? []), red]);
+		const { open } = readReds(this.commonDir);
+		const due = open.filter((red) => red.dispatch.state === "pending" && red.dispatch.nextAt <= now);
+		if (!due.length) return;
+		const current = fixThread(open);
+		let sent: { thread: string; reds: Red[]; started: boolean } | undefined;
+		const delivery = current ? await this.deps.dispatch.send(current, await this.fixMessage(due, false)) : undefined;
+		if (current && delivery === "sent") sent = { thread: current, reds: due, started: false };
+		else if (!current || delivery === "refused") {
+			// The new thread gets every open red: the one before it (deleted) took its own along.
+			const lead = current ? `(The fix thread before this one, ${current}, no longer takes messages.)\n\n` : "";
+			const title = `Fix red ${this.config.target}: ${open[0]!.command}${open.length > 1 ? ` (+${open.length - 1} more)` : ""}`.slice(0, 100);
+			const base = this.config.mode === "push" ? `${this.config.remote}/${this.config.target}` : this.config.target;
+			const thread = await this.deps.dispatch.start(this.repo, lead + (await this.fixMessage(open, true)), title, base, this.config.verifier.fix);
+			if (thread) sent = { thread, reds: open, started: true };
 		}
-		for (const group of groups.values()) {
-			const message = await this.fixMessage(group);
-			const landingThread = group[0]!.culprit?.landing?.thread;
-			let sent: { thread: string; via: "landing-thread" | "new-thread" } | undefined;
-			if (landingThread && (await this.deps.dispatch.send(landingThread, message))) sent = { thread: landingThread, via: "landing-thread" };
-			else {
-				const lead = landingThread ? `(The thread that landed the culprit, ${landingThread}, could not take this request.)\n\n` : "";
-				const title = `Fix red ${this.config.target}: ${group.map((red) => red.command).join(", ")}`.slice(0, 100);
-				const base = this.config.mode === "push" ? `${this.config.remote}/${this.config.target}` : this.config.target;
-				const thread = await this.deps.dispatch.start(this.repo, lead + message, title, base, this.config.verifier.fix);
-				if (thread) sent = { thread, via: "new-thread" };
-			}
-			const ids = new Set(group.map((red) => red.id));
-			let undelivered = 0;
-			await updateReds(this.commonDir, (reds) => {
-				for (const red of reds.open) {
-					if (!ids.has(red.id)) continue;
-					const d = red.dispatch;
-					if (sent) Object.assign(d, { state: "sent", thread: sent.thread, via: sent.via, at: iso(now) });
-					else {
-						d.attempts++;
-						d.nextAt = now + backoff(d.attempts);
-						if (d.attempts === ANNOUNCE_AFTER) undelivered++;
-					}
+		const ids = new Set((sent?.reds ?? due).map((red) => red.id));
+		let undelivered = false;
+		await updateReds(this.commonDir, (reds) => {
+			for (const red of reds.open) {
+				if (!ids.has(red.id)) continue;
+				const d = red.dispatch;
+				if (sent) Object.assign(d, { state: "sent", thread: sent.thread, at: iso(now) });
+				else {
+					d.attempts++;
+					d.nextAt = now + backoff(d.attempts);
+					undelivered ||= d.attempts === ANNOUNCE_AFTER;
 				}
-			});
-			if (sent) this.log(`fix request for ${group.map((red) => `\`${red.command}\``).join(", ")} sent to ${sent.via === "landing-thread" ? "the landing's thread" : "a new thread"} ${sent.thread}`);
-			if (undelivered) this.announce(`RED without a fix thread yet: T3 refused the request for ${group.map((red) => `\`${red.command}\``).join(", ")} ${ANNOUNCE_AFTER} times; it is retried hourly while the red is open.`);
-		}
+			}
+		});
+		if (sent) this.log(`fix request for ${sent.reds.length === 1 ? `\`${sent.reds[0]!.command}\`` : `${sent.reds.length} reds`} sent to ${sent.started ? "a new fix thread" : "the fix thread"} ${sent.thread}`);
+		if (undelivered) this.announce(`RED without a fix thread yet: T3 did not take the request for ${due.length === 1 ? `\`${due[0]!.command}\`` : `${due.length} reds`} ${ANNOUNCE_AFTER} times; it is retried hourly while they are open.`);
 	}
 
 	/**

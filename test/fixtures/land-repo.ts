@@ -79,3 +79,6 @@ export function clone(fixture: Fixture, name: string): string {
 	execFileSync("git", ["clone", "-q", fixture.remote!, path]);
 	return path;
 }
+
+/** How many fix requests (the fix thread's start and the sends to it) name `thread` as the one whose landing caused a red. */
+export const askedAbout = (requests: readonly { message: string }[], thread: string) => requests.filter((request) => request.message.includes(`by thread ${thread})`)).length;

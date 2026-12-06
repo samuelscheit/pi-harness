@@ -18,7 +18,7 @@ export default function (pi: ExtensionAPI) {
 			"Land the committed branch of a worktree on its repository's target branch (repositories with `.pi/land.json`): rebase onto the target, move it atomically (retrying lost races), record the landing. Seconds, no tests. Returns the conflicting files when the rebase conflicts. Untracked files are fine; uncommitted changes to tracked files are refused.",
 		promptSnippet: "Land a committed worktree branch on the target in seconds",
 		promptGuidelines: [
-			"In a repository with `.pi/land.json`, land committed work with `land` (never by hand with `git merge`, `git push` or `update-ref`). It takes seconds and runs no tests. After it returns you are done: never wait for verification and never run the whole suite. If your landing turns the target red, the verifier sends a fix request to your thread later; fix it forward with a new commit and land that, never revert.",
+			"In a repository with `.pi/land.json`, land committed work with `land` (never by hand with `git merge`, `git push` or `update-ref`). It takes seconds and runs no tests. After it returns you are done: never wait for verification and never run the whole suite. If your landing turns the target red, the verifier's one fix thread fixes it forward (never revert); a fix request that reaches you means you are that thread.",
 			"Before `land`, run `test_changed`: only the tests your own changes affect, never the whole suite. Fix your failures; a failure it marks as a known red of the target is someone else's.",
 		],
 		parameters: Type.Object({

@@ -2,7 +2,7 @@
 // - `landings.jsonl`: one line per landing attempt, written before the target moves (an intent: a
 //   land killed after the move, or a push the server took while the client saw an error, is still
 //   recorded), then a line with its outcome. A red's culprit is mapped to the landing whose commits
-//   contain it, so its fix request goes to the thread and session that landed it;
+//   contain it, so its fix request names the thread, session and branch that landed it;
 // - `land-red.json`: the reds open on the target (verifier.ts writes, `test_changed` reads, so an
 //   agent does not chase a red that is not its own), with the last ones closed. A red carries the
 //   state of its fix request, written with it in one atomic write: the verifier dying between
@@ -25,7 +25,7 @@ export interface Landing {
 	pathsTruncated?: number;
 	worktree: string;
 	branch: string | null;
-	/** The T3 thread that landed (T3CODE_THREAD_ID), to send a fix request to. */
+	/** The T3 thread that landed (T3CODE_THREAD_ID), named in a fix request it caused. */
 	thread: string | null;
 	session: string | null;
 	sessionFile: string | null;
@@ -48,10 +48,9 @@ export interface Dispatch {
 	attempts: number;
 	/** Not before this time (ms): failed deliveries back off. */
 	nextAt: number;
+	/** The fix thread it went to (verifier.ts: one for all open reds). */
 	thread?: string;
-	via?: "landing-thread" | "new-thread";
 	at?: string;
-	lastError?: string;
 }
 
 export interface Red {
@@ -158,6 +157,13 @@ export const readReds = (commonDir: string): RedFile => {
 function writeReds(commonDir: string, file: RedFile): void {
 	writeJsonAtomic(redPath(commonDir), { open: file.open, closed: file.closed.slice(-MAX_CLOSED) });
 }
+
+/** The one fix thread: where the open reds' requests went (the newest, should they differ). None while no red is open. */
+export const fixThread = (open: readonly Red[]): string | undefined =>
+	open
+		.filter((red) => red.dispatch.state === "sent" && red.dispatch.thread)
+		.sort((a, b) => (a.dispatch.at ?? "").localeCompare(b.dispatch.at ?? ""))
+		.at(-1)?.dispatch.thread;
 
 /** Change the reds under their lock (the verifier and a close by hand both write them); `fn`'s value is returned. */
 export function updateReds<T>(commonDir: string, fn: (file: RedFile) => T): Promise<T> {
