@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { linkModules, piBuildOf, piBuildsDir, piLink } from "../extensions/lib/pi-build.ts";
-import { builtPi, commitToSource, currentLink, currentRelease, type DeployResult, deploy, harnessDir, holdRelease, holds, piTree, switchTo } from "../extensions/lib/release.ts";
+import { builtPi, commitToSource, currentLink, currentRelease, type DeployResult, deploy, harnessDir, holdRelease, holds, piTree, refFingerprint, switchTo } from "../extensions/lib/release.ts";
 import { inSource, type ReleaseMarker } from "../extensions/lib/repository.ts";
 import release from "../extensions/release/index.ts";
 
@@ -512,6 +512,122 @@ describe("the global Pi build", () => {
 		const refused = await deployMain();
 		assert.deepEqual(refused, { status: "failed", commit: without, error: `${without.slice(0, 9)} has no vendor/pi`, fresh: true });
 		assert.equal(currentRelease(agentDir)?.commit, second, "the running release stays");
+	});
+});
+
+describe("ref fingerprint (the release poll)", () => {
+	/** Runs `body` with a `git` first on PATH that logs each `rev-parse --git-path` it is asked, so spawns can be counted. */
+	async function counting<T>(body: (spawns: () => string[]) => Promise<T>): Promise<T> {
+		const bin = join(dir, "bin");
+		const log = join(dir, "git-calls.log");
+		const real = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+		mkdirSync(bin);
+		writeFileSync(log, "");
+		writeFileSync(join(bin, "git"), `#!/bin/sh\necho "$@" >> '${log}'\nexec '${real}' "$@"\n`, { mode: 0o755 });
+		const path = process.env.PATH;
+		process.env.PATH = `${bin}:${path}`;
+		try {
+			return await body(() => readFileSync(log, "utf8").split("\n").filter(Boolean));
+		} finally {
+			process.env.PATH = path;
+		}
+	}
+	/** mtimes of identical resolution would hide a change made within the same tick. */
+	const later = () => new Promise((wait) => setTimeout(wait, 15));
+
+	test("resolves the ref files once; later polls only stat", async () => {
+		await counting(async (spawns) => {
+			const seen = new Set<string>();
+			for (let i = 0; i < 20; i++) seen.add(await refFingerprint(source, "main"));
+			assert.equal(seen.size, 1, "nothing moved");
+			assert.equal(spawns().length, 3, "loose ref, packed-refs, reftable list: one git process each, in total");
+			await Promise.all(Array.from({ length: 10 }, () => refFingerprint(source, "main")));
+			assert.equal(spawns().length, 3, "concurrent sessions share the resolution");
+		});
+	});
+
+	test("a new commit changes the fingerprint (loose ref)", async () => {
+		const before = await refFingerprint(source, "main");
+		await later();
+		writeFileSync(join(source, "lib", "value.ts"), 'export const value = "two";\n');
+		commit("second");
+		assert.notEqual(await refFingerprint(source, "main"), before);
+	});
+
+	test("packing the refs and committing afterwards is noticed: the loose ref goes away, packed-refs appears, then changes", async () => {
+		const loose = await refFingerprint(source, "main");
+		git("pack-refs", "--all", "--prune");
+		assert.equal(existsSync(join(source, ".git", "refs", "heads", "main")), false, "the loose ref was removed");
+		const packed = await refFingerprint(source, "main");
+		assert.notEqual(packed, loose, "the move into packed-refs is noticed");
+		await later();
+		writeFileSync(join(source, "lib", "value.ts"), 'export const value = "two";\n');
+		commit("second");
+		const moved = await refFingerprint(source, "main");
+		assert.notEqual(moved, packed, "the commit recreates the loose ref");
+		await later();
+		git("pack-refs", "--all", "--prune");
+		const repacked = await refFingerprint(source, "main");
+		assert.notEqual(repacked, moved);
+		await later();
+		const head = git("rev-parse", "HEAD");
+		git("update-ref", "-d", "refs/heads/main");
+		git("update-ref", "refs/heads/main", head);
+		assert.notEqual(await refFingerprint(source, "main"), repacked, "packed-refs rewritten without the branch, loose ref back");
+	});
+
+	test("a branch that does not exist yet is noticed when it is created", async () => {
+		const before = await refFingerprint(source, "later");
+		git("branch", "later");
+		assert.notEqual(await refFingerprint(source, "later"), before);
+	});
+
+	test("another source or branch resolves its own files; the first stays cached", async () => {
+		await counting(async (spawns) => {
+			await refFingerprint(source, "main");
+			assert.equal(spawns().length, 3);
+			await refFingerprint(source, "other");
+			assert.equal(spawns().length, 6, "another branch of the same source");
+			const clone = join(dir, "clone");
+			execFileSync("git", ["clone", "-q", source, clone]);
+			const before = spawns().length;
+			await refFingerprint(clone, "main");
+			assert.equal(spawns().length - before, 3, "another source");
+			await refFingerprint(source, "main");
+			await refFingerprint(source, "other");
+			await refFingerprint(clone, "main");
+			assert.equal(spawns().length - before, 3, "all three are cached");
+		});
+		const files = await refFingerprint(source, "main");
+		assert.notEqual(files, await refFingerprint(join(dir, "clone"), "main"), "different repositories, different files");
+	});
+
+	test("a failed resolution is not kept", async () => {
+		const missing = join(dir, "later-repository");
+		await assert.rejects(refFingerprint(missing, "main"), /Command failed: git/);
+		execFileSync("git", ["init", "-q", "-b", "main", missing]);
+		assert.equal(typeof (await refFingerprint(missing, "main")), "string");
+	});
+
+	test("a linked worktree resolves the main repository's refs (absolute paths)", async () => {
+		const linked = join(dir, "linked");
+		git("worktree", "add", "-q", "-b", "wt", linked);
+		const before = await refFingerprint(linked, "main");
+		await later();
+		writeFileSync(join(source, "lib", "value.ts"), 'export const value = "two";\n');
+		commit("second");
+		assert.notEqual(await refFingerprint(linked, "main"), before, "main moved in the main repository");
+	});
+
+	test("a reftable repository is noticed through its table list", async (t) => {
+		const table = join(dir, "reftable-source");
+		if (spawnSync("git", ["init", "-q", "-b", "main", "--ref-format=reftable", table]).status !== 0) return t.skip("this git has no reftable");
+		const at = (...args: string[]) => execFileSync("git", ["-C", table, "-c", "user.email=t@t", "-c", "user.name=t", ...args], { encoding: "utf8" });
+		at("commit", "-q", "--allow-empty", "-m", "one");
+		const before = await refFingerprint(table, "main");
+		await later();
+		at("commit", "-q", "--allow-empty", "-m", "two");
+		assert.notEqual(await refFingerprint(table, "main"), before);
 	});
 });
 

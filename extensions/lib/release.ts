@@ -30,7 +30,7 @@
 
 import { execFile, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { AGY_PLUGIN_NAME, AGY_PLUGINS_DIRNAME, buildAgyPlugin, validateAgyPlugin } from "../../agy/build.ts";
@@ -118,10 +118,40 @@ const git = async (source: string, ...args: string[]) => (await exec("git", ["-C
 /** The commit a branch of the source points at. */
 export const branchCommit = async (source: string, branch: string) => (await git(source, "rev-parse", "--verify", `refs/heads/${branch}^{commit}`)).toString("utf8").trim();
 
-/** The files whose change time tells that a branch may have moved (loose ref, packed refs). */
-export async function refFiles(source: string, branch: string): Promise<string[]> {
-	const paths = await Promise.all([`refs/heads/${branch}`, "packed-refs"].map(async (ref) => (await git(source, "rev-parse", "--git-path", ref)).toString("utf8").trim()));
-	return paths.map((path) => join(source, path));
+/**
+ * Where git keeps a branch, per source and branch, shared by every session of the process and by
+ * reloads (module state is new after each, the process's global is not). The locations never change
+ * for a repository, so resolving them (a git process each) happens once, not on every poll of
+ * every session (76 sessions at a 3 s poll were ~50 spawns/s).
+ */
+const refFileCache = ((globalThis as { __harnessRefFiles?: Map<string, Promise<string[]>> }).__harnessRefFiles ??= new Map());
+
+/**
+ * The files whose change tells that a branch may have moved: the loose ref, packed-refs (a ref
+ * packed or moved there) and reftable's table list (the files backend has none; a repository using
+ * reftable has no other file that changes). Resolved by git once per source and branch; a failure
+ * is not kept.
+ */
+export function refFiles(source: string, branch: string): Promise<string[]> {
+	const key = `${source}\0${branch}`;
+	let files = refFileCache.get(key);
+	if (!files) {
+		// `--git-path` is relative to `source` or absolute (linked worktrees share the main repository's refs).
+		files = Promise.all([`refs/heads/${branch}`, "packed-refs", "reftable/tables.list"].map(async (ref) => resolve(source, (await git(source, "rev-parse", "--git-path", ref)).toString("utf8").trim())));
+		refFileCache.set(key, files);
+		files.catch(() => refFileCache.delete(key));
+	}
+	return files;
+}
+
+/** Changes whenever the branch may have moved: the identity and change time of each file of {@link refFiles} (a ref is replaced by rename, so its inode changes too). Only stats after the first call. */
+export async function refFingerprint(source: string, branch: string): Promise<string> {
+	return (await refFiles(source, branch))
+		.map((file) => {
+			const stat = statSync(file, { throwIfNoEntry: false });
+			return stat ? `${stat.ino}.${stat.mtimeMs}` : "";
+		})
+		.join(":");
 }
 
 /** Every extension (and agy) entry point imports in a fresh Node process; throws with its output otherwise. */

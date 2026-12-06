@@ -17,11 +17,10 @@
 //
 // Running from a repository checkout (tests, development) this extension does nothing.
 
-import { statSync } from "node:fs";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir, getPackageDir } from "@earendil-works/pi-coding-agent";
 import { ensureDashboard } from "../../dashboard/server/launch.ts";
 import { piBuildOf } from "../lib/pi-build.ts";
-import { currentRelease, type DeployOptions, type DeployResult, deploy, harnessDir, holdRelease, piTree, refFiles, shortCommit } from "../lib/release.ts";
+import { currentRelease, type DeployOptions, type DeployResult, deploy, harnessDir, holdRelease, piTree, refFingerprint, shortCommit } from "../lib/release.ts";
 import { RELEASE, type ReleaseMarker } from "../lib/repository.ts";
 
 const POLL_MS = 3000;
@@ -103,8 +102,7 @@ export default function release(pi: ExtensionAPI, options: ReleaseOptions = {}) 
 
 	/** Deploy a new commit of the branch if its ref moved. */
 	const deployNew = async (ctx: ExtensionContext) => {
-		const files = await refFiles(loaded.source, loaded.branch);
-		const next = files.map((file) => statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0).join(":");
+		const next = await refFingerprint(loaded.source, loaded.branch);
 		if (next === fingerprint) return;
 		const result = await deployRelease({ source: loaded.source, branch: loaded.branch, agentDir });
 		// Busy: another process is deploying; look again next time.
