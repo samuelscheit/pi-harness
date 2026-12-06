@@ -134,13 +134,18 @@ export function processStart(pid: number): string | undefined {
 
 let ownStart: string | undefined;
 /** The holder line of this process: pid, start time, and a token of this hold. */
-const holderLine = (token: string) => `${process.pid}\t${(ownStart ??= processStart(process.pid) ?? "")}\t${token}\n`;
+export const holderLine = (token: string) => `${process.pid}\t${(ownStart ??= processStart(process.pid) ?? "")}\t${token}\n`;
 
 /** Whether the process a holder line names still runs (the same process: its start time matches). */
 export function holderAlive(line: string): boolean {
 	const [pid, start] = line.split("\t");
 	const n = Number.parseInt(pid ?? "", 10);
 	if (!Number.isFinite(n)) return false;
+	try {
+		process.kill(n, 0); // cheap: most dead holders end here, without spawning `ps`
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EPERM") return false;
+	}
 	const now = processStart(n);
 	return now !== undefined && (!start || now === start);
 }
@@ -233,22 +238,29 @@ export function holdForLife(path: string): void {
 
 /**
  * Hold a lock file of git's (`index.lock`) the way git does: created exclusively, never taken over
- * (git removes its own). Waits up to `waitMs` while another git holds it; undefined when it stays held.
+ * from git (git removes its own). It holds `holder` (a holder line: git never reads another
+ * process's lock, and a landing killed while holding it is recognised by its line, land.ts
+ * `recoverMoves`). Waits up to `waitMs` while another git holds it; undefined when it stays held.
  */
-export async function holdGitLock(path: string, waitMs = 10_000): Promise<(() => void) | undefined> {
+export async function holdGitLock(path: string, holder: string, waitMs = 10_000): Promise<(() => void) | undefined> {
 	const deadline = Date.now() + waitMs;
 	for (;;) {
 		try {
-			closeSync(openSync(path, "wx"));
-			return () => {
-				try {
-					unlinkSync(path);
-				} catch {}
-			};
+			const fd = openSync(path, "wx");
+			writeSync(fd, holder);
+			closeSync(fd);
+			return () => removeIfHeld(path, holder);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 			if (Date.now() > deadline) return undefined;
 			await sleep(20);
 		}
 	}
+}
+
+/** Remove `path` while it still holds `holder`. */
+export function removeIfHeld(path: string, holder: string): void {
+	try {
+		if (readFileSync(path, "utf8") === holder) unlinkSync(path);
+	} catch {}
 }

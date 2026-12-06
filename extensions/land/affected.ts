@@ -1,13 +1,16 @@
 // The commands a set of changed paths affects, from a configuration's rules (config.ts). Shared by
 // `test_changed` (an agent's own changes) and the verifier (what landed on the target).
 //
-// A command with `{files}`, `{dirs}` or `{crates}` has items, and the verifier keeps its reds and
-// its passes per item, not per expanded string (review 06.12.2026, P1: `dirs.sh 'd/A' 'd/B'` and
-// `dirs.sh 'd/A' 'd/C'` were two new reds without a culprit for one breakage of d/A). Each item is a
-// unit: a key, and the command for that item alone. A command without items is one unit.
+// What the verifier keeps reds and passes by is a unit: a key, and the command that checks it. A
+// rule's command is one unit keyed by its template (captures filled, items not), so `dirs.sh 'd/A'
+// 'd/B'` and `dirs.sh 'd/A' 'd/C'` are the same unit (review 06.12.2026). A rule with
+// `"items": true` makes each item of `{files}`, `{dirs}` or `{crates}` a unit of its own, run alone
+// when the command fails: right for per-file linters and per-crate tests, wrong for a package-level
+// script given files (re-review: native-view-engine's `test-affected.sh --files` reran per file,
+// whole-workspace runs for each lockfile, for hours).
 //
-// Only existing files and folders become items (review P1: a deleted file passed to `lint {files}`
-// failed forever and asked for the file back); a command left without items does not run.
+// Only existing files and folders become items (a deleted file passed to `lint {files}` failed
+// forever); a command left without items does not run, nor one whose capture's folder is gone.
 
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
@@ -17,11 +20,13 @@ import { shellQuote } from "../lib/process.ts";
 import { globRegex, ITEMS, type LandConfig, matches, type Rule } from "./config.ts";
 
 export interface Unit {
-	/** What reds and passes are keyed by: the command, or its template and item. */
+	/** What reds and passes are keyed by: the template, or the template and the item. */
 	key: string;
 	/** The command for this unit alone. */
 	command: string;
-	/** The file or folder the item is, relative to the top level: where it does not exist, the unit passes. */
+	/** The template (captures filled): the open reds of one template know each other's failure lines. */
+	template: string;
+	/** The item's file or folder, or the capture's folder: where it does not exist, the unit passes. */
 	path?: string;
 }
 
@@ -46,7 +51,18 @@ export interface Checkout {
 	exists(path: string): boolean;
 }
 
-const single = (command: string): Planned => ({ command, units: [{ key: command, command }] });
+const single = (command: string, template = command, path?: string): Planned => ({ command, units: [{ key: template, command, template, ...(path ? { path } : {}) }] });
+
+/** The folder of a glob up to its last capture, filled (`tools/{tool}/**` → `tools/x`). */
+function captureFolder(glob: string, captures: Record<string, string>): string | undefined {
+	const segments = glob.split("/");
+	const last = segments.findLastIndex((segment) => /\{[A-Za-z_]\w*\}/.test(segment));
+	if (last < 0) return undefined;
+	return segments
+		.slice(0, last + 1)
+		.join("/")
+		.replace(/\{(\w+)\}/g, (whole, name: string) => captures[name] ?? whole);
+}
 
 interface Crates {
 	/** The crate owning a path (relative to the repository), by its manifest folder. */
@@ -89,7 +105,7 @@ async function crates(top: string, workspace: string): Promise<Crates> {
 
 /** The planned commands of one rule for the paths it matches; `hit` collects the matched paths. */
 async function ruleCommands(rule: Rule, paths: readonly string[], hit: Set<string>, checkout: Checkout): Promise<Planned[]> {
-	const groups = new Map<string, { captures: Record<string, string>; paths: string[] }>();
+	const groups = new Map<string, { captures: Record<string, string>; paths: string[]; folder?: string }>();
 	for (const path of paths) {
 		if (matches(rule.exclude, path)) continue;
 		for (const glob of rule.match) {
@@ -99,7 +115,7 @@ async function ruleCommands(rule: Rule, paths: readonly string[], hit: Set<strin
 			hit.add(path);
 			const captures = Object.fromEntries(names.map((name, i) => [name, found[i + 1]!]));
 			const key = JSON.stringify(captures);
-			const group = groups.get(key) ?? { captures, paths: [] };
+			const group = groups.get(key) ?? { captures, paths: [], folder: captureFolder(glob, captures) };
 			group.paths.push(path);
 			groups.set(key, group);
 			break;
@@ -108,7 +124,8 @@ async function ruleCommands(rule: Rule, paths: readonly string[], hit: Set<strin
 	if (!groups.size) return [];
 	const workspace = rule.cargo ? await crates(checkout.top, rule.cargo) : undefined;
 	const planned: Planned[] = [];
-	for (const { captures, paths: matched } of groups.values()) {
+	for (const { captures, paths: matched, folder } of groups.values()) {
+		if (folder && !checkout.exists(folder)) continue;
 		const fill = (template: string) => template.replace(/\{(\w+)\}/g, (whole, name: string) => captures[name] ?? whole);
 		const items = {
 			files: () => matched.filter((path) => checkout.exists(path)).map((path) => ({ arg: shellQuote(path), path })),
@@ -121,16 +138,18 @@ async function ruleCommands(rule: Rule, paths: readonly string[], hit: Set<strin
 		for (const template of rule.run.map(fill)) {
 			const kind = ITEMS.find((name) => template.includes(`{${name}}`)) as keyof typeof items | undefined;
 			if (!kind) {
-				planned.push(single(template));
+				planned.push(single(template, template, folder));
 				continue;
 			}
 			const list = items[kind]();
 			if (!list.length) continue;
 			const expand = (args: string[]) => template.replaceAll(`{${kind}}`, args.join(" "));
-			planned.push({
-				command: expand(list.map((item) => item.arg)),
-				units: list.map((item) => ({ key: `${template} @ ${item.path}`, command: expand([item.arg]), path: item.path })),
-			});
+			const command = expand(list.map((item) => item.arg));
+			planned.push(
+				rule.items
+					? { command, units: list.map((item) => ({ key: `${template} @ ${item.path}`, command: expand([item.arg]), template, path: item.path })) }
+					: single(command, template, folder),
+			);
 		}
 	}
 	return planned;

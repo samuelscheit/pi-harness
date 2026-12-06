@@ -1,34 +1,40 @@
 // The verifier: one per repository, the only place a landing is tested (after it landed). It runs as
-// a launchd agent (cli.ts `verifier install`), not inside T3 or Pi: T3 server restarts (three on
-// 06.12.2026) killed every background job and land run, and launchd restarts the verifier after a
-// crash, a reboot or a new harness release. All it knows lives in the common git dir: its state
-// (`land-verifier.json`, written after every step) and the reds with the state of their fix requests
-// (`land-red.json`, one atomic write each). A restart resumes: the round in progress runs again (its
-// commands are idempotent), a red already open is not opened twice, a request not yet delivered is.
+// a launchd agent (cli.ts `verifier install`), not inside T3 or Pi: T3 server restarts killed every
+// background job and land run, and launchd restarts the verifier after a crash, a reboot or a new
+// harness release. All it knows lives in the common git dir: its state (`land-verifier.json`,
+// written after every step) and the reds with the state of their fix requests (`land-red.json`,
+// one atomic write each). A restart resumes: the round in progress runs again (its commands are
+// idempotent), a red already open is not opened twice, a request not yet delivered is.
 //
 // One tick:
-// 1. Deliver pending fix requests (`flush`).
+// 1. Finish or undo a landing's move that was killed midway (land.ts), deliver pending requests.
 // 2. When the target moved: in the verifier's own checkout at the newest target commit (intermediate
-//    commits are skipped, the coalescing), run the affected commands for the paths changed since the
-//    last verified commit, and every open red once. A command with items that fails runs per item
-//    (affected.ts). A failure is compared with the open reds of its unit by signature
-//    (signature.ts): their lines gone closes them, a new line is a new breakage. A new breakage runs
-//    once more (passing: a flake), then the first-parent range is bisected with that unit alone, the
-//    culprit confirmed (it fails again, its parent passes again), mapped to its landing
-//    (landings.jsonl) or to how it reached the target without one, and the red opened. At the end
-//    of the round the fix requests go out: one per culprit to the thread that landed it, else one
-//    new thread per red, on the configured fix model, backing off when T3 refuses. Never reverted.
-// 3. Otherwise, at night or when the machine has been idle, run the whole suite once it is older
+//    commits are skipped), first the blockers: the configuration parses, `verifier.prepare` passes,
+//    the affected commands can be selected (`{crates}` reads `cargo metadata`). A failing blocker is
+//    a red of its own, bisected like any; the round waits (the last verified commit stays) until the
+//    target moves again. Then the affected commands for the paths changed since the last verified
+//    commit, and every open red's own command. A failure is compared with the open reds of its
+//    template by signature (signature.ts): known lines are someone's red already, lines no open red
+//    has are a new breakage; a red closes when its command passes or its lines are gone in two runs.
+//    A new breakage runs once more (passing: a flake), then the first-parent range is bisected with
+//    that command alone, the culprit confirmed (it fails again, its parent passes again), mapped to
+//    its landing (landings.jsonl) or to how it reached the target without one, and the red opened.
+//    At the end of the round the requests go out, one per culprit (or, without one, per signature):
+//    to the thread that landed it, else to one new thread on the fix model; what T3 refuses is
+//    retried, backing off up to an hour. Never reverted.
+// 3. Otherwise, at night or when the machine has been idle, the whole suite runs once it is older
 //    than `fullEveryHours` (and open reds of the whole suite on a newer commit), at background
-//    priority, yielding to a round between its commands whenever the target moved.
+//    priority, yielding to a round between commands and bisection steps whenever the target moved.
 
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { affectedCommands, type Unit } from "./affected.ts";
-import { CONFIG_PATH, type LandConfig, loadConfig, parseConfig, verifierWorktree } from "./config.ts";
+import { type Affected, affectedCommands, type Unit } from "./affected.ts";
+import { CONFIG_PATH, configAt, type LandConfig, loadConfig, verifierWorktree } from "./config.ts";
 import type { Dispatcher } from "./dispatch.ts";
 import { changedPaths, checkout, git, isAncestor, lines, out, revParse } from "./git.ts";
+import { directMove } from "./guard.ts";
+import { recoverMoves } from "./move.ts";
 import { type Culprit, landingOf, type Red, readJson, readReds, updateReds, writeJsonAtomic } from "./ledger.ts";
 import { newLines, signature } from "./signature.ts";
 import { tail, targetRef } from "./test-changed.ts";
@@ -40,7 +46,7 @@ export interface RunResult {
 }
 
 export interface VerifierDeps {
-	/** Run a shell command (the configuration's environment already applied) in `cwd`. */
+	/** Run a shell command (the configuration's environment already applied) in `cwd`; throws when the verifier is stopping. */
 	run(command: string, cwd: string, options: { timeoutMs: number; background: boolean }): Promise<RunResult>;
 	dispatch: Dispatcher;
 	now(): number;
@@ -54,7 +60,9 @@ export interface VerifierState {
 	verified: string | null;
 	/** The round in progress (a restart runs it again). */
 	round?: { target: string; from: string; startedAt: string };
-	/** Per unit key, the newest commit it passed at (the most recently passed `MAX_PASSED`). */
+	/** The target commit a blocker failed at: the round waits for the target to move. */
+	blockedAt?: string;
+	/** Per command, the newest commit it passed at (the most recently passed `MAX_PASSED`). */
 	passedAt: Record<string, string>;
 	/** Since when the load has stayed below `idleLoad`. */
 	idleSince: number | null;
@@ -63,16 +71,20 @@ export interface VerifierState {
 	/** The run of the whole suite in progress: the commands done so far (it yields to rounds). */
 	fullCycle?: { started: number; done: string[]; ok: boolean };
 	flakes: { command: string; sha: string; at: string }[];
-	/** The last valid configuration, for when the target's becomes invalid. */
-	config?: string;
 }
 
 const MAX_FLAKES = 50;
 const MAX_PASSED = 5_000;
 const DIFF_LINES = 300;
-const CONFIG_KEY = CONFIG_PATH;
-/** The pause before the next delivery attempt of a fix request: 30 s doubling up to an hour. */
+/** Delivery attempts after which an undelivered request is announced (it keeps being retried). */
+const ANNOUNCE_AFTER = 6;
+/** The pause before the next delivery attempt of a fix request: 30 s doubling up to an hour, for good. */
 const backoff = (attempts: number) => Math.min(3_600_000, 30_000 * 2 ** (attempts - 1));
+
+/** The blockers: checks of the verifier's own, run before a round's commands (`exec` knows them by key). */
+const CONFIG: Unit = { key: CONFIG_PATH, command: `parse ${CONFIG_PATH}`, template: CONFIG_PATH };
+const PREPARE_KEY = "verifier.prepare";
+const SELECT_KEY = "select the affected commands";
 
 export const statePath = (commonDir: string) => join(commonDir, "land-verifier.json");
 
@@ -81,18 +93,23 @@ export function readState(commonDir: string): VerifierState {
 	return {
 		verified: state.verified ?? null,
 		round: state.round,
+		blockedAt: state.blockedAt,
 		passedAt: state.passedAt ?? {},
 		idleSince: state.idleSince ?? null,
 		full: state.full,
 		fullCycle: state.fullCycle,
 		flakes: state.flakes ?? [],
-		config: state.config,
 	};
 }
 
 type Predicate = (result: RunResult) => boolean;
 const fails: Predicate = (result) => result.exitCode !== 0;
 const iso = (ms: number) => new Date(ms).toISOString();
+const pass = (output = ""): RunResult => ({ exitCode: 0, output, timedOut: false });
+const failure = (output: string): RunResult => ({ exitCode: 1, output, timedOut: false });
+
+/** The target moved during a whole-suite bisection: it yields to a round. */
+class Yield extends Error {}
 
 export class Verifier {
 	repo: string;
@@ -101,8 +118,11 @@ export class Verifier {
 	worktree = "";
 	config!: LandConfig;
 	state!: VerifierState;
-	/** `verifier.prepare`'s failure at the commit checked out, which fails every command there. */
-	private unprepared: RunResult | undefined;
+	/** `verifier.prepare`'s result at the commit checked out; its failure fails every command there. */
+	private prepared: RunResult = pass();
+	/** The paths of the round in progress, and what was selected for them. */
+	private roundPaths: string[] = [];
+	private selected: Affected | undefined;
 	/** Culprits found this round: the next failure in the same range tries them first. */
 	private culprits: string[] = [];
 
@@ -116,13 +136,9 @@ export class Verifier {
 		this.commonDir = commonDir;
 		this.repo = mainCheckout;
 		this.state = readState(commonDir);
-		try {
-			this.config = loadConfig(mainCheckout);
-		} catch (error) {
-			if (!this.state.config) throw error;
-			this.config = parseConfig(this.state.config);
-			this.log(`the main checkout's ${CONFIG_PATH} is not usable (${(error as Error).message}); using the last valid one`);
-		}
+		// The target's configuration, not the main checkout's files (a diverged local main).
+		const own = loadConfig(mainCheckout);
+		this.config = (await configAt(mainCheckout, targetRef(own)).catch(() => undefined)) ?? own;
 		this.worktree = verifierWorktree(this.config, mainCheckout);
 	}
 
@@ -168,23 +184,47 @@ export class Verifier {
 			const result = await this.deps.run(setup, this.worktree, { timeoutMs, background: false });
 			if (result.exitCode !== 0) this.log(`setup failed (${result.exitCode}): ${tail(result.output, 10)}`);
 		}
-		this.unprepared = undefined;
-		if (prepare) {
-			const result = await this.deps.run(prepare, this.worktree, { timeoutMs, background: false });
-			if (result.exitCode !== 0) this.unprepared = { ...result, output: `verifier.prepare \`${prepare}\` failed at ${sha.slice(0, 10)}:\n${result.output}` };
-		}
+		this.prepared = prepare ? await this.deps.run(prepare, this.worktree, { timeoutMs, background: false }) : pass();
 	}
 
-	/** Run one command (or one unit: where its item does not exist at this commit, it passes). */
-	private async exec(unit: Pick<Unit, "command" | "path">, kind: Red["kind"]): Promise<RunResult> {
-		if (unit.path && !existsSync(join(this.worktree, unit.path))) return { exitCode: 0, output: `${unit.path} does not exist here`, timedOut: false };
-		if (this.unprepared) return this.unprepared;
+	/** The blockers of a round: the configuration, `prepare` when there is one, the selection. */
+	private blockers(): Unit[] {
+		const prepare = this.config.verifier.prepare;
+		return [CONFIG, ...(prepare ? [{ key: PREPARE_KEY, command: prepare, template: PREPARE_KEY }] : []), { key: SELECT_KEY, command: SELECT_KEY, template: SELECT_KEY }];
+	}
+
+	/** Run one unit at the commit checked out: a blocker, or a command (passing where its item or folder does not exist). */
+	private async exec(unit: Unit, kind: Red["kind"]): Promise<RunResult> {
+		if (unit.key === CONFIG.key) {
+			try {
+				loadConfig(this.worktree);
+				return pass();
+			} catch (error) {
+				return failure((error as Error).message);
+			}
+		}
+		if (unit.key === PREPARE_KEY) return this.prepared;
+		if (unit.key === SELECT_KEY) {
+			try {
+				this.selected = await affectedCommands(loadConfig(this.worktree), this.roundPaths, { top: this.worktree, exists: (path) => existsSync(join(this.worktree, path)) });
+				return pass();
+			} catch (error) {
+				return failure(`selecting the affected commands failed: ${(error as Error).message}`);
+			}
+		}
+		if (unit.path && !existsSync(join(this.worktree, unit.path))) return pass(`${unit.path} does not exist here`);
+		if (this.prepared.exitCode !== 0) return { ...this.prepared, output: `verifier.prepare failed here:\n${this.prepared.output}` };
 		const minutes = kind === "full" ? this.config.fullTimeoutMinutes : this.config.timeoutMinutes;
-		return this.deps.run(unit.command, this.worktree, { timeoutMs: minutes * 60_000, background: kind === "full" });
+		const started = this.deps.now();
+		const result = await this.deps.run(unit.command, this.worktree, { timeoutMs: minutes * 60_000, background: kind === "full" });
+		this.log(`${result.exitCode === 0 ? "pass" : result.timedOut ? "TIMEOUT" : "FAIL"} ${Math.round((this.deps.now() - started) / 1000)} s: ${unit.command.slice(0, 160)}`);
+		return result;
 	}
 
 	/** Whether `predicate` holds for `unit` at `sha` (checked out). */
 	private async holds(unit: Unit, kind: Red["kind"], sha: string, predicate: Predicate): Promise<boolean> {
+		// A whole-suite bisection takes hours: it yields to a round whenever the target moved.
+		if (kind === "full" && (await this.target()) !== this.state.verified) throw new Yield();
 		await this.checkoutAt(sha);
 		return predicate(await this.exec(unit, kind));
 	}
@@ -194,7 +234,7 @@ export class Verifier {
 	 * Where `lower` is not known to be good it runs there first (twice: one false failure must not
 	 * clear the range); holding there, the red is older than the range. The culprit is confirmed:
 	 * it holds again there and not at the last good commit, else the bisection did not reproduce (a
-	 * flaky command) and blames nobody (review 06.12.2026, P2).
+	 * flaky command) and blames nobody.
 	 */
 	async bisect(unit: Unit, kind: Red["kind"], lower: string, tip: string, lowerGood: boolean, predicate: Predicate): Promise<{ culprit: string | null; lastGood: string | null; note?: string }> {
 		const commits = lines(await out(this.repo, ["rev-list", "--first-parent", "--reverse", `${lower}..${tip}`]));
@@ -223,12 +263,13 @@ export class Verifier {
 		}
 	}
 
-	private async passed(key: string, sha: string): Promise<void> {
-		delete this.state.passedAt[key];
-		this.state.passedAt[key] = sha;
+	/** `command` passed at `sha`: remembered, and its own reds close. */
+	private async passed(command: string, sha: string): Promise<void> {
+		delete this.state.passedAt[command];
+		this.state.passedAt[command] = sha;
 		const keys = Object.keys(this.state.passedAt);
 		for (const old of keys.slice(0, Math.max(0, keys.length - MAX_PASSED))) delete this.state.passedAt[old];
-		if (readReds(this.commonDir).open.some((r) => r.key === key)) await this.close((r) => r.key === key, sha);
+		if (readReds(this.commonDir).open.some((r) => r.command === command)) await this.close((r) => r.command === command, sha);
 	}
 
 	/** Close the open reds `which` selects, at `sha`. */
@@ -243,87 +284,82 @@ export class Verifier {
 		for (const red of closed) this.announce(`GREEN again: \`${red.command}\` passes on ${this.config.target} at ${sha.slice(0, 10)}${red.culprit ? ` (red since ${red.culprit.sha.slice(0, 10)})` : ""}.`);
 	}
 
-	/** Run `unit` at `tip` (checked out) and handle its result. */
+	/** Run `unit` at `tip` (checked out) and handle its result; whether it passed. */
 	async check(unit: Unit, kind: Red["kind"], from: string | null, tip: string): Promise<boolean> {
 		const result = await this.exec(unit, kind);
-		if (result.exitCode === 0) await this.passed(unit.key, tip);
+		if (result.exitCode === 0) await this.passed(unit.command, tip);
 		else await this.failed(unit, kind, from, tip, result);
 		this.save();
 		return result.exitCode === 0;
 	}
 
 	/**
-	 * `unit` failed at `tip`. Against its open reds: those whose lines are gone close; lines no open
-	 * red has are a new breakage, bisected on their own. Without open reds the whole failure is new.
-	 * What changes is confirmed by a second run first.
+	 * `unit` failed at `tip`. Against the open reds of its template: lines one of them has are known;
+	 * new lines are a new breakage, bisected on their own; its own command's reds whose lines are gone
+	 * close. Anything new is confirmed by a second run, and only lines in both runs count (an
+	 * ephemeral line never makes or closes a red).
 	 */
 	private async failed(unit: Unit, kind: Red["kind"], from: string | null, tip: string, first: RunResult): Promise<void> {
+		const open = readReds(this.commonDir).open;
+		const family = open.filter((red) => red.template === unit.template);
+		const own = family.filter((red) => red.command === unit.command);
+		const known = new Set(family.flatMap((red) => red.signature));
+		// A red of this command without a signature (it fails without saying why) covers whatever it prints.
+		const coversAll = own.some((red) => !red.signature.length);
 		const lines1 = signature(first.output);
-		const open = readReds(this.commonDir).open.filter((red) => red.key === unit.key);
-		const signed = open.filter((red) => red.signature.length);
-		const changed = !open.length || newLines(lines1, open.flatMap((red) => red.signature)).length > 0 || signed.some((red) => !red.signature.some((line) => lines1.includes(line)));
-		let output = first.output;
-		let stable = lines1;
-		let seen = new Set(lines1);
-		if (changed) {
-			const second = await this.exec(unit, kind);
-			if (second.exitCode === 0) {
-				this.log(`flake: ${unit.command} failed once at ${tip.slice(0, 10)} and passed on the rerun`);
-				this.state.flakes = [...this.state.flakes, { command: unit.command, sha: tip, at: iso(this.deps.now()) }].slice(-MAX_FLAKES);
-				await this.passed(unit.key, tip);
-				return;
-			}
-			const lines2 = signature(second.output);
-			output = second.output;
-			stable = lines1.filter((line) => lines2.includes(line));
-			if (!stable.length) stable = lines2;
-			seen = new Set([...lines1, ...lines2]);
+		const gone1 = own.filter((red) => red.signature.length && !red.signature.some((line) => lines1.includes(line)));
+		if (family.length && (coversAll || !newLines(lines1, [...known]).length) && !gone1.length) {
+			await this.seen(own, tip, first);
+			return;
 		}
-		const outputTail = tail(first.timedOut ? `${output}\n(timed out)` : output, 60);
-		// Open reds whose lines this failure no longer shows (in either run) are fixed.
-		const gone = signed.filter((red) => !red.signature.some((line) => seen.has(line)));
+		const second = await this.exec(unit, kind);
+		if (second.exitCode === 0) {
+			this.log(`flake: ${unit.command} failed once at ${tip.slice(0, 10)} and passed on the rerun`);
+			this.state.flakes = [...this.state.flakes, { command: unit.command, sha: tip, at: iso(this.deps.now()) }].slice(-MAX_FLAKES);
+			await this.passed(unit.command, tip);
+			return;
+		}
+		const lines2 = signature(second.output);
+		const stable = lines1.filter((line) => lines2.includes(line));
+		const seen = new Set([...lines1, ...lines2]);
+		const gone = own.filter((red) => red.signature.length && !red.signature.some((line) => seen.has(line)));
 		if (gone.length) await this.close((red) => gone.some((g) => g.id === red.id), tip);
-		const still = open.filter((red) => !gone.includes(red));
-		await updateReds(this.commonDir, (reds) => {
-			for (const red of reds.open)
-				if (still.some((s) => s.id === red.id)) {
-					red.lastSeen = tip;
-					red.output = outputTail;
-				}
-		});
-		const known = still.flatMap((red) => (red.signature.length ? red.signature : stable));
-		const fresh = newLines(stable, known);
-		if (!fresh.length) return;
-		// A new breakage: bisect it alone. With open reds, from where they last failed without it.
+		const still = own.filter((red) => !gone.includes(red));
+		await this.seen(still, tip, second);
+		const fresh = coversAll ? [] : newLines(stable, [...known]);
+		const brandNew = !family.length || (!still.length && own.length > 0);
+		if (!fresh.length && !brandNew) return;
 		let lower: string | null;
 		let lowerGood: boolean;
 		let predicate: Predicate;
-		if (still.length) {
-			const latest = still.map((red) => red.lastSeen).find((sha) => sha !== tip) ?? null;
+		const latest = still.map((red) => red.lastSeen).find((sha) => sha !== tip);
+		if (still.length && latest && fresh.length) {
+			// The command was red before without these lines: from where it last failed without them.
 			lower = latest;
 			lowerGood = true;
 			predicate = (result) => fails(result) && signature(result.output).some((line) => fresh.includes(line));
 		} else {
-			const passedAt = this.state.passedAt[unit.key];
+			const passedAt = this.state.passedAt[unit.command];
 			const knownGood = passedAt !== undefined && passedAt !== tip && (await isAncestor(this.repo, passedAt, tip));
 			lower = knownGood ? passedAt : from;
 			lowerGood = knownGood;
-			predicate = fails;
+			predicate = fresh.length && family.length ? (result) => fails(result) && signature(result.output).some((line) => fresh.includes(line)) : fails;
 		}
 		const found = lower && lower !== tip ? await this.bisect(unit, kind, lower, tip, lowerGood, predicate) : { culprit: null, lastGood: null };
 		const red: Red = {
 			id: randomUUID(),
 			key: unit.key,
 			command: unit.command,
+			template: unit.template,
 			...(unit.path ? { path: unit.path } : {}),
 			kind,
-			signature: fresh,
+			signature: fresh.length ? fresh : stable,
 			since: iso(this.deps.now()),
 			seenAt: tip,
 			lastSeen: tip,
 			culprit: found.culprit ? await this.culprit(found.culprit) : null,
 			lastGood: found.lastGood,
-			output: outputTail,
+			output: tail(second.timedOut ? `${second.output}\n(timed out)` : second.output, 60),
 			...("note" in found && found.note ? { note: found.note } : {}),
 			dispatch: { state: "pending", attempts: 0, nextAt: 0 },
 		};
@@ -332,6 +368,19 @@ export class Verifier {
 			reds.open.push(red);
 		});
 		await this.dispatchFix(red, tip);
+	}
+
+	/** The reds still failing at `tip`: when they were last seen, and how. */
+	private async seen(reds: Red[], tip: string, result: RunResult): Promise<void> {
+		if (!reds.length) return;
+		const ids = new Set(reds.map((red) => red.id));
+		await updateReds(this.commonDir, (file) => {
+			for (const red of file.open)
+				if (ids.has(red.id)) {
+					red.lastSeen = tip;
+					red.output = tail(result.output, 60);
+				}
+		});
 	}
 
 	/** A new red is announced; its request goes out with the round's others (`flush`). */
@@ -346,6 +395,9 @@ export class Verifier {
 		const landing = landingOf(this.commonDir, sha);
 		if (landing)
 			return { sha, subject, landing: { time: landing.time, thread: landing.thread, session: landing.session, sessionFile: landing.sessionFile, worktree: landing.worktree, branch: landing.branch, after: landing.after } };
+		// Moved on purpose past the guard (LAND_DIRECT): the request goes to the thread that did it.
+		const direct = await directMove(this.repo, this.commonDir, sha);
+		if (direct) return { sha, subject, unlanded: `${this.config.target} moved directly (LAND_DIRECT) at ${direct.time}`, landing: { time: direct.time, thread: direct.thread, session: null, sessionFile: null, worktree: this.repo, branch: null, after: sha } };
 		return { sha, subject, unlanded: await this.unlanded(sha) };
 	}
 
@@ -367,7 +419,7 @@ export class Verifier {
 		return `${stat}\n\n${shown.join("\n")}`;
 	}
 
-	/** The fix request for reds of one culprit (or one red without a landed culprit). */
+	/** The fix request for the reds of one culprit (or of one signature, without a culprit). */
 	private async fixMessage(reds: Red[]): Promise<string> {
 		const { target } = this.config;
 		const culprit = reds[0]!.culprit;
@@ -390,20 +442,18 @@ export class Verifier {
 	}
 
 	/**
-	 * Deliver the pending fix requests: one per culprit to the thread that landed it; where it cannot
-	 * take it, or there is none (no culprit, a culprit that did not come through `land`), one new
-	 * thread per red on the fix model. What T3 refuses backs off and is given up after `maxAttempts`.
+	 * Deliver the pending fix requests: one per culprit (reds without one: per signature) to the
+	 * thread that landed it; where it cannot take it, or there is none, to one new thread on the fix
+	 * model. What T3 refuses backs off (up to an hour) and is retried for as long as the red is open.
 	 */
 	async flush(): Promise<void> {
 		const now = this.deps.now();
 		const due = readReds(this.commonDir).open.filter((red) => red.dispatch.state === "pending" && red.dispatch.nextAt <= now);
 		const groups = new Map<string, Red[]>();
 		for (const red of due) {
-			const thread = red.culprit?.landing?.thread;
-			const key = thread ? `${thread}\t${red.culprit!.sha}` : red.id;
+			const key = red.culprit ? `culprit ${red.culprit.sha}` : `signature ${red.signature.join("\n") || red.command}`;
 			groups.set(key, [...(groups.get(key) ?? []), red]);
 		}
-		const { fix } = this.config.verifier;
 		for (const group of groups.values()) {
 			const message = await this.fixMessage(group);
 			const landingThread = group[0]!.culprit?.landing?.thread;
@@ -413,11 +463,11 @@ export class Verifier {
 				const lead = landingThread ? `(The thread that landed the culprit, ${landingThread}, could not take this request.)\n\n` : "";
 				const title = `Fix red ${this.config.target}: ${group.map((red) => red.command).join(", ")}`.slice(0, 100);
 				const base = this.config.mode === "push" ? `${this.config.remote}/${this.config.target}` : this.config.target;
-				const thread = await this.deps.dispatch.start(this.repo, lead + message, title, base, fix);
+				const thread = await this.deps.dispatch.start(this.repo, lead + message, title, base, this.config.verifier.fix);
 				if (thread) sent = { thread, via: "new-thread" };
 			}
 			const ids = new Set(group.map((red) => red.id));
-			const gaveUp: Red[] = [];
+			let undelivered = 0;
 			await updateReds(this.commonDir, (reds) => {
 				for (const red of reds.open) {
 					if (!ids.has(red.id)) continue;
@@ -426,86 +476,64 @@ export class Verifier {
 					else {
 						d.attempts++;
 						d.nextAt = now + backoff(d.attempts);
-						d.lastError = "T3 could not take the request (see the verifier's log)";
-						if (d.attempts >= fix.maxAttempts) {
-							d.state = "gave-up";
-							gaveUp.push(red);
-						}
+						if (d.attempts === ANNOUNCE_AFTER) undelivered++;
 					}
 				}
 			});
 			if (sent) this.log(`fix request for ${group.map((red) => `\`${red.command}\``).join(", ")} sent to ${sent.via === "landing-thread" ? "the landing's thread" : "a new thread"} ${sent.thread}`);
-			for (const red of gaveUp) this.announce(`RED without a fix thread: T3 refused the request for \`${red.command}\` ${fix.maxAttempts} times; the red stays open (\`verifier status\`).`);
+			if (undelivered) this.announce(`RED without a fix thread yet: T3 refused the request for ${group.map((red) => `\`${red.command}\``).join(", ")} ${ANNOUNCE_AFTER} times; it is retried hourly while the red is open.`);
 		}
 	}
 
-	/** The target's configuration at the checked-out `tip`; an invalid one keeps the last valid and opens a red of the configuration. */
-	private async loadConfigAt(tip: string, from: string): Promise<void> {
-		try {
-			this.config = loadConfig(this.worktree);
-			this.state.config = JSON.stringify(this.config);
-			if (readReds(this.commonDir).open.some((red) => red.key === CONFIG_KEY)) await this.close((red) => red.key === CONFIG_KEY, tip);
-		} catch (error) {
-			if (readReds(this.commonDir).open.some((red) => red.key === CONFIG_KEY)) return;
-			const changed = (await out(this.repo, ["log", "-1", "--format=%H", `${from}..${tip}`, "--", CONFIG_PATH])) || null;
-			const red: Red = {
-				id: randomUUID(),
-				key: CONFIG_KEY,
-				command: `parse ${CONFIG_PATH}`,
-				kind: "affected",
-				signature: [(error as Error).message],
-				since: iso(this.deps.now()),
-				seenAt: tip,
-				lastSeen: tip,
-				culprit: changed ? await this.culprit(changed) : null,
-				lastGood: from,
-				output: (error as Error).message,
-				note: "the verifier runs on the last valid configuration until it is fixed",
-				dispatch: { state: "pending", attempts: 0, nextAt: 0 },
-			};
-			await updateReds(this.commonDir, (reds) => {
-				reds.open.push(red);
-			});
-			await this.dispatchFix(red, tip);
-		}
-	}
-
-	/** One verification round at `tip`: the affected commands since the last verified commit, plus every open affected red once. */
-	async round(tip: string): Promise<void> {
+	/**
+	 * One verification round at `tip`: the blockers, then the affected commands since the last
+	 * verified commit and every open affected red's own command. Whether it got through (a failing
+	 * blocker leaves the round to wait for the target to move).
+	 */
+	async round(tip: string): Promise<boolean> {
 		const from = this.state.verified!;
 		this.state.round = { target: tip, from, startedAt: iso(this.deps.now()) };
 		this.culprits = [];
 		this.save();
+		this.roundPaths = await changedPaths(this.repo, from, tip);
 		await this.checkoutAt(tip);
-		await this.loadConfigAt(tip, from);
-		const paths = await changedPaths(this.repo, from, tip);
-		const { planned } = await affectedCommands(this.config, paths, { top: this.worktree, exists: (path) => existsSync(join(this.worktree, path)) });
-		const done = new Set<string>();
-		this.log(`round ${from.slice(0, 10)}..${tip.slice(0, 10)}: ${paths.length} paths, ${planned.length} commands`);
-		for (const p of planned) {
-			const units = p.units.filter((unit) => !done.has(unit.key));
-			if (!units.length) continue;
-			const together = units.length === 1 ? await this.exec(units[0]!, "affected") : await this.exec(p, "affected");
-			for (const unit of units) done.add(unit.key);
-			if (together.exitCode === 0) {
-				for (const unit of units) await this.passed(unit.key, tip);
-				this.save();
+		for (const blocker of this.blockers()) {
+			if (await this.check(blocker, "affected", from, tip)) {
+				if (blocker === CONFIG) this.config = loadConfig(this.worktree);
 				continue;
 			}
-			// One command over several items failed: which items.
-			if (units.length === 1) await this.failed(units[0]!, "affected", from, tip, together);
+			this.log(`round ${from.slice(0, 10)}..${tip.slice(0, 10)} blocked: ${blocker.command}`);
+			this.state.blockedAt = tip;
+			delete this.state.round;
+			this.save();
+			await this.flush();
+			return false;
+		}
+		delete this.state.blockedAt;
+		const { planned } = this.selected!;
+		this.log(`round ${from.slice(0, 10)}..${tip.slice(0, 10)}: ${this.roundPaths.length} paths, ${planned.length} commands`);
+		const done = new Set<string>();
+		for (const p of planned) {
+			const units = p.units.filter((unit) => !done.has(unit.command));
+			if (!units.length) continue;
+			const together = units.length === 1 ? await this.exec(units[0]!, "affected") : await this.exec({ ...units[0]!, command: p.command, path: undefined }, "affected");
+			for (const unit of units) done.add(unit.command);
+			if (together.exitCode === 0) for (const unit of units) await this.passed(unit.command, tip);
+			else if (units.length === 1) await this.failed(units[0]!, "affected", from, tip, together);
 			else for (const unit of units) await this.check(unit, "affected", from, tip);
 			this.save();
 		}
+		const blockerKeys = new Set(this.blockers().map((unit) => unit.key));
 		for (const red of readReds(this.commonDir).open)
-			if (red.kind === "affected" && red.key !== CONFIG_KEY && !done.has(red.key)) {
-				done.add(red.key);
-				await this.check({ key: red.key, command: red.command, path: red.path }, "affected", from, tip);
+			if (red.kind === "affected" && !blockerKeys.has(red.key) && !done.has(red.command)) {
+				done.add(red.command);
+				await this.check({ key: red.key, command: red.command, template: red.template, ...(red.path ? { path: red.path } : {}) }, "affected", from, tip);
 			}
 		this.state.verified = tip;
 		delete this.state.round;
 		this.save();
 		await this.flush();
+		return true;
 	}
 
 	/** Whether the machine has been idle long enough, or it is night (local time). */
@@ -530,24 +558,29 @@ export class Verifier {
 			.map((red) => red.command);
 	}
 
-	/** Run `commands` of the whole suite at `tip`; between commands it yields (returns false) when the target moved. */
+	/** Run `commands` of the whole suite at `tip`, its requests out after each; it yields (false) whenever the target moved. */
 	async fullRun(tip: string, commands: string[]): Promise<boolean> {
 		this.log(`${this.state.fullCycle ? "whole suite" : "open whole-suite reds"} at ${tip.slice(0, 10)}: ${commands.length} commands`);
 		this.culprits = [];
 		await this.checkoutAt(tip);
 		for (const command of commands) {
-			if ((await this.target()) !== tip) {
+			let ok: boolean;
+			try {
+				if ((await this.target()) !== tip) throw new Yield();
+				ok = await this.check({ key: command, command, template: command }, "full", this.state.full?.sha ?? null, tip);
+			} catch (error) {
+				if (!(error instanceof Yield)) throw error;
 				this.log("the target moved: the whole suite yields to a round");
 				this.save();
 				return false;
 			}
-			const ok = await this.check({ key: command, command }, "full", this.state.full?.sha ?? null, tip);
 			const cycle = this.state.fullCycle;
 			if (cycle) {
 				cycle.done.push(command);
 				cycle.ok &&= ok;
 			}
 			this.save();
+			await this.flush();
 		}
 		const cycle = this.state.fullCycle;
 		if (cycle && this.config.full.every((command) => cycle.done.includes(command))) {
@@ -555,12 +588,12 @@ export class Verifier {
 			delete this.state.fullCycle;
 		}
 		this.save();
-		await this.flush();
 		return true;
 	}
 
 	/** One step; what it did. */
-	async tick(): Promise<"started" | "round" | "full" | "idle"> {
+	async tick(): Promise<"started" | "round" | "blocked" | "full" | "idle"> {
+		if (this.config.mode === "local") for (const note of await recoverMoves(this.repo, this.commonDir)) this.log(note);
 		await this.flush();
 		const tip = await this.target();
 		if (!this.state.verified) {
@@ -571,8 +604,8 @@ export class Verifier {
 			return "started";
 		}
 		if (tip !== this.state.verified) {
-			await this.round(tip);
-			return "round";
+			if (tip === this.state.blockedAt) return "blocked";
+			return (await this.round(tip)) ? "round" : "blocked";
 		}
 		const now = this.deps.now();
 		const quiet = this.quiet(now);

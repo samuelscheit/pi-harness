@@ -12,7 +12,7 @@
 //     "rules": [                        // changed path globs → commands (affected.ts)
 //       { "match": ["rust/crates/{crate}/**"], "run": ["cargo test -p {crate}"] },
 //       { "match": ["site/**"], "exclude": ["site/**/*.md"], "run": ["cd site && bun test {files}"] },
-//       { "match": ["rust/**"], "cargo": "rust", "run": "cd rust && cargo test {crates}" }
+//       { "match": ["rust/**"], "cargo": "rust", "items": true, "run": "cd rust && cargo test {crates}" }
 //     ],
 //     "everything": { "match": ["Cargo.lock", "rust-toolchain.toml"], "run": ["cargo test --workspace --no-run"] },
 //     "full": ["cargo test --workspace", "lake build"],   // the whole suite: verifier only
@@ -21,7 +21,7 @@
 //                   "nightlyHour": 3, "worktree": "<path of the verifier's own checkout>",
 //                   "setup": "scripts/worktree-setup.sh",      // once, when its checkout is made
 //                   "prepare": "cargo xtask codegen abi",      // at each commit it checks out
-//                   "fix": { "provider": "pi", "model": "anthropic/claude-opus-5-5", "maxAttempts": 12 } }
+//                   "fix": { "provider": "pi", "model": "anthropic/claude-opus-5-5" } }
 //   }
 //
 // Globs are anchored at the repository root: `*` matches within one path segment, `**` any number of
@@ -29,8 +29,11 @@
 // `name` for the commands. In a command, `{files}` is the matched files that exist, `{dirs}` the
 // existing folders of the matched paths, each quoted, and `{crates}` (a rule with `cargo`: the Cargo
 // workspace's folder) `-p <crate>` for every crate owning a matched path and every crate depending on
-// one. These are the command's items: the verifier keeps a red per item (affected.ts). A path matching
-// `everything` adds its commands to the rules' (a lockfile change).
+// one. A rule with `"items": true` makes them the verifier's unit: a red and a pass per item, a
+// failing command rerun per item; without it a rule's command is one unit, its red one per template
+// (right for a package-level script given files). A capture's folder that no longer exists (a
+// deleted `tools/{tool}`) skips its commands. A path matching `everything` adds its commands to the
+// rules' (a lockfile change).
 //
 // Commands run with LAND_RUNNER=test_changed (an agent's worktree) or LAND_RUNNER=verifier, so a
 // repository's script can do less for an agent (a lockfile change: build, not the whole suite).
@@ -48,14 +51,14 @@ export interface Rule {
 	run: string[];
 	/** The Cargo workspace folder `{crates}` is computed in. */
 	cargo?: string;
+	/** The verifier keeps reds and passes per item of `{files}`, `{dirs}` or `{crates}`. */
+	items: boolean;
 }
 
 export interface FixConfig {
 	/** The T3 provider instance and model of a new fix thread. */
 	provider: string;
 	model: string;
-	/** Delivery attempts of a fix request before the verifier gives up on it (backing off in between). */
-	maxAttempts: number;
 }
 
 export interface VerifierConfig {
@@ -125,7 +128,8 @@ export function parseConfig(text: string): LandConfig {
 		for (const glob of match) globRegex(glob);
 		const cargo = strings(rule.cargo, `rules[${i}].cargo`)[0];
 		if (run.some((command) => command.includes("{crates}")) !== Boolean(cargo)) throw new Error(`${CONFIG_PATH}: rules[${i}] uses {crates} if and only if it names its Cargo workspace (cargo)`);
-		return { match, exclude: strings(rule.exclude, `rules[${i}].exclude`), run, ...(cargo ? { cargo } : {}) };
+		if (rule.items !== undefined && typeof rule.items !== "boolean") throw new Error(`${CONFIG_PATH}: rules[${i}].items must be true or false`);
+		return { match, exclude: strings(rule.exclude, `rules[${i}].exclude`), run, items: rule.items === true, ...(cargo ? { cargo } : {}) };
 	});
 	const everything = raw.everything === undefined ? undefined : { match: strings(raw.everything.match, "everything.match"), run: strings(raw.everything.run, "everything.run") };
 	const env = raw.env ?? {};
@@ -152,7 +156,6 @@ export function parseConfig(text: string): LandConfig {
 			fix: {
 				provider: strings(fix.provider, "verifier.fix.provider")[0] ?? "pi",
 				model: strings(fix.model, "verifier.fix.model")[0] ?? "anthropic/claude-opus-5-5",
-				maxAttempts: number(fix.maxAttempts, 12, "verifier.fix.maxAttempts", 1),
 			},
 			worktree: typeof v.worktree === "string" && v.worktree ? v.worktree : undefined,
 			setup: strings(v.setup, "verifier.setup")[0],

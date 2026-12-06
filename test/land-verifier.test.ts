@@ -4,7 +4,9 @@
 // mode and the sparse checkout. Commands run for real (small shell scripts); T3 is a fake.
 
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { installGuard, uninstallGuard } from "../extensions/land/guard.ts";
 import { join } from "node:path";
 import { afterEach, describe, test } from "node:test";
 import type { Dispatcher } from "../extensions/land/dispatch.ts";
@@ -12,7 +14,7 @@ import { land } from "../extensions/land/land.ts";
 import { readReds } from "../extensions/land/ledger.ts";
 import { runShell } from "../extensions/lib/process.ts";
 import { readState, type VerifierDeps, Verifier } from "../extensions/land/verifier.ts";
-import { clone, commit, type Fixture, git, landRepo } from "./fixtures/land-repo.ts";
+import { clone, commit, type Fixture, git, landRepo, write } from "./fixtures/land-repo.ts";
 
 let fixture: Fixture | undefined;
 afterEach(() => fixture?.cleanup());
@@ -49,7 +51,7 @@ function harness(extra: Record<string, unknown> = {}, options: { push?: boolean;
 			{ match: ["flaky/**"], run: "sh flaky.sh" },
 		],
 		full: ["sh check.sh full"],
-		verifier: { idleLoad: 0.5, idleMinutes: 10, fullEveryHours: 24, nightlyHour: 3, fix: { provider: "pi", model: "anthropic/claude-opus-5-5", maxAttempts: 3 } },
+		verifier: { idleLoad: 0.5, idleMinutes: 10, fullEveryHours: 24, nightlyHour: 3, fix: { provider: "pi", model: "anthropic/claude-opus-5-5" } },
 		...extra,
 	};
 	const f = landRepo(config, { push: options.push, files: { "check.sh": CHECK, "flaky.sh": "test -f flaked-marker && exit 0; touch flaked-marker; exit 1\n", ...options.files } });
@@ -223,7 +225,7 @@ describe("verifier", () => {
 		assert.equal(h.starts.length, 1);
 	});
 
-	test("while T3 refuses, the fix request backs off, goes out once T3 takes it, and is given up after maxAttempts", async () => {
+	test("while T3 refuses, the fix request backs off up to an hour, for as long as it takes, and goes out once T3 takes it", async () => {
 		const h = harness();
 		h.t3.sendOk = false;
 		h.t3.startId = undefined;
@@ -244,16 +246,20 @@ describe("verifier", () => {
 		assert.deepEqual([dispatch().state, dispatch().thread], ["sent", "T1"]);
 		assert.equal(h.sends.filter((s) => s.thread === "T1").length, 1);
 
-		// Another red that T3 never takes: given up after maxAttempts (3), never retried after.
+		// A red T3 refuses for hours (a long T3 outage): never given up, retried hourly.
 		h.t3.sendOk = false;
 		await h.landAs("T2", { "b/state": "bad" });
 		await v.tick();
-		for (let i = 0; i < 5; i++) {
+		for (let i = 0; i < 9; i++) {
 			h.clock.now += 3_600_000;
 			await v.tick();
 		}
-		const red = readReds(common(h)).open.find((r) => r.command === "sh check.sh b")!;
-		assert.deepEqual([red.dispatch.state, red.dispatch.attempts], ["gave-up", 3]);
+		const red = () => readReds(common(h)).open.find((r) => r.command === "sh check.sh b")!;
+		assert.deepEqual([red().dispatch.state, red().dispatch.attempts, red().dispatch.nextAt - h.clock.now], ["pending", 10, 3_600_000]);
+		h.t3.sendOk = true;
+		h.clock.now += 3_600_000;
+		await v.tick();
+		assert.deepEqual([red().dispatch.state, red().dispatch.thread], ["sent", "T2"]);
 	});
 
 	test("a fix request for a red closed before it could be sent is dropped", async () => {
@@ -384,7 +390,7 @@ describe("verifier", () => {
 		assert.equal(h.starts[0]!.base, "origin/main");
 	});
 
-	test("setup runs once when the checkout is made, prepare at every commit; a failing prepare fails that commit", async () => {
+	test("setup runs once when the checkout is made, prepare at every commit; a failing prepare is one red that blocks the round", async () => {
 		const h = harness({}, { files: { "prepare.sh": 'test "$(cat a/state 2>/dev/null)" != broken-gen || { echo gen failed; exit 1; }\necho >> ../prepared.log\n' } });
 		const config = JSON.parse(git(h.f.main, "show", "main:.pi/land.json"));
 		config.verifier.setup = "echo >> ../setup.log";
@@ -400,11 +406,18 @@ describe("verifier", () => {
 		await h.landAs("T2", { "a/state": "broken-gen" });
 		await v.tick();
 		const [red] = readReds(common(h)).open;
+		assert.deepEqual([red!.key, red!.command], ["verifier.prepare", "sh prepare.sh"]);
 		assert.equal(red!.culprit!.landing!.thread, "T2");
-		assert.match(red!.output, /verifier\.prepare `sh prepare\.sh` failed[\s\S]*gen failed/);
+		assert.match(red!.output, /gen failed/);
 		assert.equal(red!.lastGood, c1);
 		assert.equal(log("setup.log"), 1, "setup ran once");
 		assert.equal(h.calls.filter((c) => c.command === "sh check.sh a" && c.sha !== c1).length, 0, "no command ran where prepare failed");
+		assert.equal(readState(common(h)).verified, c1, "the round waits");
+		assert.equal(await v.tick(), "blocked", "and is not retried until the target moves");
+		const fixed = await h.landAs("T2", { "a/state": "ok" });
+		assert.equal(await v.tick(), "round");
+		assert.deepEqual(readReds(common(h)).open, []);
+		assert.equal(readState(common(h)).verified, fixed);
 	});
 
 	test("the verifier's checkout is sparse like the main checkout", async () => {
@@ -496,7 +509,7 @@ describe("verifier: hardening (review 06.12.2026)", () => {
 		assert.equal(h.starts.length, 1, "one thread per red, not one per landing");
 	});
 
-	test("an invalid .pi/land.json on the target is a red of its own; the verifier keeps the last valid one", async () => {
+	test("an invalid .pi/land.json on the target is a red of its own that blocks the rounds until it is fixed", async () => {
 		const h = harness();
 		const v = await h.verifier();
 		await v.tick();
@@ -505,16 +518,80 @@ describe("verifier: hardening (review 06.12.2026)", () => {
 		const config = readReds(common(h)).open.find((red) => red.key === ".pi/land.json")!;
 		assert.equal(config.culprit!.landing!.thread, "T1");
 		assert.match(h.sends.find((s) => s.thread === "T1")!.message, /not JSON/);
-		// The rules still apply.
-		await h.landAs("T2", { "a/state": "bad" });
+		// Blocked: what lands meanwhile is checked once the configuration is fixed.
+		const broke = await h.landAs("T2", { "a/state": "bad" });
 		await v.tick();
-		assert.ok(readReds(common(h)).open.some((red) => red.command === "sh check.sh a"));
-		// Restoring it closes that red.
+		assert.equal(readReds(common(h)).open.some((red) => red.command === "sh check.sh a"), false);
 		await h.landAs("T1", { ".pi/land.json": git(h.f.main, "show", "main~2:.pi/land.json") });
 		await v.tick();
-		assert.equal(
-			readReds(common(h)).open.some((red) => red.key === ".pi/land.json"),
-			false,
-		);
+		assert.equal(readReds(common(h)).open.some((red) => red.key === ".pi/land.json"), false);
+		const red = readReds(common(h)).open.find((r) => r.command === "sh check.sh a")!;
+		assert.equal(red.culprit!.sha, broke);
+	});
+});
+
+describe("guard and recovery (re-review 06.12.2026)", () => {
+	test("the guard refuses a direct commit on main, lets land through, and routes a LAND_DIRECT culprit's red to its thread", async () => {
+		const h = harness();
+		assert.match(await installGuard(h.f.main, "main"), /guard installed/);
+		const before = git(h.f.main, "rev-parse", "main");
+		write(h.f.main, { "a/state": "bad" });
+		git(h.f.main, "add", "a/state");
+		assert.throws(() => git(h.f.main, "commit", "-qm", "straight onto main"), /moves only with `land`/);
+		assert.equal(git(h.f.main, "rev-parse", "main"), before);
+		git(h.f.main, "reset", "-q", "a/state");
+		rmSync(join(h.f.main, "a", "state"));
+		const v = await h.verifier();
+		await v.tick();
+		await h.landAs("T1", { "a/x": "1" }); // land passes the guard
+		await v.tick();
+		// On purpose, from a thread: allowed, logged, and the fix request goes there.
+		write(h.f.main, { "a/state": "bad" });
+		git(h.f.main, "add", "a/state");
+		execFileSync("git", ["-C", h.f.main, "commit", "-qm", "on purpose"], { env: { ...process.env, LAND_DIRECT: "1", T3CODE_THREAD_ID: "T-direct" } });
+		await v.tick();
+		const [red] = readReds(common(h)).open;
+		assert.match(red!.culprit!.unlanded!, /moved directly \(LAND_DIRECT\)/);
+		assert.equal(h.sends.filter((s) => s.thread === "T-direct").length, 1);
+		assert.equal(h.starts.length, 0);
+		await uninstallGuard(h.f.main);
+		assert.equal(existsSync(join(h.f.main, ".git", "hooks", "reference-transaction")), false);
+	});
+
+	test("a command killed because the verifier stops opens no red", async () => {
+		const h = harness();
+		const v = await h.verifier();
+		await v.tick();
+		await h.landAs("T1", { "a/state": "bad" });
+		h.onRun.fn = () => {
+			throw new Error("stopped");
+		};
+		await assert.rejects(v.tick(), /stopped/);
+		assert.deepEqual(readReds(common(h)).open, []);
+		h.onRun.fn = undefined;
+		await v.tick();
+		assert.equal(readReds(common(h)).open.length, 1, "the restarted round finds it");
+	});
+
+	test("the verifier's tick repairs a move a killed landing left, without waiting for the next landing", async () => {
+		const h = harness();
+		const v = await h.verifier();
+		await v.tick();
+		const common_ = common(h);
+		const from = git(h.f.main, "rev-parse", "main");
+		const wt = h.f.worktree("killed");
+		commit(wt, { "a/x": "1" });
+		const to = git(wt, "rev-parse", "HEAD");
+		// What a land killed right after the compare-and-swap leaves: ref moved, index and files old,
+		// the journal, and index.lock holding a dead holder's line.
+		const holder = `999999\t\tdead\n`;
+		git(h.f.main, "update-ref", "refs/heads/main", to, from);
+		writeFileSync(join(common_, "land-move.json"), JSON.stringify({ holder, branch: "main", path: h.f.main, gitDir: common_, from, to, scratch: join(common_, "index.land-dead") }));
+		writeFileSync(join(common_, "index.lock"), holder);
+		await v.tick();
+		assert.equal(git(h.f.main, "status", "--porcelain"), "");
+		assert.equal(readFileSync(join(h.f.main, "a", "x"), "utf8"), "1");
+		assert.equal(existsSync(join(common_, "index.lock")), false);
+		assert.equal(existsSync(join(common_, "land-move.json")), false);
 	});
 });

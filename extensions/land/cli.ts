@@ -19,6 +19,7 @@ import { runShell, shellQuote } from "../lib/process.ts";
 import { loadConfig } from "./config.ts";
 import { t3Cli, t3Dispatcher } from "./dispatch.ts";
 import { checkout, holdForLife } from "./git.ts";
+import { installGuard, uninstallGuard } from "./guard.ts";
 import { describeLanding, land } from "./land.ts";
 import { readReds, updateReds } from "./ledger.ts";
 import { describeTestChanged, testChanged, withEnv } from "./test-changed.ts";
@@ -120,7 +121,11 @@ async function runVerifier(repo: string, once: boolean): Promise<void> {
 		run: (command, cwd, { timeoutMs, background }) => {
 			const wrapped = withEnv(verifier.config, command, "verifier");
 			const prioritized = background ? `exec /usr/sbin/taskpolicy -b /usr/bin/nice -n 15 bash -c ${shellQuote(wrapped)}` : wrapped;
-			return runShell(process.platform === "darwin" ? prioritized : wrapped, { cwd, timeoutMs, signal: stop.signal });
+			// A command killed because the verifier stops is no result: never a red.
+			return runShell(process.platform === "darwin" ? prioritized : wrapped, { cwd, timeoutMs, signal: stop.signal }).then((result) => {
+				if (result.aborted) throw new Error("stopped");
+				return result;
+			});
 		},
 		dispatch: t3Dispatcher(t3Cli(), log),
 		now: () => Date.now(),
@@ -157,7 +162,7 @@ async function runVerifier(repo: string, once: boolean): Promise<void> {
 			log("a new harness release is current: exiting for launchd to start it");
 			process.exit(0);
 		}
-		if (did === "idle" || did === "failed" || did === "started") await sleep(did === "failed" ? Math.min(300_000, 5_000 * 2 ** failures) : verifier.config.verifier.pollSeconds * 1000, undefined, { signal: stop.signal }).catch(() => {});
+		if (did === "idle" || did === "blocked" || did === "failed" || did === "started") await sleep(did === "failed" ? Math.min(300_000, 5_000 * 2 ** failures) : verifier.config.verifier.pollSeconds * 1000, undefined, { signal: stop.signal }).catch(() => {});
 	}
 }
 
@@ -174,7 +179,7 @@ function status(repo: string): string {
 		`open reds: ${reds.open.length}`,
 		...reds.open.map((r) => {
 			const d = r.dispatch;
-			const where = d.state === "sent" ? `fix sent to ${d.thread} (${d.via})` : d.state === "gave-up" ? `fix request given up after ${d.attempts} attempts` : `fix request pending${d.attempts ? ` (${d.attempts} failed, next ${new Date(d.nextAt).toISOString()})` : ""}`;
+			const where = d.state === "sent" ? `fix sent to ${d.thread} (${d.via})` : `fix request pending${d.attempts ? ` (${d.attempts} failed, next ${new Date(d.nextAt).toISOString()})` : ""}`;
 			return `- ${r.command} (${r.kind}) since ${r.culprit?.sha.slice(0, 10) ?? "?"} ${r.culprit?.subject ?? ""}${r.culprit?.unlanded ? ` [${r.culprit.unlanded}]` : ""}; ${where}`;
 		}),
 		...reds.closed.slice(-5).map((r) => `closed ${r.closed?.at}: ${r.command}`),
@@ -204,7 +209,8 @@ async function main(): Promise<number> {
 			return 0;
 		}
 		if (sub === "install") {
-			loadConfig(repo);
+			const config = loadConfig(repo);
+			if (config.mode === "local") console.log(await installGuard(repo, config.target));
 			mkdirSync(join(homedir(), ".pi", "agent", "land", basename(repo)), { recursive: true });
 			const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: homedir(), LANG: process.env.LANG ?? "en_US.UTF-8", T3CODE_CLI_PATH: t3Cli() };
 			writeFileSync(plistPath(repo), plist(repo, process.execPath, harnessCli(), env));
@@ -215,6 +221,7 @@ async function main(): Promise<number> {
 		}
 		if (sub === "uninstall") {
 			launchctl("bootout", `${domain()}/${label(repo)}`);
+			await uninstallGuard(repo);
 			try {
 				unlinkSync(plistPath(repo));
 			} catch {}

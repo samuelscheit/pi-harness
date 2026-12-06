@@ -44,7 +44,7 @@ export interface Culprit {
 }
 
 export interface Dispatch {
-	state: "pending" | "sent" | "gave-up";
+	state: "pending" | "sent";
 	attempts: number;
 	/** Not before this time (ms): failed deliveries back off. */
 	nextAt: number;
@@ -60,6 +60,8 @@ export interface Red {
 	key: string;
 	/** The command that reproduces it. */
 	command: string;
+	/** Its rule's command template (captures filled): the reds of one template know each other's lines. */
+	template: string;
 	/** The unit's file or folder: at a commit without it, the unit passes. */
 	path?: string;
 	kind: "affected" | "full";
@@ -167,9 +169,9 @@ export function updateReds<T>(commonDir: string, fn: (file: RedFile) => T): Prom
 	});
 }
 
-/** Whether a failure of `key` with these signature lines is entirely open reds of the target (someone else's). */
-export function knownRed(file: RedFile, keys: readonly string[], lines: readonly string[]): boolean {
-	const own = file.open.filter((red) => keys.includes(red.key));
+/** Whether a failure of a command of `templates` with these signature lines is entirely open reds of the target (someone else's). */
+export function knownRed(file: RedFile, templates: readonly string[], lines: readonly string[]): boolean {
+	const own = file.open.filter((red) => templates.includes(red.template));
 	if (!own.length) return false;
 	const known = new Set(own.flatMap((red) => red.signature));
 	// A red of a command that fails without saying why has no signature: it covers whatever it prints.

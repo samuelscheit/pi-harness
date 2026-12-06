@@ -69,7 +69,7 @@ export async function testChanged(options: { cwd: string; dryRun?: boolean; sign
 		const started = Date.now();
 		const run = await runShell(withEnv(config, command, "test_changed"), { cwd: top, signal: options.signal, timeoutMs: config.timeoutMinutes * 60_000 });
 		const ok = run.exitCode === 0;
-		const known = !ok && knownRed(readReds(commonDir), units.map((unit) => unit.key), signature(run.output));
+		const known = !ok && knownRed(readReds(commonDir), units.map((unit) => unit.template), signature(run.output));
 		result.results.push({ command, ok, exitCode: run.exitCode, timedOut: run.timedOut, ms: Date.now() - started, knownRed: known, ...(ok ? {} : { tail: tail(run.output) }) });
 	}
 	return result;

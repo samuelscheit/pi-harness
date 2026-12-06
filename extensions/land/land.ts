@@ -22,11 +22,10 @@
 // landing never runs, or restarts for, landing code of the repository it lands.
 
 import { randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, renameSync, rmSync } from "node:fs";
-import { join } from "node:path";
 import { CONFIG_PATH, configAt, type LandConfig, loadConfig } from "./config.ts";
-import { changedPaths, checkedOutAt, checkout, git, holdGitLock, isAncestor, lines, operationInProgress, out, revParse, withLock } from "./git.ts";
+import { changedPaths, checkout, git, isAncestor, lines, operationInProgress, out, revParse } from "./git.ts";
 import { appendLanding, appendOutcome, type Landing, readReds } from "./ledger.ts";
+import { type Move, moveBranch } from "./move.ts";
 
 export interface Identity {
 	thread?: string;
@@ -48,77 +47,7 @@ export type LandResult =
 	| { status: "nothing"; reason: string }
 	| { status: "refused"; reason: string };
 
-type Move = { status: "moved"; note?: string } | { status: "raced" } | { status: "refused"; reason: string };
-
 const firstLines = (text: string, count = 20) => text.trim().split("\n").slice(0, count).join("\n");
-
-/**
- * The files of the checkout at `at` that are ignored (so `read-tree -u` would overwrite them without
- * asking) where the move adds a tracked file: moved aside to `<path>.land-backup-<time>`.
- */
-async function backUpIgnored(at: string, from: string, to: string): Promise<{ moved: [string, string][]; restore(): void }> {
-	const added = lines(await out(at, ["diff", "--name-only", "--no-renames", "--diff-filter=A", from, to]));
-	const moved: [string, string][] = [];
-	if (added.length) {
-		const ignored = lines((await git(at, ["ls-files", "--others", "--ignored", "--exclude-standard", "--", ...added], { check: false })).stdout);
-		const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-		for (const path of ignored) {
-			const backup = `${path}.land-backup-${stamp}`;
-			renameSync(join(at, path), join(at, backup));
-			moved.push([path, backup]);
-		}
-	}
-	return {
-		moved,
-		restore: () => {
-			for (const [path, backup] of moved) renameSync(join(at, backup), join(at, path));
-		},
-	};
-}
-
-/**
- * Move `refs/heads/<branch>` from `from` to `to` (a descendant), the checkout that has it checked out
- * along, under the repository's land lock. That checkout's `index.lock` is held throughout, as git
- * holds it: its files and a copy of its index follow first, then the ref is swapped, then the copy
- * becomes its index. A checkout that cannot follow (an uncommitted change the move would overwrite)
- * refuses the move before anything changed; a lost swap puts its files back.
- */
-export async function moveBranch(cwd: string, commonDir: string, branch: string, from: string, to: string, message: string): Promise<Move> {
-	return withLock(join(commonDir, "land.lock"), async () => {
-		if ((await revParse(cwd, `refs/heads/${branch}`)) !== from) return { status: "raced" } as const;
-		const at = await checkedOutAt(cwd, commonDir, branch);
-		if (at?.rebasing) return { status: "refused", reason: `${at.path} is in the middle of rebasing ${branch}: whoever runs it finishes or aborts it; then land again` } as const;
-		const swap = async () => (await git(cwd, ["update-ref", "-m", message, `refs/heads/${branch}`, to, from], { check: false })).code === 0;
-		if (!at) return (await swap()) ? ({ status: "moved" } as const) : ({ status: "raced" } as const);
-		const releaseIndex = await holdGitLock(join(at.gitDir, "index.lock"));
-		if (!releaseIndex) return { status: "refused", reason: `another git process holds the index of ${at.path} (${branch}'s checkout) for more than 10 s; land again` } as const;
-		const scratch = join(at.gitDir, `index.land-${process.pid}-${randomUUID()}`);
-		try {
-			if (existsSync(join(at.gitDir, "index"))) copyFileSync(join(at.gitDir, "index"), scratch);
-			const env = { GIT_INDEX_FILE: scratch };
-			const backups = await backUpIgnored(at.path, from, to);
-			const follow = await git(at.path, ["read-tree", "-m", "-u", from, to], { env, check: false });
-			if (follow.code !== 0) {
-				backups.restore();
-				return {
-					status: "refused",
-					reason: `${at.path} has ${branch} checked out with uncommitted changes to files this landing changes, so it cannot follow: ${firstLines(follow.stderr || follow.stdout, 8)}. Whoever owns those changes commits or moves them; then land again.`,
-				} as const;
-			}
-			if (!(await swap())) {
-				await git(at.path, ["read-tree", "-m", "-u", to, from], { env, check: false });
-				backups.restore();
-				return { status: "raced" } as const;
-			}
-			renameSync(scratch, join(at.gitDir, "index"));
-			const note = backups.moved.length ? `ignored files in ${at.path} where the landing adds tracked ones were moved aside: ${backups.moved.map(([path, backup]) => `${path} → ${backup}`).join(", ")}` : undefined;
-			return { status: "moved", ...(note ? { note } : {}) } as const;
-		} finally {
-			rmSync(scratch, { force: true });
-			releaseIndex();
-		}
-	});
-}
 
 /**
  * The target's configuration, committed at the target. The target is the one the worktree's
@@ -155,7 +84,17 @@ type Integrated = { status: "ok"; tip: string } | Extract<LandResult, { status: 
 /** HEAD brought onto `base`: unchanged (it contains base), rebased, or merged (it has merge commits). */
 async function integrate(top: string, gitDir: string, base: string, target: string, branch: string | null): Promise<Integrated> {
 	const head = (await revParse(top, "HEAD"))!;
-	if (await isAncestor(top, base, head)) return { status: "ok", tip: head };
+	if (await isAncestor(top, base, head)) {
+		// A branch that merged the target: fast-forwarding would put the branch's own line on the
+		// target's first parents, dropping the target's newer landings off it (and the verifier's
+		// first-parent bisection would blame the branch for them). A merge commit, the target first.
+		const own = lines(await out(top, ["rev-list", "--first-parent", head, `^${base}`]));
+		const oldest = own.at(-1);
+		if (!oldest || (await revParse(top, `${oldest}^1`)) === base) return { status: "ok", tip: head };
+		const commit = await out(top, ["commit-tree", `${head}^{tree}`, "-p", base, "-p", head, "-m", `Merge ${branch ?? head.slice(0, 10)} into ${target}`]);
+		await git(top, ["merge", "--ff-only", "--quiet", commit]);
+		return { status: "ok", tip: commit };
+	}
 	const merges = lines(await out(top, ["rev-list", "--merges", `${base}..${head}`]));
 	if (merges.length) {
 		const merged = await git(top, ["merge-tree", "--write-tree", "--name-only", "--no-messages", base, head], { check: false });

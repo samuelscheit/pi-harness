@@ -25,7 +25,9 @@ describe("affected commands", () => {
 		JSON.stringify({
 			rules: [
 				{ match: ["rust/crates/{crate}/**"], run: ["cargo test -p {crate}"] },
-				{ match: ["site/**"], exclude: ["site/**/*.md"], run: ["cd site && bun test {files}"] },
+				{ match: ["site/**"], exclude: ["site/**/*.md"], items: true, run: ["cd site && bun test {files}"] },
+				{ match: ["pkg/**"], run: ["scripts/test-affected.sh --files {files}"] },
+				{ match: ["tools/{tool}/**"], run: ["cd tools/{tool} && bun test"] },
 				{ match: ["**/*.{lean,olean}", "lake*"], run: "lake build" },
 				{ match: ["docs/?.txt"], run: "check-docs" },
 				{ match: ["src/Law/**/*.lf"], run: "kernel test {dirs}" },
@@ -49,10 +51,25 @@ describe("affected commands", () => {
 		const { commands, unmatched, planned } = await affected(["site/a.test.ts", "site/it's.ts", "site/README.md"]);
 		assert.deepEqual(commands, [`cd site && bun test 'site/a.test.ts' 'site/it'\\''s.ts'`]);
 		assert.deepEqual(unmatched, ["site/README.md"]);
+		const template = "cd site && bun test {files}";
 		assert.deepEqual(planned[0]!.units, [
-			{ key: "cd site && bun test {files} @ site/a.test.ts", command: "cd site && bun test 'site/a.test.ts'", path: "site/a.test.ts" },
-			{ key: "cd site && bun test {files} @ site/it's.ts", command: `cd site && bun test 'site/it'\\''s.ts'`, path: "site/it's.ts" },
+			{ key: `${template} @ site/a.test.ts`, command: "cd site && bun test 'site/a.test.ts'", template, path: "site/a.test.ts" },
+			{ key: `${template} @ site/it's.ts`, command: `cd site && bun test 'site/it'\\''s.ts'`, template, path: "site/it's.ts" },
 		]);
+	});
+
+	test("without `items` a rule's command is one unit keyed by its template", async () => {
+		const { planned } = await affected(["pkg/a/x.rs", "pkg/b/y.rs"]);
+		assert.deepEqual(planned[0]!.units, [{ key: "scripts/test-affected.sh --files {files}", command: "scripts/test-affected.sh --files 'pkg/a/x.rs' 'pkg/b/y.rs'", template: "scripts/test-affected.sh --files {files}" }]);
+	});
+
+	test("a capture's folder that no longer exists skips its commands; one that exists is the unit's path", async () => {
+		const checkout = { top: "/", exists: (path: string) => path !== "tools/gone" };
+		const { planned } = await affected(["tools/gone/package.json", "tools/here/src/x.ts"], checkout);
+		assert.deepEqual(
+			planned.map((p) => [p.command, p.units[0]!.path]),
+			[["cd tools/here && bun test", "tools/here"]],
+		);
 	});
 
 	test("* stays in one segment, ? is one character, globs are anchored at the root", async () => {
@@ -92,7 +109,7 @@ describe("affected commands", () => {
 			"rust/other/Cargo.toml": '[package]\nname = "other"\nversion = "0.1.0"\nedition = "2021"\n',
 			...Object.fromEntries(["base", "mid", "top", "other"].map((c) => [`rust/${c}/src/lib.rs`, ""])),
 		});
-		const cargo = parseConfig(JSON.stringify({ rules: [{ match: ["rust/**"], cargo: "rust", run: "cd rust && cargo test {crates}" }] }));
+		const cargo = parseConfig(JSON.stringify({ rules: [{ match: ["rust/**"], cargo: "rust", items: true, run: "cd rust && cargo test {crates}" }] }));
 		const result = await affectedCommands(cargo, ["rust/base/src/lib.rs"], { top: f.main, exists: () => true });
 		assert.deepEqual(
 			result.planned.map((p) => [p.command, p.units.map((u) => u.command)]),
@@ -392,7 +409,7 @@ describe("test_changed", () => {
 		const f = setup({ env: { GREETING: "hi there" }, rules: [{ match: ["a/**"], run: ["test \"$GREETING\" = 'hi there'", "false"] }] });
 		const wt = f.worktree("feature");
 		write(wt, { "a/x": "1" });
-		writeFileSync(redPath(common(f)), JSON.stringify({ open: [{ key: "false", command: "false", signature: [], dispatch: { state: "sent", attempts: 0, nextAt: 0 } }], closed: [] }));
+		writeFileSync(redPath(common(f)), JSON.stringify({ open: [{ key: "false", command: "false", template: "false", signature: [], dispatch: { state: "sent", attempts: 0, nextAt: 0 } }], closed: [] }));
 		const result = await testChanged({ cwd: wt });
 		assert.deepEqual(
 			result.results.map((r) => [r.ok, r.knownRed]),
