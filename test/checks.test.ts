@@ -1,8 +1,9 @@
 // Refusal of a publish that runs even when a check before it failed (extensions/bash/checks.ts).
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { describe, test } from "node:test";
-import { isCheck, isFileChange, ungatedPublishes, ungatedRefusal } from "../extensions/bash/checks.ts";
+import { isCheck, isFileChange, ungatedPublishes, ungatedRefusal, ungatedRewrite } from "../extensions/bash/checks.ts";
 
 const INCIDENT = "cd repo && (npm run test:unit 2>&1 | grep -E 'pass|fail'); (npm run lint 2>&1 | tail -5); git commit -m 'fix: x' --only a.ts; gh pr merge 12 --squash";
 
@@ -45,6 +46,45 @@ const EDIT = "tool edit - <<'EOF'\na.ts\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>
 const editThen = (first: string, rest: string) => `${first}\na.ts\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\nEOF\n${rest}`;
 /** How the walk names the edit: the command with its redirection. */
 const EDITED = "tool edit - <<'EOF'";
+
+describe("rewritten: `|| exit $?` after each top-level check before the last publish", () => {
+	for (const [command, rewritten] of [
+		// 33 of 39 refusals on 2026-12-06: the commit on the line after the heredoc.
+		[`${EDIT}\ngit add a.ts && git commit -m 'merge'`, `tool edit - <<'EOF' || exit $?\na.ts\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\nEOF\ngit add a.ts && git commit -m 'merge'`],
+		["cd x && tool edit --path a.ts --edits '[]'; git commit -m x", "cd x && tool edit --path a.ts --edits '[]' || exit $?; git commit -m x"],
+		// A masking pipeline runs under pipefail first.
+		["cargo clippy -- -D warnings 2>&1 | grep -E '^error' | head; git commit -m x", "( set -o pipefail; cargo clippy -- -D warnings 2>&1 | grep -E '^error' | head ) || exit $?; git commit -m x"],
+		// Two checks, a diagnostic between them and the commit.
+		["npm test\ngit status --short\nnpm run lint\ngit commit -m x && git push", "npm test || exit $?\ngit status --short\nnpm run lint || exit $?\ngit commit -m x && git push"],
+	] as const) {
+		test(JSON.stringify(command), () => {
+			const out = ungatedRewrite(command)!;
+			assert.equal(out.command, rewritten);
+			assert.equal(ungatedRefusal(out.command), undefined);
+			assert.match(out.note, /^Rewritten before it ran: `\|\| exit \$\?` after .*, so .* ran only if it succeeded/s);
+		});
+	}
+
+	test("a failed check stops the publish and keeps its exit code; a passing one runs it", () => {
+		const run = (status: number) => spawnSync("bash", ["-c", `npm() { echo test; return ${status}; }; git() { echo committed; }\n${ungatedRewrite("npm test\ngit commit -m x")!.command}`], { encoding: "utf8" });
+		const failed = run(3);
+		assert.deepEqual([failed.stdout, failed.status], ["test\n", 3]);
+		const passed = run(0);
+		assert.deepEqual([passed.stdout, passed.status], ["test\ncommitted\n", 0]);
+	});
+
+	for (const command of [
+		// The check is not a top-level statement: a subshell's pipeline or a loop.
+		"(npm test | grep ok); git commit -m x",
+		"for f in a b; do npm test $f; done; git commit -m x",
+		"bash -c 'npm test; git commit -m x'",
+		// Already gated.
+		"npm test && git commit -m x",
+		"",
+	]) {
+		test(`not rewritten: ${JSON.stringify(command)}`, () => assert.equal(ungatedRewrite(command), undefined));
+	}
+});
 
 describe("refused: a publish a failed `tool edit` or `tool write` does not stop", () => {
 	for (const [command, checks, commands] of [

@@ -23,6 +23,9 @@
 // (`tests; git commit`, checks.ts), and a commit whose message is read from a file another agent may overwrite
 // (message.ts), and killing by name (`pkill`, `killall`: kill.ts). A `tool` command fed a heredoc the shell expands (`tool edit - <<EOF` with a
 // backtick in the body) is refused too, as is a double-quoted `tool` argument with a backtick substitution (heredoc.ts).
+// Where a refused form's correction is clear (a backgrounded chain, a filtered or ungated publish,
+// `pkill`, an unquoted `tool edit -` heredoc), the command is rewritten and run instead, and its
+// result names the rewrite (rewrite.ts): refusals cost a turn each and did not teach the agents.
 //
 // Both rely on the process group: Pi runs every bash command as the leader of its own group
 // (detached spawn), and what the command starts stays in it. The tool runs each command after lines
@@ -47,27 +50,28 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBashToolDefinition, type ExtensionAPI, type ExtensionToolContext, isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_GUIDELINE, DETACH_AFTER_MS } from "../background/index.ts";
-import { sessionJobs, setProcessGroupOf } from "../background/jobs.ts";
+import { type SessionJobs, sessionJobs, setDetachAfterOf, setProcessGroupOf } from "../background/jobs.ts";
 import { shellQuote as quote } from "../lib/process.ts";
 import { clientCommand, openBridge, TOOL_GUIDELINE, toolBinDir, withImages } from "./bridge.ts";
-import { chainRefusal } from "./chain.ts";
-import { ungatedRefusal } from "./checks.ts";
+import { chainRefusal, chainRewrite } from "./chain.ts";
+import { ungatedRefusal, ungatedRewrite } from "./checks.ts";
 import { startsSubshellJobs } from "./commands.ts";
-import { changeEnds, changeStarts, commitRefusal, dropSessionFiles, sessionFiles, toolPath } from "./commit.ts";
+import { changeEnds, changeStarts, commandChanged, commitRefusal, dropSessionFiles, namedFiles, RECORD_ENTRY, type RecordEntry, restoreFiles, sessionFiles, toolPath } from "./commit.ts";
 import { refusal, setsidCommands, systemGuideline } from "./detach.ts";
-import { gateRefusal } from "./gate.ts";
+import { gateRefusal, gateRewrite } from "./gate.ts";
 import { withGitConfig } from "./git-env.ts";
 import { withScratch } from "./scratch.ts";
 import { gitRefusal } from "./git.ts";
 import { groupRunsGit, locksText, removeStaleLocks, wasKilled, workDirs } from "./locks.ts";
 import { headRefusal } from "./head.ts";
-import { killRefusal } from "./kill.ts";
+import { killRefusal, killRewrite } from "./kill.ts";
 import { type DiskOptions, diskWarning, heavyBuildRefusal } from "./disk.ts";
 import { lockRemovalRefusal } from "./lock-removal.ts";
 import { scratchDir } from "./scratch.ts";
 import { targetDirRefusal } from "./target-dir.ts";
-import { toolHeredocRefusal, toolQuotedArgumentRefusal } from "./heredoc.ts";
+import { toolHeredocRefusal, toolHeredocRewrite, toolQuotedArgumentRefusal } from "./heredoc.ts";
 import { messageFileRefusal } from "./message.ts";
+import { rewriteCommand, rewritesText } from "./rewrite.ts";
 import { waitRefusal } from "./wait.ts";
 import { defaultPs, type Ps } from "../lib/ps.ts";
 import { adoptLeftovers, leftText, type Untracked, untrackedText } from "./leftovers.ts";
@@ -130,8 +134,38 @@ export function readGroup(file: string): number | undefined {
 /** How often processes calls left running are checked. */
 const POLL_MS = 1000;
 
+/** The process groups of the jobs a session's calls left running or moved to the background: its own processes. */
+const ownGroups = (jobs: SessionJobs): number[] => [
+	...new Set([...jobs.leftovers.values(), ...jobs.named.values(), ...jobs.jobs.values()].flatMap((p) => (p.pgid === undefined ? [] : [p.pgid]))),
+];
+
+/** Why `command` is refused before it runs, one text per guard; empty: it runs. */
+function refusals(command: string, cwd: string, files: ReturnType<typeof sessionFiles>, vars: Readonly<Record<string, string | undefined>>, disk: DiskOptions | undefined): string[] {
+	const setsid = setsidCommands(command);
+	return [
+		setsid.length > 0 ? refusal(setsid) : undefined,
+		chainRefusal(command),
+		waitRefusal(command),
+		gitRefusal(command),
+		headRefusal(command, cwd),
+		killRefusal(command),
+		messageFileRefusal(command, vars),
+		gateRefusal(command) ?? ungatedRefusal(command),
+		toolHeredocRefusal(command),
+		toolQuotedArgumentRefusal(command),
+		commitRefusal(files, command, cwd),
+		lockRemovalRefusal(command, cwd, vars),
+		targetDirRefusal(command, cwd, vars),
+		heavyBuildRefusal(command, cwd, vars, disk),
+	].filter((r) => r !== undefined);
+}
+
+/** The `timeout` parameter as the tool reads it: when the call moves to the background, not a kill. */
+const TIMEOUT_DESCRIPTION =
+	"Seconds after which the call moves to the background (at most the background limit): it keeps running, and its result reaches you as a new message when it ends. Not a kill: stop a call with `kill -- -<process group>` when you no longer need it.";
+
 /** What the tool refuses to run, for its description. */
-const REFUSED = "Refused before they run: `setsid`, a trailing `&` after an `&&`/`||` chain (it backgrounds the whole chain: write `setup && { long > log 2>&1 & }`, or `( a && b ) > log 2>&1 &` for all of it), a foreground wait (`gh run watch`, `gh pr checks --watch`, `sleep` of 10 s or more outside a background job; per iteration in a loop; a loop calling `gh` with a sleep under 60 s per iteration, also in a background job: it exhausts the shared GitHub API rate limit, use one `gh run watch <id> --exit-status > log 2>&1 &`), watching a running process in the foreground (a `kill -0`/`ps`/`pgrep`/`pidof` loop with `sleep`, `tail -f`, `watch`: start it as a background job with its output in a file), waiting for a file another process writes in a loop that sleeps (`until grep -q DONE log`, `until [ -s out ]`, `until test -f done.flag`: wait on the producer; service probes such as `until curl …` run), `git stash` (except `list`/`show`), `git reset --hard`, `git clean` (except `-n`), whole-tree discards (`git checkout -- .`, `git restore .`), a `git push <remote> <branch>` while HEAD is detached or on another branch (it pushes the old branch, not your commit; push `HEAD:<branch>`), a `git commit` on a detached HEAD (unless `PI_DETACHED_COMMIT=1`), kill by name (`pkill`, `killall`: they hit other agents' processes; use `kill <pid>`), a `git commit` of changes your edit and write tools did not make, a commit or tag message read from a file (`-F <file>`; use `-F -` with a heredoc), a commit or push gated (`&&`, `||`, `if`, `set -e`) on a pipeline ending in a filter (`tests | grep … && git commit`) without `set -o pipefail`, a commit, push, PR or publish that runs even when a test, lint, build or `tool edit`/`tool write` before it fails (`tests; git commit`, `tool edit - <<'EOF' … EOF` then `git commit` on the next line: gate it with `<<'EOF' && git commit`), and a `tool` command fed a heredoc with an unquoted delimiter whose body the shell expands (use `<<'EOF'`), or a `tool` command with a double-quoted argument holding a backtick (the shell runs it and drops text: use single quotes, or `--<arg> -` with a quoted heredoc), `rm` of a git `*.lock` a process holds or that changed in the last 60 s (it breaks the git writing it), a cargo target dir (`CARGO_TARGET_DIR`, `--target-dir`) inside another git worktree (artifacts of both collide; use one per worktree, seeded with `cp -c -R`), and heavy builds (`cargo build`/`test`/`check`/`clippy`, `xcodebuild`, `cmake --build`) while the disk has less than `PI_MIN_FREE_GB` (20) GB free.";
+const REFUSED = "Rewritten and run, with a note in the result: a trailing `&` after an `&&` chain (only its last command goes to the background: `setup && { long & }`), a publish gated on a pipeline ending in a filter (the pipeline runs with `pipefail`), a publish after a check that does not gate it (`check || exit $?`), `pkill` by name (limited to your own process groups), and the SEARCH/REPLACE lines of an unquoted `tool edit -` heredoc (escaped; path lines still expand). A `timeout` moves the call to the background instead of killing it. Refused before they run: `setsid`, the forms above where the correction is not clear (two backgrounded chains that `cd`, a `bash -c` script), a foreground wait (`gh run watch`, `gh pr checks --watch`, `sleep` of 10 s or more outside a background job; per iteration in a loop; a loop calling `gh` with a sleep under 60 s per iteration, also in a background job: it exhausts the shared GitHub API rate limit, use one `gh run watch <id> --exit-status > log 2>&1 &`), watching a running process in the foreground (a `kill -0`/`ps`/`pgrep`/`pidof` loop with `sleep`, `tail -f`, `watch`: start it as a background job with its output in a file), waiting for a file another process writes in a loop that sleeps (`until grep -q DONE log`, `until [ -s out ]`, `until test -f done.flag`: wait on the producer; service probes such as `until curl …` run), `git stash` (except `list`/`show`), `git reset --hard`, `git clean` (except `-n`), whole-tree discards (`git checkout -- .`, `git restore .`), a `git push <remote> <branch>` while HEAD is detached or on another branch (it pushes the old branch, not your commit; push `HEAD:<branch>`), a `git commit` on a detached HEAD (unless `PI_DETACHED_COMMIT=1`), `killall` (it hits other agents' processes; use `kill <pid>` or `pkill -P <pid>`), a `git commit` of changes your edit and write tools (or a bash command naming the file) did not make, a commit or tag message read from a file outside `$PI_SCRATCH` (use `-F -` with a heredoc), and a `tool` command fed a heredoc with an unquoted delimiter whose body the shell expands where it is not a `tool edit -` path line (use `<<'EOF'`), or a `tool` command with a double-quoted argument holding a backtick (the shell runs it and drops text: use single quotes, or `--<arg> -` with a quoted heredoc), `rm` of a git `*.lock` a process holds or that changed in the last 60 s (it breaks the git writing it), a cargo target dir (`CARGO_TARGET_DIR`, `--target-dir`) inside another git worktree (artifacts of both collide; use one per worktree, seeded with `cp -c -R`), and heavy builds (`cargo build`/`test`/`check`/`clippy`, `xcodebuild`, `cmake --build`) while the disk has less than `PI_MIN_FREE_GB` (20) GB free.";
 /** How to work beside other agents, for the tool's guidelines. */
 const SHARED_CHECKOUT_GUIDELINE =
 	"Other agents may work in the same checkout or worktrees of the same repository, so `git stash` (except `list`/`show`), `git reset --hard`, `git clean` (except `-n`) and whole-tree discards (`git checkout -- .`, `git restore .`) are refused: for a clean state use `git worktree add /tmp/<name> HEAD`, and restore or commit only your own paths. A `git commit` that would take changes your edit and write tools did not make is refused with the paths; after `git diff` shows they are yours, run it as `PI_COMMIT_CHECKED=1 git commit …`. Pass a commit message on stdin from a quoted heredoc in the same command (`git commit --only <paths> -F - <<'EOF'`), never through a message file: parallel agents overwrite each other's files in /tmp. For the same reason scratch work goes in a directory of your own, never a fixed name in /tmp: such a name is often taken (2026-11-16: `mkdir -p /tmp/mm` met another agent's binary, the commands after `;` ran in /tmp itself, and `wc -c *` hung on its FIFOs until the timeout). `$PI_SCRATCH` is this session's: the same path in every command, so logs and builds of long runs go there (`cmd > \"$PI_SCRATCH/gate.log\" 2>&1`); `D=$(mktemp -d) && cd \"$D\" && …` suits a probe within one command, since `$D` is gone in the next. Never find a directory again by listing the temp dir, and never delete one you did not create (2026-11-27: `ls -td $TMPDIR/tmp.* | head -1` returned another agent's directory, which was then deleted under its 8-minute gate run). Join a `cd` to the commands that depend on it with `&&`.";
@@ -160,9 +194,22 @@ export default function bash(pi: ExtensionAPI, options: BashOptions = {}) {
 	const binDir = toolBinDir();
 
 	setProcessGroupOf("bash", (sessionId, callId) => readGroup(groupFile(sessionId, callId)));
+	// A model's `timeout` moves its call to the background then instead of killing it (2026-12-06:
+	// 105 calls in 48 hours were killed at a `timeout` of 30–120 s, mostly `git grep` and builds in a
+	// checkout of a million files, and run again; the agent rarely meant a hang).
+	setDetachAfterOf("bash", (input) => (typeof input.timeout === "number" && input.timeout > 0 && Number.isFinite(input.timeout) ? input.timeout * 1000 : undefined));
 
-	// The session's edits and writes, for the commit check (commit.ts).
+	// Rewrites made to a call's command before it ran, by call id: its result names them (rewrite.ts).
+	const rewrites = new Map<string, string[]>();
+
+	// The session's edits and writes, for the commit check (commit.ts): kept in the session too, so a
+	// new process for it (a restart) reads them back.
 	const FILE_TOOLS = new Set(["edit", "write"]);
+	pi.on("session_start", (_event, ctx) => {
+		const files = sessionFiles(ctx.sessionManager.getSessionId());
+		files.sink = (path, record) => pi.appendEntry(RECORD_ENTRY, { path, ...record } satisfies RecordEntry);
+		restoreFiles(files, ctx.sessionManager.getBranch());
+	});
 	pi.on("tool_call", (event, ctx) => {
 		const path = FILE_TOOLS.has(event.toolName) ? (event.input as { path?: unknown }).path : undefined;
 		if (typeof path === "string") changeStarts(sessionFiles(ctx.sessionManager.getSessionId()), event.toolCallId, toolPath(path, ctx.cwd));
@@ -171,34 +218,24 @@ export default function bash(pi: ExtensionAPI, options: BashOptions = {}) {
 		if (FILE_TOOLS.has(event.toolName)) changeEnds(sessionFiles(ctx.sessionManager.getSessionId()), event.toolCallId, event.isError);
 	});
 
-	// A command using `setsid`, waiting idly in the foreground (wait.ts), discarding uncommitted work (git.ts), committing changes that are
-	// not the session's (commit.ts), reading its message from a file (message.ts) or publishing on a
-	// filter's status (gate.ts) or despite a failed check (checks.ts), or feeding a tool an expanded heredoc (heredoc.ts) is refused here;
-	// Pi then runs no later handler.
+	// A command whose refused form has a clear correction is rewritten first (rewrite.ts: a backgrounded
+	// chain, an unquoted `tool edit -` heredoc, a publish gated on a filter or after an ungated check,
+	// `pkill` by name); the call runs the result, which handlers loaded after this one see too. A
+	// command using `setsid`, waiting idly in the foreground (wait.ts), discarding uncommitted work
+	// (git.ts), committing changes that are not the session's (commit.ts), reading its message from a
+	// shared file (message.ts), or still refused after the rewrites, is refused here; Pi then runs no
+	// later handler.
 	pi.on("tool_call", (event, ctx) => {
 		if (!isToolCallEventType("bash", event)) return;
-		const { command } = event.input;
-		const setsid = setsidCommands(command);
 		const id = ctx.sessionManager.getSessionId();
+		const { command, notes } = rewriteCommand(event.input.command, [chainRewrite, toolHeredocRewrite, gateRewrite, ungatedRewrite, (source) => killRewrite(source, ownGroups(sessionJobs(id)))]);
 		// The variables a command's paths may use, as its shell has them.
 		const vars = { ...process.env, PI_SCRATCH: scratchDir(id) };
-		const reasons = [
-			setsid.length > 0 ? refusal(setsid) : undefined,
-			chainRefusal(command),
-			waitRefusal(command),
-			gitRefusal(command),
-			headRefusal(command, ctx.cwd),
-			killRefusal(command),
-			messageFileRefusal(command),
-			gateRefusal(command) ?? ungatedRefusal(command),
-			toolHeredocRefusal(command),
-			toolQuotedArgumentRefusal(command),
-			commitRefusal(sessionFiles(id), command, ctx.cwd),
-			lockRemovalRefusal(command, ctx.cwd, vars),
-			targetDirRefusal(command, ctx.cwd, vars),
-			heavyBuildRefusal(command, ctx.cwd, vars, options.disk),
-		].filter((r) => r !== undefined);
+		const reasons = refusals(command, ctx.cwd, sessionFiles(id), vars, options.disk);
 		if (reasons.length > 0) return { block: true, reason: reasons.join("\n\n") };
+		if (notes.length === 0) return;
+		event.input.command = command;
+		rewrites.set(event.toolCallId, notes);
 	});
 
 	// A reload keeps the session and its processes. Otherwise the session ends here (its jobs and
@@ -224,7 +261,7 @@ export default function bash(pi: ExtensionAPI, options: BashOptions = {}) {
 		const recorded = shellJobs !== undefined && !startsSubshellJobs(command);
 		const isJob = (pid: number, line: string) => !recorded || shellJobs.has(pid) || clientCommand(line) !== undefined;
 		const none = { left: [], untracked: [] as Untracked[] };
-		const adopted = pgid === undefined ? none : await adoptLeftovers(sessionJobs(sessionId), pgid, { startedBy: command, callId }, ps, pollMs, isJob).catch(() => none);
+		const adopted = pgid === undefined ? none : await adoptLeftovers(sessionJobs(sessionId), pgid, { startedBy: command, callId }, ps, pollMs, isJob, shellJobs).catch(() => none);
 		return { pgid, ...adopted };
 	};
 
@@ -233,6 +270,7 @@ export default function bash(pi: ExtensionAPI, options: BashOptions = {}) {
 		// `tool <name>` is the model calling a tool: it reaches every tool the model can call, `model-only` ones (workflow, note_improvement) included.
 		actsForModel: true,
 		description: `${builtin.description} ${REFUSED}`,
+		parameters: { ...builtin.parameters, properties: { ...builtin.parameters.properties, timeout: { ...builtin.parameters.properties.timeout, description: TIMEOUT_DESCRIPTION } } },
 		promptGuidelines: [
 			...(builtin.promptGuidelines ?? []),
 			systemGuideline(),
@@ -247,6 +285,15 @@ export default function bash(pi: ExtensionAPI, options: BashOptions = {}) {
 			const { command } = params;
 			mkdirSync(sessionDir(sessionId), { recursive: true });
 			const startedAt = Date.now();
+			const rewritten = rewrites.get(callId) ?? [];
+			rewrites.delete(callId);
+			// The model's `timeout` moves the call to the background (setDetachAfterOf above); a call a
+			// tool makes (`tool bash` in a workflow: an id `<parent>/<n>`) does not move, so it is killed then.
+			const nested = callId.includes("/");
+			const { timeout: _moves, ...run } = params;
+			const killAfter = nested ? params.timeout : undefined;
+			// The files the command names, to record its own changes to them (commit.ts).
+			const named = namedFiles(command, ctx.cwd, { ...process.env, PI_SCRATCH: scratchDir(sessionId) }, sessionFiles(sessionId));
 			const bridge = await openBridge(ctx as ExtensionToolContext, signal, binDir, sessionJobs(sessionId), pollMs);
 			// Whether git ran in the call's group when it was killed (locks.ts): this timer and abort
 			// listener, made before the built-in tool's, run right before its kill.
@@ -256,10 +303,10 @@ export default function bash(pi: ExtensionAPI, options: BashOptions = {}) {
 				if (pgid !== undefined && groupRunsGit(pgid)) killedGit = pgid;
 			};
 			signal?.addEventListener("abort", beforeKill, { once: true });
-			const deadline = typeof params.timeout === "number" && params.timeout > 0 && Number.isFinite(params.timeout) ? setTimeout(beforeKill, params.timeout * 1000) : undefined;
+			const deadline = typeof killAfter === "number" && killAfter > 0 && Number.isFinite(killAfter) ? setTimeout(beforeKill, killAfter * 1000) : undefined;
 			let outcome: { result: Awaited<ReturnType<typeof builtin.execute>> } | { error: unknown };
 			try {
-				outcome = { result: await builtin.execute(callId, { ...params, command: bridge.line + recordLine(groupFile(sessionId, callId)) + command }, signal, onUpdate, ctx) };
+				outcome = { result: await builtin.execute(callId, { ...run, ...(killAfter === undefined ? {} : { timeout: killAfter }), command: bridge.line + recordLine(groupFile(sessionId, callId)) + command }, signal, onUpdate, ctx) };
 			} catch (error) {
 				outcome = { error };
 			} finally {
@@ -274,7 +321,14 @@ export default function bash(pi: ExtensionAPI, options: BashOptions = {}) {
 			});
 			const locks = killedGit !== undefined && "error" in outcome && wasKilled(outcome.error, signal) ? await removeStaleLocks(workDirs(command, ctx.cwd), startedAt, { ignoreGroup: killedGit }).catch(() => []) : [];
 			const disk = diskWarning(workDirs(command, ctx.cwd), options.disk);
-			const notes = [...(left.length ? [leftText(left)] : []), ...(untracked.length ? [untrackedText(untracked)] : []), ...(locks.length ? [locksText(locks)] : []), ...(disk ? [disk] : [])];
+			commandChanged(sessionFiles(sessionId), named);
+			const notes = [
+				...(rewritten.length ? [rewritesText(rewritten)] : []),
+				...(left.length ? [leftText(left)] : []),
+				...(untracked.length ? [untrackedText(untracked)] : []),
+				...(locks.length ? [locksText(locks)] : []),
+				...(disk ? [disk] : []),
+			];
 			const note = notes.length ? notes.join("\n\n") : undefined;
 			if ("error" in outcome) {
 				if (!note) throw outcome.error;

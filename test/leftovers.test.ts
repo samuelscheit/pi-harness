@@ -46,6 +46,22 @@ describe("reading ps", () => {
 		assert.deepEqual(treeOf(rows, 99), [99], "an unknown pid is itself");
 	});
 
+	test("a shell job that moved to a group of its own (GNU timeout) is adopted with that group; one that joined another group, or a pid that is no job, is not", async () => {
+		// 301: `timeout` (a job, its own group 301); 302: its child; 401: a job that joined group 400; 501: not a job, own group.
+		const table = ["  301     1   301 S", "  302   301   301 S", "  401     1   400 S", "  400     1   400 S", "  501     1   501 S"].join("\n");
+		const commands = new Map([[301, "timeout 600 pytest"], [302, "pytest"], [400, "other"], [401, "joined"], [501, "stranger"]]);
+		const ps: Ps = async (args) => (args === TABLE_ARGS ? table : [...commands].filter(([pid]) => args[3]!.split(",").includes(String(pid))).map(([pid, c]) => `${pid} ${c}`).join("\n"));
+		const jobs = sessionJobs(`moved-${process.pid}`);
+		try {
+			const adopted = await adoptLeftovers(jobs, 100, { startedBy: "{ timeout 600 pytest > log & }", callId: "c1" }, ps, 60_000, () => true, new Set([301, 401, 999]));
+			assert.deepEqual(adopted.left.map((l) => [l.pid, l.pgid, l.command, l.callId]), [[301, 301, "timeout 600 pytest", "c1"]]);
+			assert.deepEqual(adopted.untracked, []);
+			assert.deepEqual(await adoptLeftovers(jobs, 100, { startedBy: "again" }, ps, 60_000, () => true, new Set([301])), { left: [], untracked: [] }, "adopted once");
+		} finally {
+			clearInterval(jobs.poll);
+		}
+	});
+
 	test("command lines are asked for only for the untracked roots", async () => {
 		const asked: (readonly string[])[] = [];
 		const ps: Ps = async (args) => {

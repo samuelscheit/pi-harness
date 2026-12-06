@@ -1,33 +1,88 @@
 // Refusal of a `tool` command fed a heredoc the shell expands (extensions/bash/heredoc.ts).
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { describe, test } from "node:test";
-import { expandedToolInputs, quotedToolSubstitutions, toolHeredocRefusal, toolQuotedArgumentRefusal } from "../extensions/bash/heredoc.ts";
+import { expandedToolInputs, quotedToolSubstitutions, toolHeredocRefusal, toolHeredocRewrite, toolQuotedArgumentRefusal } from "../extensions/bash/heredoc.ts";
 
 const BLOCK = "<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE";
 const INCIDENT = `V=Zpo/Fiktion.lean\ntool edit - <<EOF && lake build\n$V\n<<<<<<< SEARCH\n/-- see \`zpo.p130e_1_fiktion\` -/\n=======\n/-- see \`zpo.p130e_1\` -/\n>>>>>>> REPLACE\nEOF\n`;
 
-describe("refused: a tool reads an unquoted heredoc with expansions", () => {
+describe("refused: a tool reads an unquoted heredoc with expansions (of `tool edit -`: in its block lines)", () => {
 	for (const [command, expansions] of [
-		[INCIDENT, ["$V", "`zpo.p130e_1_fiktion`", "`zpo.p130e_1`"]],
-		[`tool edit - <<EOF\na.ts\n${BLOCK}\nconst s = \`\${x}\`\nEOF`, ["`${x}`"]],
-		["tool edit - <<EOF\n$(pwd)/a.ts\nEOF", ["$(pwd)"]],
-		["tool edit - <<EOF\n${DIR}/a.ts\nEOF", ["${DIR}"]],
-		["tool edit - <<EOF\nx = $((1 + 2))\nEOF", ["$((1 + 2))"]],
-		["tool edit - <<EOF\n$1\nEOF", ["$1"]],
-		// `<<-` strips tabs; the body is expanded all the same.
-		["tool edit - <<-EOF\n\ta.ts `x`\n\tEOF", ["`x`"]],
-		// Other tools that read stdin, and wrappers.
+		// The path line's `$V` is meant; the backtick spans in the blocks are not.
+		[INCIDENT, ["`zpo.p130e_1_fiktion`", "`zpo.p130e_1`"]],
+		[`tool edit - <<EOF\na.ts\n${BLOCK.replace("new", "const s = `${x}`")}\nEOF`, ["`${x}`"]],
+		[`tool edit - <<EOF\na.ts\n${BLOCK.replace("old", "x = $((1 + 2)) $1 ${DIR}")}\nEOF`, ["$((1 + 2))", "$1", "${DIR}"]],
+		// `<<-` strips tabs before the markers too; the body is expanded all the same.
+		["tool edit - <<-EOF\n\ta.ts\n\t<<<<<<< SEARCH\n\t`x`\n\t=======\n\ty\n\t>>>>>>> REPLACE\n\tEOF", ["`x`"]],
+		// A block without its end runs to the end of the body.
+		["tool edit - <<EOF\na.ts\n<<<<<<< SEARCH\n$X\nEOF", ["$X"]],
+		// Other tools that read stdin, and wrappers: every expansion counts.
 		["tool workflow --args - <<EOF\n{\"code\": \"return \\`$HOME\\`\"}\nEOF", ["$HOME"]],
-		["timeout 60 tool edit - <<EOF\n$X\nEOF", ["$X"]],
-		["tool edit - 0<<EOF\n$X\nEOF", ["$X"]],
-		// Piped into the tool.
+		[`timeout 60 tool edit - <<EOF\n$X\n${BLOCK.replace("old", "$Y")}\nEOF`, ["$Y"]],
+		[`tool edit - 0<<EOF\na.ts\n${BLOCK.replace("new", "$X")}\nEOF`, ["$X"]],
+		// Piped into the tool: not read as blocks by the shell's command, so every expansion.
 		["cat <<EOF | tool edit -\n$X\nEOF", ["$X"]],
 		// One of several heredocs, in a chain after other heredocs.
-		["cat > notes <<EOF\n$keep\nEOF\ntool edit - <<'A' && tool edit - <<B\n$quoted\nA\n`run`\nB", ["`run`"]],
-		["if true; then tool edit - <<EOF\n$X\nEOF\nfi", ["$X"]],
+		[`cat > notes <<EOF\n$keep\nEOF\ntool edit - <<'A' && tool edit - <<B\n$quoted\nA\na.ts\n${BLOCK.replace("old", "`run`")}\nB`, ["`run`"]],
+		[`if true; then tool edit - <<EOF\n$X\n${BLOCK.replace("old", "$Z")}\nEOF\nfi`, ["$Z"]],
 	] as const) {
 		test(JSON.stringify(command), () => assert.deepEqual(expandedToolInputs(command).flatMap((f) => f.expansions), expansions));
+	}
+});
+
+describe("allowed: expansions on the path lines of `tool edit -` (2026-12-06: all 20 refusals were `$F`-style paths)", () => {
+	for (const command of [
+		`F=a.ts && tool edit - <<EOF\n$F\n${BLOCK}\nEOF`,
+		`tool edit - <<EOF\n$(pwd)/a.ts\n${BLOCK}\n\${DIR}/b.ts\n${BLOCK}\nEOF`,
+		"tool edit - <<EOF\n$1\nEOF",
+		`tool edit - <<EOF\n$R/$P1\n${BLOCK}\n$R/$P104\n${BLOCK}\nEOF`,
+		// Text after the last block is a path line to the tool (it fails there), not block content.
+		`tool edit - <<EOF\na.ts\n${BLOCK}\n$X\nEOF`,
+	]) {
+		test(JSON.stringify(command), () => {
+			assert.equal(toolHeredocRefusal(command), undefined);
+			assert.equal(toolHeredocRewrite(command), undefined, "nothing to rewrite");
+		});
+	}
+});
+
+describe("rewritten: block lines of an unquoted `tool edit -` heredoc are escaped, path lines still expand", () => {
+	const run = (command: string) => execFileSync("bash", ["-c", command.replace(/\btool edit -/g, "cat").replace("lake build", ":")], { encoding: "utf8" });
+	for (const [command, body] of [
+		[INCIDENT, "Zpo/Fiktion.lean\n<<<<<<< SEARCH\n/-- see `zpo.p130e_1_fiktion` -/\n=======\n/-- see `zpo.p130e_1` -/\n>>>>>>> REPLACE\n"],
+		// Every expansion and the shell's escape character reach the tool as written.
+		[`F=a.ts; tool edit - <<EOF\n$F\n<<<<<<< SEARCH\nlet s = \`\${x}\` + $(y) + $((1+2)) + $HOME\n=======\nprint("\\n")\n>>>>>>> REPLACE\nEOF\n`, 'a.ts\n<<<<<<< SEARCH\nlet s = `${x}` + $(y) + $((1+2)) + $HOME\n=======\nprint("\\n")\n>>>>>>> REPLACE\n'],
+		// Two files, `<<-` with tabs, and a heredoc in a chain.
+		[
+			`D=src; tool edit - <<-EOF && echo ok\n\t$D/a.ts\n\t<<<<<<< SEARCH\n\t\`a\`\n\t=======\n\tb\n\t>>>>>>> REPLACE\n\t$D/b.ts\n\t<<<<<<< SEARCH\n\t$c\n\t=======\n\td\n\t>>>>>>> REPLACE\nEOF\n`,
+			"src/a.ts\n<<<<<<< SEARCH\n`a`\n=======\nb\n>>>>>>> REPLACE\nsrc/b.ts\n<<<<<<< SEARCH\n$c\n=======\nd\n>>>>>>> REPLACE\nok\n",
+		],
+	] as const) {
+		test(JSON.stringify(command), () => {
+			const out = toolHeredocRewrite(command)!;
+			assert.ok(out, "rewritten");
+			assert.equal(toolHeredocRefusal(out.command), undefined, "the rewritten command is not refused");
+			assert.equal(run(out.command), body, "the tool reads the blocks verbatim and the paths expanded");
+			assert.match(out.note, /^Rewritten before it ran: in the unquoted heredoc of `tool edit - <<-?EOF`, `\\`, `\$` and backticks of the SEARCH\/REPLACE lines were escaped/);
+		});
+	}
+
+	for (const command of [
+		// The shell's own escapes beside an expansion: written for the shell or for the file cannot be told.
+		`tool edit - <<EOF\na.ts\n${BLOCK.replace("old", "\\$x and `y`")}\nEOF`,
+		`tool edit - <<EOF\na.ts\n${BLOCK.replace("old", "a \\\\ $y")}\nEOF`,
+		// Another tool, or a heredoc piped into `tool edit -`.
+		"tool workflow --args - <<EOF\n$X\nEOF",
+		"cat <<EOF | tool edit -\n$X\nEOF",
+		// One rewritable heredoc beside one that is not.
+		`tool edit - <<EOF && tool workflow --args - <<B\na.ts\n${BLOCK.replace("old", "$X")}\nEOF\n$Y\nB`,
+	]) {
+		test(`not rewritten: ${JSON.stringify(command)}`, () => {
+			assert.notEqual(toolHeredocRefusal(command), undefined);
+			assert.equal(toolHeredocRewrite(command), undefined);
+		});
 	}
 });
 
@@ -62,7 +117,7 @@ describe("the refusal", () => {
 	test("names the tool command, the expansions, why, and the quoted form", () => {
 		const text = toolHeredocRefusal(INCIDENT)!;
 		assert.match(text, /^Not run: this command feeds `tool` a heredoc with an unquoted delimiter, so the shell expands its body first:\n- `tool edit - <<EOF`\n/);
-		assert.match(text, /Expanded: `\$V`, `` `zpo\.p130e_1_fiktion` ``|Expanded: `\$V`, `\`zpo\.p130e_1_fiktion\``/);
+		assert.match(text, /Expanded: `` `zpo\.p130e_1_fiktion` ``|Expanded: `\`zpo\.p130e_1_fiktion\``/);
 		assert.match(text, /backtick spans in Lean doc comments ran as commands/);
 		assert.match(text, /`tool edit - <<'EOF'`/);
 	});

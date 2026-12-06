@@ -50,6 +50,7 @@ import {
 	type Job,
 	type Outcome,
 	OutputLog,
+	detachAfterOf,
 	processGroupOf,
 	sessionJobs,
 	textOf,
@@ -188,9 +189,11 @@ export default function background(pi: ExtensionAPI, options: BackgroundOptions 
 		const isForegroundControl = foregroundCall(toolName, input);
 		const waitMs = toolName === "workflow" && !isForegroundControl ? clampWaitMs(input.waitMs) : undefined;
 		const atStart = backgroundTools.has(toolName) && !isForegroundControl && !(waitMs !== undefined && waitMs > 0);
+		// A tool can move sooner from its input (bash: its `timeout`), never later than the limit.
+		const sooner = detachAfterOf(toolName, input);
 		const timer = atStart
 			? setTimeout(() => detach("start"), START_GRACE_MS)
-			: setTimeout(() => detach("time"), waitMs !== undefined && waitMs > 0 ? waitMs : detachAfterMs);
+			: setTimeout(() => detach("time"), waitMs !== undefined && waitMs > 0 ? waitMs : Math.min(detachAfterMs, sooner ?? detachAfterMs));
 		// In the foreground, updates reach the tool's display; in the background, the log.
 		const update: AgentToolUpdateCallback = (partial) => {
 			if (!output.update(partial)) execution.onUpdate(partial);

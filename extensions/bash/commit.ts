@@ -19,16 +19,33 @@
 // same as another agent's, so after `git diff` shows they are its own, `PI_COMMIT_CHECKED=1 git
 // commit …` runs it.
 //
-// Limits: a change in the milliseconds between this check and git's own read still goes in; the
-// records live in the process (a reload keeps them, a restart of the harness does not); content is
-// compared as written, so a file under a git clean filter (LFS, `text=auto` on CRLF) is reported.
+// Limits: a change in the milliseconds between this check and git's own read still goes in; content
+// is compared as written, so a file under a git clean filter (LFS, `text=auto` on CRLF) is reported.
+//
+// 2026-12-06, 150 refusals in 48 hours, and 148 of them were run again at once with
+// `PI_COMMIT_CHECKED=1`: the agent's own changes were reported as another agent's. Three causes,
+// each fixed here:
+// - the records lived in the process only, and t3 restarts a thread's Pi process (an app restart, an
+//   idle thread reopened): every file edited before was "not changed by your edit or write tools".
+//   Each change is now also written to the session ({@link FileRecordSink}, an entry the model never
+//   sees) and read back when the session starts in a new process ({@link restoreFiles});
+// - a change made by a bash command (`sed -i`, `cat > f`, a Python script writing a file, `git
+//   checkout <ref> -- f`) is the session's when the command names the file as a literal path
+//   ({@link namedFiles}, {@link commandChanged}; as ../workflow/own-writes.ts tells a delegated
+//   child's writes apart): its content before and after the call is compared;
+// - `export PI_COMMIT_CHECKED=1` (or a plain `PI_COMMIT_CHECKED=1;` before the commit) was not
+//   seen: only the commit's own `PI_COMMIT_CHECKED=1 git commit` counted. Now any such assignment
+//   before the commit in the command counts (also one in a subshell: the agent wrote it to vouch).
+// A file changed by a program the command does not name (a generator, a formatter run over a
+// directory) or by a delegated child in its own process still reads as someone else's.
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { commandsIn, type GitCommand, gitCommand, gitOptions, refusalText } from "./commands.ts";
+import { wordsOf } from "../workflow/own-writes.ts";
+import { assignedValue, commandsIn, type GitCommand, gitCommand, gitOptions, refusalText } from "./commands.ts";
 import { withGitConfig } from "./git-env.ts";
 
 /** The variable that runs a refused commit after its changes were checked. */
@@ -54,9 +71,38 @@ interface Pending {
 	changes: number | undefined;
 }
 
+/** Where a session's records are written as they change, so a new process can read them back. */
+export type FileRecordSink = (path: string, record: FileRecord) => void;
+
 interface SessionFiles {
 	files: Map<string, FileRecord>;
 	pending: Map<string, Pending>;
+	sink?: FileRecordSink;
+}
+
+/** The custom session entry type a record is written as ({@link restoreFiles}). */
+export const RECORD_ENTRY = "commit-record";
+
+/** A file record as written to the session. */
+export interface RecordEntry extends FileRecord {
+	path: string;
+}
+
+/** Sets the record of `path` and writes it to the session's sink. */
+function setRecord(files: SessionFiles, path: string, record: FileRecord): void {
+	files.files.set(path, record);
+	files.sink?.(path, record);
+}
+
+/** Reads the records back from a session's entries (its branch, oldest first), when this process has none yet: a restart, not a reload. */
+export function restoreFiles(files: SessionFiles, entries: readonly { type: string; customType?: string; data?: unknown }[]): number {
+	if (files.files.size > 0) return 0;
+	for (const entry of entries) {
+		if (entry.type !== "custom" || entry.customType !== RECORD_ENTRY) continue;
+		const { path, last, foreign, changes } = entry.data as RecordEntry;
+		if (typeof path === "string" && typeof changes === "number") files.files.set(path, { last: last ?? null, changes, ...(foreign ? { foreign } : {}) });
+	}
+	return files.files.size;
 }
 
 // Process state, so a reload of the extension keeps the records.
@@ -247,7 +293,7 @@ export function recordWorktreeChanges(
 		if (updatedDuringRun) {
 			if (cur.foreign) continue;
 			if (cur.last !== afterBlob) {
-				files.files.set(path, {
+				setRecord(files, path, {
 					last: afterBlob,
 					foreign: "changed since your last edit (by another agent or a command)",
 					changes: cur.changes + 1,
@@ -265,7 +311,7 @@ export function recordWorktreeChanges(
 					([oldPath, entry]) => !entry.clean && !entry.owned && entry.blob === afterBlob && fileBlob(oldPath) === null,
 				);
 				if (vanishedForeign) {
-					files.files.set(path, {
+					setRecord(files, path, {
 						last: afterBlob,
 						foreign: "had uncommitted changes before your first edit",
 						changes: (cur?.changes ?? 0) + 1,
@@ -275,13 +321,13 @@ export function recordWorktreeChanges(
 				}
 			}
 			// Matches `changeEnds`: starting clean against HEAD clears stale pre-run `foreign`.
-			files.files.set(path, { last: afterBlob, changes: (cur?.changes ?? 0) + 1 });
+			setRecord(files, path, { last: afterBlob, changes: (cur?.changes ?? 0) + 1 });
 			mutated = true;
 		} else {
 			const why =
 				prev.priorForeign ??
 				(prev.hadRecord ? "changed by someone else between your edits" : "had uncommitted changes before your first edit");
-			files.files.set(path, { last: afterBlob, foreign: why, changes: (cur?.changes ?? 0) + 1 });
+			setRecord(files, path, { last: afterBlob, foreign: why, changes: (cur?.changes ?? 0) + 1 });
 			mutated = true;
 		}
 	}
@@ -302,16 +348,98 @@ export function changeEnds(files: SessionFiles, callId: string, failed: boolean)
 	files.pending.delete(callId);
 	const record = files.files.get(pending.path);
 	if (failed && !record) return;
-	const last = fileBlob(pending.path);
+	ended(files, pending, fileBlob(pending.path));
+}
+
+/** A change of the session's from `pending` ended with the content `last`. */
+function ended(files: SessionFiles, pending: Pending, last: string | null): void {
+	const record = files.files.get(pending.path);
 	if (pending.clean) {
-		files.files.set(pending.path, { last, changes: (record?.changes ?? 0) + 1 });
+		setRecord(files, pending.path, { last, changes: (record?.changes ?? 0) + 1 });
 		return;
 	}
 	let foreign = record?.foreign;
 	if (!record) foreign = "had uncommitted changes before your first edit";
 	// Another change of the session's own ended meanwhile (parallel calls): no comparison possible.
 	else if (record.changes === pending.changes && pending.before !== record.last) foreign ??= "changed by someone else between your edits";
-	files.files.set(pending.path, { last, foreign, changes: (record?.changes ?? 0) + 1 });
+	setRecord(files, pending.path, { last, ...(foreign ? { foreign } : {}), changes: (record?.changes ?? 0) + 1 });
+}
+
+/** At most this many files a command names are read before it runs. */
+const NAMED_LIMIT = 64;
+/** Files larger than this are not read before a command runs. */
+const NAMED_MAX_BYTES = 16 * 1024 * 1024;
+/** A variable a command assigns a literal value: `F=src/a.ts`, `export F='a b'`. */
+const LITERAL_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** The values of the variables `command` assigns literally (or that `vars` holds), for its words. */
+function literalVars(command: string, vars: Readonly<Record<string, string | undefined>>): Record<string, string | undefined> {
+	const known: Record<string, string | undefined> = { ...vars };
+	for (const run of commandsIn(command, {}, { assignments: true })) {
+		for (const set of run.sets ?? []) {
+			if (set.scope !== "shell" || !LITERAL_ASSIGNMENT.test(set.name)) continue;
+			known[set.name] = assignedValue(set, known);
+		}
+	}
+	return known;
+}
+
+/** A file a command names, before it runs: its content (null: it does not exist yet), and how many changes the session's record of it counted. */
+export interface NamedFile {
+	blob: string | null;
+	changes: number | undefined;
+}
+
+/**
+ * The files `command`, run in `cwd`, names as literal paths (a variable it or `vars` sets is
+ * expanded), each as it is before the command runs ({@link NamedFile}; `files`: the session's
+ * records). A directory, a glob or a word with an unknown variable names nothing.
+ */
+export function namedFiles(command: string, cwd: string, vars: Readonly<Record<string, string | undefined>> = {}, files?: SessionFiles): Map<string, NamedFile> {
+	const named = new Map<string, NamedFile>();
+	const add = (path: string, blob: string | null) => named.set(path, { blob, changes: files?.files.get(path)?.changes });
+	const known = literalVars(command, vars);
+	const expand = (word: string) => word.replace(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g, (all, a, b) => known[a ?? b] ?? all);
+	for (const { word, glob, dir } of wordsOf(command, cwd).words) {
+		if (named.size >= NAMED_LIMIT) break;
+		const text = expand(expandHome(word));
+		if (glob || text.includes("$") || text.startsWith("-") || text.includes("://") || (!isAbsolute(text) && dir === undefined)) continue;
+		const path = canonical(resolve(dir ?? "/", text));
+		if (named.has(path) || path.startsWith("/dev/")) continue;
+		try {
+			const stat = statSync(path);
+			if (stat.isFile() && stat.size <= NAMED_MAX_BYTES) add(path, fileBlob(path));
+		} catch {
+			// A file the command may create: its directory exists and its name has an extension.
+			try {
+				if (/\.[A-Za-z0-9]+$/.test(path) && statSync(dirname(path)).isDirectory()) add(path, null);
+			} catch {
+				// Neither: no path.
+			}
+		}
+	}
+	return named;
+}
+
+/**
+ * Records, as the session's own changes, the files of `before` ({@link namedFiles}) whose content a
+ * command changed. One the session's own tools changed during the command (`tool edit` in it) and
+ * left as it is now needs nothing more; after one, the command's change continues the session's.
+ */
+export function commandChanged(files: SessionFiles, before: ReadonlyMap<string, NamedFile>): string[] {
+	const changed: string[] = [];
+	for (const [path, { blob, changes }] of before) {
+		const after = fileBlob(path);
+		if (after === blob) continue;
+		const record = files.files.get(path);
+		if (record && record.changes !== changes && record.last === after) continue;
+		const head = headBlob(path);
+		// Committed by the command itself (`sed -i … f && git commit f`): the file is HEAD's now.
+		const clean = blob === head || after === head;
+		ended(files, { path, before: blob, clean, changes }, after);
+		changed.push(path);
+	}
+	return changed;
 }
 
 /** Options of `git commit` that take a value (the next word, `-Fvalue`, or `--opt=value`). */
@@ -407,10 +535,13 @@ export function commitRefusal(files: SessionFiles, source: string, cwd: string):
 	let dir = cwd;
 	const added: Added[] = [];
 	const refused: { text: string; problems: Problem[] }[] = [];
-	for (const command of commandsIn(source)) {
+	// `export PI_COMMIT_CHECKED=1` or `PI_COMMIT_CHECKED=1;` before the commit counts as on the commit.
+	let checked = false;
+	for (const command of commandsIn(source, {}, { assignments: true })) {
+		if (command.sets?.some((set) => set.name === COMMIT_CHECKED && set.scope === "shell" && assignedValue(set, {}))) checked = true;
 		if (command.name === "cd" && command.args.length === 1 && !command.args[0]!.includes("$")) dir = resolve(dir, expandHome(command.args[0]!));
 		const git = gitCommand(command);
-		if (!git) continue;
+		if (!git || checked) continue;
 		const at = resolve(dir, ...git.dirs.map(expandHome));
 		if (git.subcommand === "add") {
 			const { flags, pathspecs } = gitOptions(git.args, new Set(["--pathspec-from-file", "--chmod"]), new Set());

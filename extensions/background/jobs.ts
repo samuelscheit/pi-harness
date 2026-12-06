@@ -87,7 +87,10 @@ export interface Woken {
 /** The process group a call of one tool runs in, if any. */
 export type ProcessGroupOf = (sessionId: string, callId: string) => number | undefined;
 
-const state = globalThis as { __harnessJobs?: Map<string, SessionJobs>; __harnessProcessGroups?: Map<string, ProcessGroupOf> };
+/** How soon a call of one tool moves to the background, from its input, in ms; undefined: the default. */
+export type DetachAfterOf = (input: Record<string, unknown>) => number | undefined;
+
+const state = globalThis as { __harnessJobs?: Map<string, SessionJobs>; __harnessProcessGroups?: Map<string, ProcessGroupOf>; __harnessDetachAfter?: Map<string, DetachAfterOf> };
 
 /**
  * A session's jobs. The state outlives the extension instance that made it (a harness release
@@ -128,6 +131,13 @@ export function setProcessGroupOf(toolName: string, find: ProcessGroupOf): void 
 }
 
 export const processGroupOf = (toolName: string, sessionId: string, callId: string): number | undefined => state.__harnessProcessGroups?.get(toolName)?.(sessionId, callId);
+
+/** Set how soon a call of `toolName` moves to the background, from its input (bash: its `timeout`; the extension loaded last wins). */
+export function setDetachAfterOf(toolName: string, find: DetachAfterOf): void {
+	(state.__harnessDetachAfter ??= new Map()).set(toolName, find);
+}
+
+export const detachAfterOf = (toolName: string, input: Record<string, unknown>): number | undefined => state.__harnessDetachAfter?.get(toolName)?.(input);
 
 export const textOf = (result: Pick<AgentToolResult<unknown>, "content"> | undefined) =>
 	(result?.content ?? []).map((c) => (c.type === "text" ? c.text : "")).join("");

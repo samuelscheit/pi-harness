@@ -116,7 +116,7 @@ export function pendingJobs(sessionId: string): PendingJob[] {
 }
 
 const DESCRIPTION =
-	"Set, show or finish this session's goal: an objective the session keeps working on until it is achieved. While it is active, your turn cannot end: continue, mark it achieved (its check, if any, must exit 0) or blocked with a reason, or, when every remaining step depends on a running background job, `wait` naming each step's job.";
+	"Set, show or finish this session's goal: an objective the session keeps working on until it is achieved. While it is active, your turn cannot end: continue, mark it achieved (its check, if any, must exit 0) or blocked with a reason, or, when every remaining step depends on a running background job, `wait` naming each step's job. `wait` also works without a goal: it ends your turn while every remaining step depends on a running job.";
 
 const parameters = Type.Object(
 	{
@@ -346,9 +346,11 @@ export default function goal(pi: ExtensionAPI, options: GoalOptions = {}) {
 				return done(`Goal ${same ? "updated" : "set"} and active. Your turn cannot end while it is active: work toward it, then mark it achieved${next.check ? " (its check must exit 0)" : ""} or blocked with the reason.\n\n${describeGoal(next, same ? spent : { usd: 0, tokens: 0 })}`);
 			}
 
-			if (!current) throw new Error("No goal is set.");
+			// A wait needs no goal: it ends the turn while every remaining step depends on a running job
+			// (2026-12-06: 55 waits without a goal were refused with "No goal is set", each a turn).
+			if (!current && params.action !== "wait") throw new Error(`No goal is set, so there is nothing to mark ${params.action}. Set one with action \`set\` only if the user asked you to keep going until something is done.`);
 
-			if (params.action === "blocked") {
+			if (params.action === "blocked" && current) {
 				const reason = params.reason?.trim();
 				if (!reason) throw new Error("blocked needs a reason: what blocks the goal and what is needed to go on.");
 				if (current.status === "achieved") throw new Error("The goal is already achieved.");
@@ -356,7 +358,7 @@ export default function goal(pi: ExtensionAPI, options: GoalOptions = {}) {
 				return done(`Goal blocked: ${reason}\nIt no longer keeps your turn going; a message from the user makes it active again. Tell the user what you need.`);
 			}
 
-			if (params.action === "achieved") {
+			if (params.action === "achieved" && current) {
 				if (current.status === "achieved") return done("The goal is already achieved.");
 				if (current.check) {
 					const result = await runShell(current.check, { cwd: ctx.cwd, timeoutMs: CHECK_TIMEOUT_MS, ...(signal ? { signal } : {}) });
@@ -369,8 +371,7 @@ export default function goal(pi: ExtensionAPI, options: GoalOptions = {}) {
 				return done(`Goal achieved${current.check ? ` (its check \`${current.check}\` exited 0)` : ""}. Spent while active: ${spendText(current, spent)}. Report the result to the user.`);
 			}
 
-			// wait
-			if (current.status !== "active") throw new Error(`The goal is ${current.status}; nothing keeps your turn going, so there is nothing to wait for.`);
+			// wait: with or without an active goal, accepted when every remaining step names a running job.
 			const { ended, known } = delegatedTasks(ctx.sessionManager.getBranch());
 			const reason = params.reason?.trim();
 			const plan = await planWait({

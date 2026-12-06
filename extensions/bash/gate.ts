@@ -16,10 +16,18 @@
 // refuses one after a test, lint, build or `tool edit`); nor is a pipeline elsewhere in the command. With
 // pipefail any failing command fails the pipeline, so a filter at its end (even `grep`) can only
 // add a condition, never hide a failure.
+//
+// A pipeline from commands that only inspect (`git status --short | wc -l`, `git diff --cached
+// --stat | tail -1`, `ls | head`) masks no check either: 2026-12-06, most of 107 refusals were
+// such a line printed before a commit. A masking pipeline in the command's own text is rewritten
+// instead of refused (rewrite.ts): `( set -o pipefail; check | tail -3 ) && git commit`, which fails
+// when the check fails, as the agent meant (a `head` that stops reading early can then fail the
+// check with SIGPIPE: the commit does not run, the safe side).
 
 import { forEachChild, type Pipeline, type Statement, type SyntaxNode } from "../../vendor/pi-lens/node_modules/unbash/dist/parser.js";
 import { clip } from "../background/jobs.ts";
 import { gitCommand, parseBash, type RunCommand, refusalText, scriptOf, unwrap } from "./commands.ts";
+import { applyEdits, type Rewritten, rewriteNote } from "./rewrite.ts";
 
 /** Commands whose exit status is their own, not that of what they read. */
 const FILTERS = new Set([
@@ -27,7 +35,17 @@ const FILTERS = new Set([
 	"sed", "sort", "sponge", "tac", "tail", "tee", "tr", "true", "uniq", "wc", "yq",
 ]);
 /** Commands that only print, so a pipeline from them into a filter hides no failure. */
-const PRINTERS = new Set([...FILTERS, "echo", "printf", "yes"]);
+const PRINTERS = new Set([...FILTERS, "basename", "date", "df", "dirname", "du", "echo", "env", "fd", "file", "find", "ls", "printenv", "printf", "pwd", "readlink", "realpath", "stat", "tree", "which", "whoami", "yes"]);
+/** Git subcommands that only inspect: their status says nothing a commit after them depends on. */
+const GIT_INSPECTORS = new Set(["blame", "branch", "cat-file", "count-objects", "describe", "diff", "for-each-ref", "grep", "log", "ls-files", "ls-remote", "ls-tree", "merge-base", "name-rev", "reflog", "remote", "rev-list", "rev-parse", "shortlog", "show", "show-ref", "status"]);
+
+/** Whether `command` only prints what it reads or inspects, so its status hides no failed check. */
+const onlyPrints = (command: RunCommand | undefined) => {
+	if (!command) return false;
+	if (PRINTERS.has(command.name)) return true;
+	const git = gitCommand(command);
+	return git !== undefined && GIT_INSPECTORS.has(git.subcommand) && !command.args.includes("--exit-code");
+};
 
 /** The shell options a pipeline's status depends on. */
 export interface Options {
@@ -61,22 +79,22 @@ export function publishes(command: RunCommand): string | undefined {
 	return undefined;
 }
 
-/** The pipelines that mask a failure and the publishing commands gated on them, in `source`. */
-export function gatedPublishes(source: string): { pipelines: string[]; commands: string[]; publish: string[] } {
+/** The pipelines that mask a failure and the publishing commands gated on them, in `source`; `own`: the gating pipelines of `source`'s own text (not of a `bash -c` script). */
+export function gatedPublishes(source: string): { pipelines: string[]; commands: string[]; publish: string[]; own: Pipeline[] } {
 	const masked = new Map<Pipeline, string>();
-	const pipelines = new Set<string>();
+	const pipelines = new Set<Pipeline>();
 	const commands = new Set<string>();
 	const publish = new Set<string>();
+	const root = source;
+	const own = new Set<Pipeline>();
 
 	/** The masking pipelines whose status is `node`'s status. */
-	const deciders = (node: SyntaxNode): string[] => {
+	const deciders = (node: SyntaxNode): Pipeline[] => {
 		switch (node.type) {
 			case "Statement":
 				return node.background ? [] : deciders(node.command);
-			case "Pipeline": {
-				const text = masked.get(node);
-				return text !== undefined ? [text] : deciders(node.commands.at(-1)!);
-			}
+			case "Pipeline":
+				return masked.has(node) ? [node] : deciders(node.commands.at(-1)!);
 			case "AndOr":
 				return node.commands.flatMap(deciders);
 			case "Subshell":
@@ -101,19 +119,19 @@ export function gatedPublishes(source: string): { pipelines: string[]; commands:
 	};
 
 	/** What `set -e` stops on after a statement: an `&&`/`||` list stops it only by its last command. */
-	const exitDeciders = (statement: Statement): string[] =>
+	const exitDeciders = (statement: Statement): Pipeline[] =>
 		statement.background ? [] : statement.command.type === "AndOr" ? deciders(statement.command.commands.at(-1)!) : deciders(statement.command);
 
-	const masks = (pipeline: Pipeline, options: Options, text: string): boolean => {
+	const masks = (pipeline: Pipeline, options: Options, source: string): boolean => {
 		if (pipeline.commands.length < 2) return false;
-		const names = pipeline.commands.map((command) => (command.type === "Command" ? unwrap(command, text).at(-1)?.name : undefined));
-		if (names.slice(0, -1).every((name) => name !== undefined && PRINTERS.has(name))) return false;
+		const runs = pipeline.commands.map((command) => (command.type === "Command" ? unwrap(command, source.slice(command.pos, command.end)).at(-1) : undefined));
+		if (runs.slice(0, -1).every(onlyPrints)) return false;
 		if (pipeline.prefixes.some((prefix) => prefix.type === "Negation")) return true;
-		const last = names.at(-1);
+		const last = runs.at(-1)?.name;
 		return !options.pipefail && last !== undefined && FILTERS.has(last);
 	};
 
-	const walk = (node: SyntaxNode, gates: readonly string[], options: Options, source: string): void => {
+	const walk = (node: SyntaxNode, gates: readonly Pipeline[], options: Options, source: string): void => {
 		const list = (statements: readonly Statement[]) => {
 			let current = gates;
 			for (const statement of statements) {
@@ -139,7 +157,10 @@ export function gatedPublishes(source: string): { pipelines: string[]; commands:
 				// Every command of a pipeline runs in a subshell: options it sets stay there.
 				for (const prefix of node.prefixes) walk(prefix, gates, options, source);
 				for (const command of node.commands) walk(command, gates, node.commands.length > 1 ? { ...options } : options, source);
-				if (masks(node, options, source)) masked.set(node, source.slice(node.pos, node.end));
+				if (masks(node, options, source)) {
+					masked.set(node, source.slice(node.pos, node.end));
+					if (source === root) own.add(node);
+				}
 				return;
 			}
 			case "If": {
@@ -187,7 +208,20 @@ export function gatedPublishes(source: string): { pipelines: string[]; commands:
 	};
 
 	walk(parseBash(source), [], { pipefail: false, errexit: false }, source);
-	return { pipelines: [...pipelines], commands: [...commands], publish: [...publish] };
+	return { pipelines: [...new Set([...pipelines].map((p) => masked.get(p)!))], commands: [...commands], publish: [...publish], own: [...pipelines].filter((p) => own.has(p)) };
+}
+
+/** `source` with each pipeline that gates a publish wrapped in `( set -o pipefail; … )`; undefined when that does not clear the gate. */
+export function gateRewrite(source: string): Rewritten | undefined {
+	const { own, commands } = gatedPublishes(source);
+	if (own.length === 0) return undefined;
+	const edits = own.map((p) => ({ pos: p.pos, end: p.end, text: `( set -o pipefail; ${source.slice(p.pos, p.end)} )` }));
+	const command = applyEdits(source, edits);
+	if (gateRefusal(command) !== undefined) return undefined;
+	return {
+		command,
+		note: rewriteNote(source.slice(own[0]!.pos, own[0]!.end), edits[0]!.text, `${commands.map((c) => `\`${clip(c, 80)}\``).join(", ")} was gated on it, and a filter at its end succeeds even when the command before it fails, so it ran with \`pipefail\`: the publish ran only if every command of the pipeline succeeded.`),
+	};
 }
 
 /** Why `source` is refused, when it publishes only if a pipeline ending in a filter succeeds; undefined otherwise. */

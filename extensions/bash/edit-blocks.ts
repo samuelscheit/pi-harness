@@ -41,9 +41,9 @@ export interface FileEdits {
 
 export class EditBlocksError extends Error {}
 
-const SEARCH = /^<{7} SEARCH\s*$/;
+export const SEARCH = /^<{7} SEARCH\s*$/;
 const DIVIDER = /^={7}\s*$/;
-const REPLACE = /^>{7} REPLACE\s*$/;
+export const REPLACE = /^>{7} REPLACE\s*$/;
 /**
  * A line git writes as a conflict marker, which the block delimiters are made of. Inside a block
  * only its own three delimiters may look like this: git's `=======` ended a SEARCH part early, so a

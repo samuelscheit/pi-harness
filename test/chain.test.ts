@@ -1,8 +1,63 @@
 // Refusal of a trailing `&` that backgrounds a whole `&&`/`||` chain (extensions/bash/chain.ts).
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, test } from "node:test";
-import { backgroundedChains, chainRefusal } from "../extensions/bash/chain.ts";
+import { backgroundedChains, chainRefusal, chainRewrite } from "../extensions/bash/chain.ts";
+
+describe("rewritten: only the last command of a backgrounded chain goes to the background", () => {
+	for (const [command, rewritten] of [
+		["cd /repo && (long job > log 2>&1; echo EXIT $? >> log) & echo started", "cd /repo && { (long job > log 2>&1; echo EXIT $? >> log) & }; echo started"],
+		["cd x && make > log 2>&1 &\nsed -n 1,5p a.txt", "cd x && { make > log 2>&1 & };\nsed -n 1,5p a.txt"],
+		["a && b || c &", "a && b || { c & };"],
+		["a && b &\nc && d & # both", "a && { b & };\nc && { d & }; # both"],
+		// A heredoc of the chain stays below its line; the edit runs in the foreground.
+		["cd x && tool edit - <<'EOF' && (timeout 1500 ./run > log 2>&1) &\na.ts\nEOF\nls", "cd x && tool edit - <<'EOF' && { (timeout 1500 ./run > log 2>&1) & };\na.ts\nEOF\nls"],
+		["out=$(cd x && make &)", "out=$(cd x && { make & };)"],
+		["{ cd x && make & }", "{ cd x && { make & }; }"],
+		["( cd x && make & )", "( cd x && { make & }; )"],
+		["if true; then cd x && make & fi", "if true; then cd x && { make & }; fi"],
+		// One chain changes directory, the other does not.
+		["cd a && x &\nb && y &", "cd a && { x & };\nb && { y & };"],
+	] as const) {
+		test(JSON.stringify(command), () => {
+			const out = chainRewrite(command)!;
+			assert.equal(out.command, rewritten);
+			assert.equal(chainRefusal(out.command), undefined);
+			const syntax = spawnSync("bash", ["-n", "-c", out.command], { encoding: "utf8" });
+			assert.equal(syntax.status, 0, `bash parses it: ${syntax.stderr}`);
+			assert.match(out.note, /^Rewritten before it ran: `.*` → `.*`: a trailing `&` puts the whole `&&` chain in the background, so only its last command went there/);
+		});
+	}
+
+	for (const command of [
+		// Parallel jobs in other directories: a `cd` in the foreground would move the next one.
+		"cd a && make & cd b && make &",
+		"cd a && x &\npushd b && y &",
+		// A script of another shell keeps its own positions.
+		"bash -c 'cd x && make &'",
+		"eval 'cd x && make &'",
+		"a && { b & }",
+		"( a && b ) &",
+		"",
+	]) {
+		test(`not rewritten: ${JSON.stringify(command)}`, () => assert.equal(chainRewrite(command), undefined));
+	}
+
+	test("the setup runs in the foreground: the next command is in the directory the chain went to, and the job still runs in the background", () => {
+		const dir = realpathSync(mkdtempSync(join(tmpdir(), "chain-")));
+		try {
+			const { command } = chainRewrite(`cd ${dir} && sleep 0.3 &\npwd; jobs | wc -l`)!;
+			const run = spawnSync("bash", ["-c", command], { encoding: "utf8" });
+			assert.deepEqual(run.stdout.split("\n").map((l) => l.trim()), [dir, "1", ""]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
 
 describe("refused: a trailing & on a chain", () => {
 	for (const [command, chains] of [

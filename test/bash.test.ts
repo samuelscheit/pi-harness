@@ -15,6 +15,7 @@ import { type AgentSession, createAgentSession, createReadToolDefinition, Defaul
 import { Type } from "typebox";
 import background from "../extensions/background/index.ts";
 import { JOB_MESSAGE_TYPE, type Job, sessionJobs } from "../extensions/background/jobs.ts";
+import { dropSessionFiles, RECORD_ENTRY } from "../extensions/bash/commit.ts";
 import bashExtension, { jobsFile, readGroup, readJobs, recordLine } from "../extensions/bash/index.ts";
 import { delegatedChild } from "../extensions/workflow/child.ts";
 import { delegationMessage, readState, writeSpec } from "../extensions/workflow/delegation.ts";
@@ -140,9 +141,9 @@ function nestedBash(pi: ExtensionAPI) {
 		name: "script",
 		label: "script",
 		description: "Runs a bash command from a script.",
-		parameters: Type.Object({ command: Type.String() }),
+		parameters: Type.Object({ command: Type.String(), timeout: Type.Optional(Type.Number()) }),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
-			const outcome = await ctx.executeTool("bash", { command: params.command });
+			const outcome = await ctx.executeTool("bash", params.timeout === undefined ? { command: params.command } : { command: params.command, timeout: params.timeout });
 			return { content: outcome.result.content, details: undefined };
 		},
 	});
@@ -475,25 +476,75 @@ describe("shared disks and build dirs", () => {
 });
 
 describe("a trailing & on an && chain", () => {
-	test("is refused before any of it runs; grouping only the last command, or the whole chain explicitly, runs", async () => {
-		const s = await newSession();
-		const ran = marker();
-		const grouped = marker();
-		const whole = marker();
+	test("is rewritten to background only its last command and runs, the result naming the rewrite; parallel chains that change directory stay refused", async () => {
+		const seen: string[] = [];
+		const s = await newSession(DETACH_MS, [(pi) => pi.on("tool_call", (event) => void (event.toolName === "bash" && seen.push(String(event.input.command))))]);
+		const refused = marker();
+		mkdirSync(join(dir, "repo", "sub"));
 		respond(
-			bash(`touch '${ran}' && sleep 0.1 > /dev/null 2>&1 &`),
-			bash(`touch '${grouped}' && { sleep 0.1 > /dev/null 2>&1 & }`),
-			bash(`( true && touch '${whole}' ) > /dev/null 2>&1 & wait`),
+			bash("cd sub && sleep 0.3 > /dev/null 2>&1 & pwd"),
+			bash(`cd sub && touch '${refused}' & cd .. && true &`),
 			fauxAssistantMessage("ok"),
 		);
 		await s.prompt("start the job");
 		const results = s.messages.filter((m) => m.role === "toolResult");
-		assert.ok(!existsSync(ran), "nothing of the refused command ran");
-		assert.ok(results[0]?.isError, "the refusal is an error result");
-		assert.match(textOf(results[0]!.content), /^Not run: this command ends an `&&`\/`\|\|` chain with `&`[^\n]*:\n- `touch '[^']*' && sleep 0\.1 > \/dev\/null 2>&1 &`\n/);
-		assert.match(textOf(results[0]!.content), /\(here `touch '[^']*' && \{ sleep 0\.1 > \/dev\/null 2>&1 & \}`\)/);
-		assert.ok(existsSync(grouped), "the setup ran in the foreground");
-		assert.ok(existsSync(whole), "an explicit subshell runs");
+		const [ran, kept] = results.map((r) => textOf(r.content));
+		assert.ok(!results[0]!.isError);
+		assert.match(ran!, new RegExp(`^${realpathSync(join(dir, "repo", "sub"))}\\n`), "the `cd` ran in the foreground and moved the rest of the command");
+		assert.match(ran!, /\n\nRewritten before it ran: `cd sub && sleep 0\.3 > \/dev\/null 2>&1 &` → `cd sub && \{ sleep 0\.3 > \/dev\/null 2>&1 & \};`: a trailing `&` puts the whole `&&` chain in the background/);
+		assert.match(ran!, /Still running in the background, left by this command \(1 process\):\n- pid \d+: `sleep 0\.3`/);
+		assert.equal(seen[0], "cd sub && { sleep 0.3 > /dev/null 2>&1 & }; pwd", "handlers loaded after bash see the command that runs");
+		assert.ok(results[1]!.isError);
+		assert.match(kept!, /^Not run: this command ends an `&&`\/`\|\|` chain with `&`/);
+		assert.ok(!existsSync(refused), "nothing of the refused command ran");
+	});
+});
+
+describe("refused forms rewritten and run", () => {
+	test("pkill is limited to the session's process groups: it stops the command's own job and not another agent's process", async () => {
+		const s = await newSession(FOREGROUND_MS);
+		const name = `pk-${process.pid}-${Date.now()}`;
+		const other = spawn("bash", ["-c", `exec -a ${name} sleep 30`], { detached: true, stdio: "ignore" });
+		try {
+			respond(bash(`bash -c 'exec -a ${name} sleep 30' & sleep 0.3; pkill -f ${name}; wait $!; echo "own ended: $?"`), bash("killall nothing-here"), fauxAssistantMessage("ok"));
+			await s.prompt("stop it");
+			const [stopped, refused] = toolTexts(s);
+			assert.match(stopped!, /own ended: 143\n\n\nRewritten before it ran: `pkill` got `-g "\$\$"`/);
+			assert.equal(spawnSync("kill", ["-0", String(other.pid)]).status, 0, "the other agent's process runs on");
+			assert.match(refused!, /^Not run: this command kills processes by name or command line:\n- `killall nothing-here`/);
+		} finally {
+			other.kill("SIGKILL");
+		}
+	});
+
+	test("an unquoted `tool edit -` heredoc: its path line expands, its blocks reach the tool verbatim", async () => {
+		const s = await newSession(FOREGROUND_MS);
+		writeFileSync(repoFile("a.md"), "see `old` here\n");
+		respond(bash("F=a.md\ntool edit - <<EOF\n$F\n<<<<<<< SEARCH\nsee `old` here\n=======\nsee `new` and $HOME\n>>>>>>> REPLACE\nEOF"), fauxAssistantMessage("ok"));
+		await s.prompt("edit");
+		assert.equal(readFileSync(repoFile("a.md"), "utf8"), "see `new` and $HOME\n");
+		assert.match(toolTexts(s)[0]!, /Rewritten before it ran: in the unquoted heredoc of `tool edit - <<EOF`/);
+	});
+
+	test("a check before a publish on the next line: the failed check stops the command", async () => {
+		const s = await newSession(FOREGROUND_MS);
+		respond(bash("tool edit - <<'EOF'\nmissing.ts\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\nEOF\ngit push nowhere"), fauxAssistantMessage("ok"));
+		await s.prompt("edit and push");
+		const text = toolTexts(s)[0]!;
+		assert.doesNotMatch(text, /fatal|does not appear to be a git repository/, "the push did not run");
+		assert.match(text, /^tool edit: nothing changed, 1 of 1 files do not match:[^]*\n\nCommand exited with code 1\n\n/);
+		assert.match(text, /Rewritten before it ran: `\|\| exit \$\?` after `tool edit - <<'EOF'`/);
+	});
+});
+
+describe("jobs that leave the command's process group", () => {
+	test("a `timeout` job (GNU timeout runs in a group of its own) is tracked, and its end wakes the session (2026-12-06: 16 waits on such jobs were told nothing ran)", { skip: spawnSync("sh", ["-c", "timeout 1 true"]).status !== 0 && "no timeout(1)" }, async () => {
+		const s = await newSession(FOREGROUND_MS);
+		respond(bash("{ timeout 30 sleep 0.6 > /dev/null 2>&1 & }; echo started"), fauxAssistantMessage("Started."), fauxAssistantMessage("It ended."));
+		await s.prompt("go");
+		assert.match(toolTexts(s)[0]!, /^started\n\n\nStill running in the background, left by this command \(1 process\):\n- pid \d+: `timeout 30 sleep 0\.6`/);
+		await until("the job's end wakes the session", settled(s, "It ended."));
+		assert.match(jobMessages(s)[0]!, /^Background process pid \d+ `timeout 30 sleep 0\.6` ended/);
 	});
 });
 
@@ -540,19 +591,19 @@ describe("a foreground wait", () => {
 });
 
 describe("a publish gated on a filtered pipeline", () => {
-	test("is refused before anything of the command runs; with pipefail it runs and the failure holds the push", async () => {
+	test("runs under pipefail: the failure holds the push, and the result names the rewrite; in a `bash -c` script it stays refused", async () => {
 		const s = await newSession();
 		const ran = marker();
 		respond(
-			bash(`touch '${ran}'; sh -c 'echo "1 fail"; exit 1' | grep -E " pass$| fail$" && git push`),
-			bash(`set -o pipefail; sh -c 'echo "1 fail"; exit 1' | grep -E " fail$" && git push || echo held`),
+			bash(`touch '${ran}'; sh -c 'echo "1 fail"; exit 1' | grep -E " pass$| fail$" && git push || echo held`),
+			bash(`bash -c 'sh -c "exit 1" | grep x && git push'`),
 			fauxAssistantMessage("ok"),
 		);
 		await s.prompt("test and push");
 		const texts = toolTexts(s);
-		assert.ok(!existsSync(ran), "nothing of the refused command ran");
-		assert.match(texts[0]!, /^Not run: this command runs `git push` only if a pipeline ending in a filter succeeds:\n- `sh -c 'echo "1 fail"; exit 1' \| grep -E " pass\$\| fail\$"`\nGated: `git push`\./);
-		assert.equal(texts[1], "1 fail\nheld\n");
+		assert.ok(existsSync(ran));
+		assert.match(texts[0]!, /^1 fail\nheld\n\n\nRewritten before it ran: `sh -c 'echo "1 fail"; exit 1' \| grep -E " pass\$\| fail\$"` → `\( set -o pipefail; sh -c/);
+		assert.match(texts[1]!, /^Not run: this command runs `git push` only if a pipeline ending in a filter succeeds:/);
 	});
 });
 
@@ -568,6 +619,35 @@ describe("shared checkouts", () => {
 	};
 	const write = (path: string, content: string) => fauxAssistantMessage([fauxToolCall("write", { path, content })], { stopReason: "toolUse" });
 	const commitEnv = "GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t";
+
+	test("the session's edits survive a restart of its process (read back from the session), and a bash command's change to a file it names is its own (2026-12-06: 148 of 150 commit refusals were overridden at once)", async () => {
+		initRepo();
+		const s = await newSession(FOREGROUND_MS);
+		respond(write("a.ts", "mine\n"), fauxAssistantMessage("written"));
+		await s.prompt("edit");
+		const id = s.sessionManager.getSessionId();
+		assert.equal(s.sessionManager.getEntries().filter((e) => e.type === "custom" && e.customType === RECORD_ENTRY).length, 1, "the record is in the session");
+		// A restart: the process's records are gone; the new process reads them back when the session starts.
+		dropSessionFiles(id);
+		await s.extensionRunner.emit({ type: "session_start", reason: "resume" });
+		respond(
+			bash("perl -pi -e 's/b/B/' b.ts && printf 'n\\n' > new.ts"),
+			bash(`git add a.ts b.ts new.ts && ${commitEnv} git commit -qm x && git log --oneline | wc -l`),
+			fauxAssistantMessage("ok"),
+		);
+		await s.prompt("commit");
+		const texts = toolTexts(s);
+		assert.equal(texts.at(-1)!.trim(), "2", texts.at(-1));
+	});
+
+	test("without the session's records (no restart reading them back) the same commit is refused", async () => {
+		initRepo();
+		writeFileSync(repoFile("a.ts"), "another agent's\n");
+		const s = await newSession(FOREGROUND_MS);
+		respond(bash(`git add a.ts && ${commitEnv} git commit -qm x`), fauxAssistantMessage("ok"));
+		await s.prompt("commit");
+		assert.match(toolTexts(s)[0]!, /^Not run: this command commits changes your edit and write tools did not make:[^]*- `a\.ts`: not changed by your edit or write tools in this session/);
+	});
 
 	test("a delegated child's bash call takes only the files it names, not the new files another agent writes meanwhile (2026-11-24: fix_loop's child was told to undo the parent's new RouteSelector.tsx and moved it out)", async () => {
 		initRepo();
@@ -703,14 +783,15 @@ describe("shared checkouts", () => {
 	/** A git that runs until the call is killed. */
 	const GIT_RUNNING = "sleep 9 | git cat-file --batch";
 
-	test("a call killed by its timeout while its git ran removes the index.lock it left (a worktree's too) and names it; a held lock, an older one, one of a call without git, and one of a call that was not killed stay", async () => {
+	test("a script's call killed by its timeout while its git ran removes the index.lock it left (a worktree's too) and names it; a held lock, an older one, one of a call without git, and one of a call that was not killed stay", async () => {
 		initRepo();
 		const wt = join(dir, "wt");
 		repoGit("worktree", "add", "-q", wt, "-b", "wt");
 		const [mainLock, wtLock] = [repoFile(".git/index.lock"), repoFile(".git/worktrees/wt/index.lock")];
 		const s = await newSession(FOREGROUND_MS);
+		// A model's own `timeout` moves its call to the background; a call a script makes is killed then.
 		const run = async (command: string, timeout?: number) => {
-			respond(bash(command, timeout), fauxAssistantMessage("ok"));
+			respond(fauxAssistantMessage([fauxToolCall("script", timeout === undefined ? { command } : { command, timeout })], { stopReason: "toolUse" }), fauxAssistantMessage("ok"));
 			await s.prompt("go");
 			return toolTexts(s).at(-1)!;
 		};
@@ -748,10 +829,12 @@ describe("shared checkouts", () => {
 		initRepo();
 		const [started, release] = [marker(), marker()];
 		const mainLock = repoFile(".git/index.lock");
+		// A git without templates makes no hooks directory.
+		mkdirSync(repoFile(".git/hooks"), { recursive: true });
 		writeFileSync(repoFile(".git/hooks/pre-commit"), `#!/bin/sh\nuntil [ -e '${release}' ]; do sleep 0.05; done\n`, { mode: 0o755 });
 		writeFileSync(repoFile("a.ts"), "another agent's commit\n");
 		const s = await newSession(FOREGROUND_MS);
-		respond(bash(`touch '${started}'; ${GIT_RUNNING}`, 2), fauxAssistantMessage("ok"));
+		respond(fauxAssistantMessage([fauxToolCall("script", { command: `touch '${started}'; ${GIT_RUNNING}`, timeout: 2 })], { stopReason: "toolUse" }), fauxAssistantMessage("ok"));
 		const prompt = s.prompt("go");
 		await until("the call runs", () => existsSync(started));
 		// Another agent's commit starts after the call: its lock is newer than the call's start.
@@ -898,13 +981,23 @@ describe("long commands move to the background", () => {
 		assert.equal(jobsOf(s).size, 1, state());
 	});
 
-	test("a command's own timeout still ends it in the background, and the report says so", async () => {
-		const s = await newSession();
-		respond(bash("echo started; perl -e sleep", 1.5), fauxAssistantMessage("In the background."), fauxAssistantMessage("It timed out."));
+	test("a command's own timeout moves it to the background instead of killing it, and its end reaches the session (2026-12-06: 105 calls killed at 30–120 s and run again)", async () => {
+		const s = await newSession(FOREGROUND_MS);
+		respond(bash("echo started; sleep 1.2; echo done", 0.3), fauxAssistantMessage("In the background."), fauxAssistantMessage("It finished."));
 		await s.prompt("go");
-		await until("the wake run", settled(s, "It timed out."));
+		assert.match(toolTexts(s)[0]!, /^It still ran after \d+ s, so the call moved to the background and keeps running \(process group \d+; stop it with `kill -- -\d+`\)/);
+		await until("the wake run", settled(s, "It finished."));
 		// The command itself, not the call's JSON with its timeout.
-		assert.match(jobMessages(s)[0]!, /^Your background `bash` call `echo started; perl -e sleep` \(call [^)]+\) failed after \d s:\n\nstarted\n+Command timed out after 1\.5 seconds$/);
+		assert.match(jobMessages(s)[0]!, /^Your background `bash` call `echo started; sleep 1\.2; echo done` \(call [^)]+\) finished after \d s:\n\nstarted\ndone\n$/);
+	});
+
+	test("the tool's `timeout` parameter says it moves the call, and a script's call (not moved) is still killed at its timeout", async () => {
+		const s = await newSession(FOREGROUND_MS);
+		const tool = s.getAllTools().find((t) => t.name === "bash")!;
+		assert.match((tool.parameters as { properties: { timeout: { description: string } } }).properties.timeout.description, /^Seconds after which the call moves to the background/);
+		respond(fauxAssistantMessage([fauxToolCall("script", { command: "echo started; sleep 5", timeout: 0.5 })], { stopReason: "toolUse" }), fauxAssistantMessage("ok"));
+		await s.prompt("go");
+		assert.match(toolTexts(s)[0]!, /^started\n+Command timed out after 0\.5 seconds$/);
 	});
 
 	test("a command a script runs through ctx.executeTool stays in the foreground of the script: only the script moves", async () => {

@@ -14,6 +14,31 @@ const refused = (source: string) => {
 	return [...text.matchAll(/^- `(.*)`$/gm)].map((m) => m[1]);
 };
 
+describe("a message file in the session's own scratch directory runs (2026-12-06: all 19 refusals)", () => {
+	const vars = { PI_SCRATCH: "/tmp/pi-scratch/s-1" };
+	for (const source of [
+		'git commit --amend -q --only -F - < "$PI_SCRATCH/msg"',
+		"PI_COMMIT_CHECKED=1 git commit -q -F - < $PI_SCRATCH/rb/squash.md",
+		"git commit-tree b04d^{tree} -p f468 -F $PI_SCRATCH/b04d.msg",
+		"git commit -F ${PI_SCRATCH}/m.txt",
+		"git commit -F /tmp/pi-scratch/s-1/m.txt",
+		"git tag -a v1 -F $PI_SCRATCH/notes.md",
+	]) {
+		test(source, () => assert.equal(messageFileRefusal(source, vars), undefined));
+	}
+	for (const source of [
+		// Another session's scratch, a parent of it, a path that leaves it, or a variable of another name.
+		"git commit -F /tmp/pi-scratch/s-2/m.txt",
+		"git commit -F $PI_SCRATCH/../s-2/m.txt",
+		"git commit -F /tmp/pi-scratch/s-1",
+		"git commit -F $PI_SCRATCHED/m",
+		"git commit -F - < /tmp/msg.txt",
+	]) {
+		test(`refused: ${source}`, () => assert.notEqual(messageFileRefusal(source, vars), undefined));
+	}
+	test("without a scratch directory every file is refused", () => assert.notEqual(messageFileRefusal('git commit -F - < "$PI_SCRATCH/msg"'), undefined));
+});
+
 describe("a message read from a file", () => {
 	for (const [source, commands] of [
 		["git commit -F /tmp/msg.txt", ["git commit -F /tmp/msg.txt"]],

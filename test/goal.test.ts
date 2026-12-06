@@ -657,14 +657,34 @@ describe("strict mode: background work pending", () => {
 		assert.equal(current(s)?.status, "achieved");
 	});
 
-	test("wait is refused without a running job or an active goal", async () => {
+	test("wait is refused without a running job, with or without a goal; achieved and blocked need a goal", async () => {
 		const { s } = await newSession();
-		respond(goalCall({ action: "wait", steps: [] }), goalCall({ action: "set", objective: "x" }), goalCall({ action: "wait", steps: [{ step: "a", job: "b" }] }), goalCall({ action: "blocked", reason: "r" }), goalCall({ action: "wait", steps: [] }), say("ok"));
+		respond(
+			goalCall({ action: "wait", steps: [] }),
+			goalCall({ action: "achieved" }),
+			goalCall({ action: "set", objective: "x" }),
+			goalCall({ action: "wait", steps: [{ step: "a", job: "b" }] }),
+			goalCall({ action: "blocked", reason: "r" }),
+			goalCall({ action: "wait", steps: [] }),
+			say("ok"),
+		);
 		await s.prompt("go");
 		const texts = toolTexts(s);
-		assert.equal(texts[0], "error: No goal is set.");
-		assert.match(texts[2]!, /^error: No background job or delegated task is running, so nothing will wake you\./);
-		assert.match(texts[4]!, /^error: The goal is blocked; nothing keeps your turn going/);
+		assert.match(texts[0]!, /^error: No background job or delegated task is running, so nothing will wake you\./);
+		assert.match(texts[1]!, /^error: No goal is set, so there is nothing to mark achieved\./);
+		assert.match(texts[3]!, /^error: No background job or delegated task is running, so nothing will wake you\./);
+		assert.match(texts[5]!, /^error: No background job or delegated task is running/);
+	});
+
+	test("without a goal, a wait naming a running job for every step ends the turn (2026-12-06: 55 waits were refused with \"No goal is set\")", async () => {
+		const { s } = await newSession();
+		respond(bash("sleep 1 > /dev/null 2>&1 &\necho started"), goalCall({ action: "wait", steps: [{ step: "read the results", job: "sleep" }] }), say("not reached before the job ends"), say("Done."));
+		await s.prompt("go");
+		const texts = toolTexts(s);
+		assert.match(texts[1]!, /^Waiting is fine: every remaining step depends on a running job \("read the results" → pid \d+\)/);
+		assert.equal(s.messages.at(-1)?.role, "toolResult", "the accepted wait ended the run");
+		assert.equal(current(s), undefined, "no goal was set");
+		await until("the job's end wakes the session", settled(s, "not reached before the job ends"));
 	});
 });
 

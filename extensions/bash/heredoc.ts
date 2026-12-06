@@ -13,29 +13,90 @@
 // stdin of a `tool` command (behind wrappers too) or of a command piped into one
 // (`cat <<EOF | tool edit -`). An unquoted heredoc without expansions reaches the tool unchanged
 // and is allowed, as are heredocs of other commands (`cat <<EOF > file`, `git commit -F - <<EOF`).
+//
+// `tool edit -` reads a path line, then SEARCH/REPLACE blocks. An unquoted delimiter there is
+// mostly meant for the path line (2026-12-06: 20 refusals, all of them `$F`-style paths; one also
+// had backtick spans in a block). So for `tool edit -` only expansions in block lines count: one on
+// a path line runs. Block lines with expansions are rewritten instead of refused (rewrite.ts): their
+// `\`, `$` and backticks are escaped, so the tool reads them verbatim while the path lines still
+// expand. Not when they also hold the shell's escapes (`\\`, `\$`, a backslash before a line break):
+// whether those were written for the shell or for the file cannot be told, so that stays refused.
 
 import { type Command, forEachChild, type HereDoc, type SyntaxNode, type WordPart } from "../../vendor/pi-lens/node_modules/unbash/dist/parser.js";
 import { TOOL_COMMAND } from "./bridge.ts";
 import { parseBash, refusalText, unwrap } from "./commands.ts";
+import { REPLACE, SEARCH } from "./edit-blocks.ts";
+import { applyEdits, type Edit, type Rewritten } from "./rewrite.ts";
 
 const EXPANSIONS = new Set(["SimpleExpansion", "ParameterExpansion", "CommandExpansion", "ArithmeticExpansion"]);
+/** What the shell changes in an unquoted heredoc besides expansions: `\\`, `\$`, `` \` `` and a backslash before a line break. */
+const ESCAPE = /\\[\\$`\n]/;
 
 /** The heredocs on `command`'s stdin. */
 const stdinHeredocs = (command: Command): HereDoc[] =>
 	command.redirects.flatMap((r) => (r.type === "HereDoc" && (r.descriptor === undefined || (r.descriptor.type === "FileDescriptor" && r.descriptor.value === 0)) ? [r] : []));
 
-/** The expansions (as written) the shell makes in `heredoc`'s body; none when its delimiter is quoted. */
-const expansionsOf = (heredoc: HereDoc): string[] =>
-	heredoc.delimiter?.quoted === false ? (heredoc.body.parts ?? []).flatMap((part) => (EXPANSIONS.has(part.type) ? [part.text] : [])) : [];
+const unquoted = (heredoc: HereDoc) => heredoc.delimiter?.quoted === false;
 
-/** For each tool command fed an expanding heredoc in `source`: the tool command and the expansions. */
-export function expandedToolInputs(source: string): { command: string; expansions: string[] }[] {
-	const found = new Map<Command, string[]>();
+/** The source ranges of the block lines (`<<<<<<< SEARCH` through `>>>>>>> REPLACE`) of a `tool edit -` heredoc's body. */
+function blockRanges(source: string, heredoc: HereDoc): [number, number][] {
+	const { pos, end } = heredoc.body;
+	const ranges: [number, number][] = [];
+	let start: number | undefined;
+	let at = pos;
+	for (const line of source.slice(pos, end).split("\n")) {
+		const bare = heredoc.operator === "<<-" ? line.replace(/^\t+/, "") : line;
+		if (start === undefined && SEARCH.test(bare)) start = at;
+		if (start !== undefined && REPLACE.test(bare)) {
+			ranges.push([start, Math.min(at + line.length + 1, end)]);
+			start = undefined;
+		}
+		at += line.length + 1;
+	}
+	if (start !== undefined) ranges.push([start, end]);
+	return ranges;
+}
+
+/** Whether `command` is `tool edit -`, which reads SEARCH/REPLACE blocks under path lines. */
+const isEditBlocks = (command: Command, source: string) =>
+	unwrap(command, source.slice(command.pos, command.end)).some((c) => c.name === TOOL_COMMAND && c.args[0] === "edit" && c.args[1] === "-");
+
+/** The shell's changes (as written) to what `heredoc` passes to `tool`: every expansion, or for `tool edit -` those in block lines, and whether those hold escapes. */
+function changesOf(heredoc: HereDoc, source: string, blocks: boolean): { expansions: string[]; escapes: boolean } {
+	if (!unquoted(heredoc)) return { expansions: [], escapes: false };
+	const parts = heredoc.body.parts ?? [];
+	if (!blocks) return { expansions: parts.flatMap((part) => (EXPANSIONS.has(part.type) ? [part.text] : [])), escapes: false };
+	const ranges = blockRanges(source, heredoc);
+	const inBlock = (pos: number) => ranges.some(([from, to]) => pos >= from && pos < to);
+	return {
+		expansions: parts.flatMap((part) => (EXPANSIONS.has(part.type) && inBlock(part.pos) ? [part.text] : [])),
+		escapes: ranges.some(([from, to]) => ESCAPE.test(source.slice(from, to))),
+	};
+}
+
+interface Fed {
+	tool: Command;
+	heredoc: HereDoc;
+	blocks: boolean;
+	expansions: string[];
+	escapes: boolean;
+}
+
+/** Each heredoc the shell changes on its way to a `tool` command in `source`. */
+function fedHeredocs(source: string): Fed[] {
+	const found: Fed[] = [];
 	const isTool = (node: SyntaxNode): node is Command => node.type === "Command" && unwrap(node, source.slice(node.pos, node.end)).some((c) => c.name === TOOL_COMMAND);
-	/** Records the expansions of the stdin heredocs of `feeders` against `tool`. */
+	/** Records the stdin heredocs of `feeders` the shell changes for `tool`. */
 	const feed = (tool: Command, feeders: readonly SyntaxNode[]) => {
-		const expansions = feeders.flatMap((node) => (node.type === "Command" ? stdinHeredocs(node).flatMap(expansionsOf) : []));
-		if (expansions.length > 0) found.set(tool, [...new Set([...(found.get(tool) ?? []), ...expansions])]);
+		for (const node of feeders) {
+			if (node.type !== "Command") continue;
+			// Only the tool's own heredoc is read as blocks; `cat <<EOF | tool edit -` passes it as it is.
+			const blocks = node === tool && isEditBlocks(tool, source);
+			for (const heredoc of stdinHeredocs(node)) {
+				const changes = changesOf(heredoc, source, blocks);
+				if (changes.expansions.length > 0) found.push({ tool, heredoc, blocks, ...changes });
+			}
+		}
 	};
 	const visit = (node: SyntaxNode) => {
 		if (node.type === "Pipeline") node.commands.forEach((command, i) => isTool(command) && feed(command, node.commands.slice(0, i + 1)));
@@ -43,7 +104,28 @@ export function expandedToolInputs(source: string): { command: string; expansion
 		forEachChild(node, visit);
 	};
 	visit(parseBash(source));
+	return found;
+}
+
+/** For each tool command fed an expanding heredoc in `source`: the tool command and the expansions (of `tool edit -`, those in its block lines). */
+export function expandedToolInputs(source: string): { command: string; expansions: string[] }[] {
+	const found = new Map<Command, string[]>();
+	for (const fed of fedHeredocs(source)) found.set(fed.tool, [...new Set([...(found.get(fed.tool) ?? []), ...fed.expansions])]);
 	return [...found].map(([command, expansions]) => ({ command: source.slice(command.pos, command.end), expansions }));
+}
+
+/** `source` with the block lines of its `tool edit -` heredocs escaped, so the tool reads them verbatim and only the path lines expand; undefined when that is not clear. */
+export function toolHeredocRewrite(source: string): Rewritten | undefined {
+	const fed = fedHeredocs(source);
+	if (fed.length === 0 || fed.some((f) => !f.blocks || f.escapes)) return undefined;
+	const edits: Edit[] = fed.flatMap(({ heredoc }) => blockRanges(source, heredoc).map(([pos, end]) => ({ pos, end, text: source.slice(pos, end).replace(/[\\$`]/g, "\\$&") })));
+	const command = applyEdits(source, edits);
+	if (fedHeredocs(command).some((f) => f.expansions.length > 0)) return undefined;
+	const expansions = [...new Set(fed.flatMap((f) => f.expansions))].map((e) => (e.includes("`") ? `\`\` ${e} \`\`` : `\`${e}\``));
+	return {
+		command,
+		note: `Rewritten before it ran: in the unquoted heredoc of \`${source.slice(fed[0]!.tool.pos, fed[0]!.tool.end)}\`, \`\\\`, \`$\` and backticks of the SEARCH/REPLACE lines were escaped, so ${expansions.join(", ")} reached the tool as written; the path lines still expanded.`,
+	};
 }
 
 /** Why `source` is refused, when a `tool` command reads an unquoted heredoc the shell expands; undefined otherwise. */

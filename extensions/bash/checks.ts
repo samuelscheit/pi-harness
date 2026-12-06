@@ -23,11 +23,18 @@
 // A pipeline passes its last command's status (any command's with `set -o pipefail`), a subshell
 // and a brace group their last statement's, `x=$(…)` its substitution's; `cmd $(check)`, a
 // background job and a loop body lose it. Functions are not followed (their body runs later).
+//
+// Rewritten instead of refused (rewrite.ts), when the command's own top-level statements hold the
+// checks: each statement with a check before the last one that publishes gets `|| exit $?` (a
+// pipeline in it runs under `pipefail` first), so a failed check ends the command before the
+// publish, as `&&` would. 33 of 39 refusals on 2026-12-06 were a `tool edit - <<'EOF'` followed by
+// `git commit` on the line after its heredoc.
 
 import { type Command, forEachChild, type Statement, type SyntaxNode } from "../../vendor/pi-lens/node_modules/unbash/dist/parser.js";
 import { clip } from "../background/jobs.ts";
-import { parseBash, type RunCommand, refusalText, scriptOf, unwrap } from "./commands.ts";
+import { commandsIn, parseBash, type RunCommand, refusalText, scriptOf, unwrap } from "./commands.ts";
 import { applyOptions, type Options, publishes } from "./gate.ts";
+import { applyEdits, type Edit, type Rewritten } from "./rewrite.ts";
 
 /** Tools that are a check whatever their arguments. */
 const CHECK_TOOLS = new Set([
@@ -323,6 +330,29 @@ export function ungatedPublishes(source: string): { checks: string[]; commands: 
 
 	walk(parseBash(source), [], { pipefail: false, errexit: false }, false, source);
 	return { checks: [...checks], commands: [...commands], publish: [...publish] };
+}
+
+/** `source` with `|| exit $?` after each top-level statement that runs a check before its last publish; undefined when that does not gate every publish. */
+export function ungatedRewrite(source: string): Rewritten | undefined {
+	const { commands } = ungatedPublishes(source);
+	if (commands.length === 0) return undefined;
+	const statements = parseBash(source).commands;
+	const runs = statements.map((s) => commandsIn(source.slice(s.pos, s.end)));
+	const lastPublish = runs.findLastIndex((r) => r.some((c) => publishes(c) !== undefined));
+	const edits: Edit[] = [];
+	statements.slice(0, lastPublish).forEach((s, i) => {
+		if (s.background || !runs[i]!.some((c) => isCheck(c) || isFileChange(c))) return;
+		const text = source.slice(s.pos, s.end);
+		const piped = s.command.type === "Pipeline" && s.command.commands.length > 1;
+		edits.push({ pos: s.pos, end: s.end, text: `${piped ? `( set -o pipefail; ${text} )` : text} || exit $?` });
+	});
+	if (edits.length === 0) return undefined;
+	const command = applyEdits(source, edits);
+	if (ungatedRefusal(command) !== undefined) return undefined;
+	return {
+		command,
+		note: `Rewritten before it ran: \`|| exit $?\` after ${edits.map((e) => `\`${clip(source.slice(e.pos, e.end), 80)}\``).join(", ")}, so ${commands.map((c) => `\`${clip(c, 80)}\``).join(", ")} ran only if it succeeded (\`;\` and a line break run the next command whatever the one before returned). Gate it yourself with \`&&\` (after a heredoc: \`tool edit - <<'EOF' && git commit …\`).`,
+	};
 }
 
 /** Why `source` is refused, when it publishes even if a check before it failed; undefined otherwise. */

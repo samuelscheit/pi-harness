@@ -12,6 +12,7 @@ import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall, registerFaux
 import { type AgentSession, createAgentSession, DefaultResourceLoader, type ExtensionAPI, ModelRuntime, type SessionEntry, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import threadWait from "../extensions/thread-wait/index.ts";
+import { isThreadSend, steerToAuto } from "../extensions/thread-wait/send.ts";
 import { idleRewait, isThreadWait, ownChildWait, timedOutWaits } from "../extensions/thread-wait/wait.ts";
 
 const WAIT = "mcp__t3-code__t3_thread_wait";
@@ -234,6 +235,18 @@ function fakeT3(pi: ExtensionAPI, calls: string[]) {
 		},
 	});
 	pi.registerTool({ name: "work", label: "work", description: "Other work.", parameters: Type.Object({}), execute: async () => json("done") });
+	// t3's send: a steer fails on a thread without a running turn (thread:idle), as t3 does.
+	pi.registerTool({
+		name: SEND,
+		label: "t3_thread_send",
+		description: "Send a message to a thread.",
+		parameters: Type.Object({ threadId: Type.String(), message: Type.String(), mode: Type.Optional(Type.String()) }),
+		execute: async (_id, params) => {
+			calls.push(`send ${params.threadId} ${params.mode ?? "(none)"}`);
+			if (params.mode === "steer" && params.threadId === "thread:idle") throw new Error(JSON.stringify({ _tag: "OrchestratorMcpFailure", code: "thread_not_sendable" }));
+			return json({ runId: "run:2", dispatch: params.mode === "auto" && params.threadId === "thread:idle" ? "start_immediately" : "steer_active" });
+		},
+	});
 	pi.registerTool({
 		name: "mcp__t3-code__delegate_task",
 		label: "delegate_task",
@@ -257,6 +270,38 @@ async function newSession(calls: string[]): Promise<AgentSession> {
 const call = (name: string, args: Parameters<typeof fauxToolCall>[1] = {}) => fauxAssistantMessage([fauxToolCall(name, args)], { stopReason: "toolUse" });
 const respond = (...steps: FauxResponseStep[]) => faux.setResponses(steps);
 const toolTexts = (s: AgentSession) => s.messages.flatMap((m) => (m.role === "toolResult" ? [`${m.isError ? "error: " : ""}${typeof m.content === "string" ? m.content : m.content.map((c) => (c.type === "text" ? c.text : "")).join("")}`] : []));
+
+const SEND = "mcp__t3-code__t3_thread_send";
+
+describe("a steer is sent as `auto` (2026-12-06: 31 `thread_not_sendable` failures, each a steer to a child whose turn had just ended)", () => {
+	test("isThreadSend and steerToAuto", () => {
+		assert.ok(isThreadSend(SEND));
+		assert.ok(isThreadSend("mcp__t3_code__t3_thread_send"));
+		assert.ok(!isThreadSend("t3_thread_send") && !isThreadSend("mcp__t3-code__t3_thread_send_attachments"));
+		for (const [mode, after, changed] of [["steer", "auto", true], ["auto", "auto", false], ["queue", "queue", false], ["restart", "restart", false], [undefined, undefined, false]] as const) {
+			const input: Record<string, unknown> = { threadId: "t", message: "m", ...(mode ? { mode } : {}) };
+			assert.equal(steerToAuto(input), changed, String(mode));
+			assert.equal(input.mode, after);
+		}
+	});
+
+	test("an idle thread gets a new turn and the result says how it was sent; restart and queue are left alone", async () => {
+		const calls: string[] = [];
+		const s = await newSession(calls);
+		respond(
+			call(SEND, { threadId: "thread:idle", message: "item 1 landed", mode: "steer" }),
+			call(SEND, { threadId: "thread:busy", message: "also this", mode: "restart" }),
+			call(SEND, { threadId: "thread:idle", message: "later", mode: "queue" }),
+			fauxAssistantMessage("sent"),
+		);
+		await s.prompt("tell the child");
+		const texts = toolTexts(s);
+		assert.deepEqual(calls, ["send thread:idle auto", "send thread:busy restart", "send thread:idle queue"]);
+		assert.match(texts[0]!, /^\{"runId":"run:2","dispatch":"start_immediately"\}Sent with `mode: "auto"` instead of `"steer"`/);
+		assert.doesNotMatch(texts[1]!, /Sent with/);
+		assert.doesNotMatch(texts[2]!, /Sent with/);
+	});
+});
 
 describe("the guard in a real session", () => {
 	test("the repeat of a timed-out wait is refused and never reaches t3; other work or a message lifts it", async () => {

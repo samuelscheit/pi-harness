@@ -233,6 +233,11 @@ async function checkLeftovers(jobs: SessionJobs, ps: Ps): Promise<void> {
  * Adopt the jobs a call (`by`) left running in group `pgid` (`isJob`: by default every process
  * left), and check the session's leftovers while there are any. The other processes left are
  * returned as `untracked`, kept as `named` while they run, and never adopted.
+ *
+ * `shellJobs` are the pids of the shell's own jobs: one that moved to a group of its own is adopted
+ * too, with that group. GNU `timeout` does that (it runs in a new process group to kill all of it),
+ * so `{ timeout 600 pytest > log & }` left nothing in the call's group: 2026-12-06, 16 `goal wait`s
+ * on such jobs were told nothing was running while `ps` showed them.
  */
 export async function adoptLeftovers(
 	jobs: SessionJobs,
@@ -241,8 +246,10 @@ export async function adoptLeftovers(
 	ps: Ps,
 	pollMs: number,
 	isJob: (pid: number, command: string) => boolean = () => true,
+	shellJobs: ReadonlySet<number> = new Set(),
 ): Promise<{ left: Leftover[]; untracked: Untracked[] }> {
-	const { rows, commands } = await snapshot(ps, jobs.leftovers, () => [pgid]);
+	const moved = (rows: readonly PsRow[]) => rows.filter((row) => shellJobs.has(row.pid) && row.pgid !== pgid && row.pgid === row.pid);
+	const { rows, commands } = await snapshot(ps, jobs.leftovers, (rows) => [pgid, ...moved(rows).map((row) => row.pgid)]);
 	forgetExited(jobs.named, rows);
 	const now = Date.now();
 	const untracked = rootsOf(rows, pgid).flatMap((row) => {
@@ -251,6 +258,13 @@ export async function adoptLeftovers(
 	});
 	for (const left of untracked) jobs.named.set(key({ pid: left.pid, pgid }), { ...left, pgid, startedBy: by.startedBy, ...(by.callId === undefined ? {} : { callId: by.callId }), namedAt: now });
 	const adopted = adopt(jobs.leftovers, rows, pgid, by, now, commands, jobs.named);
+	for (const row of moved(rows)) {
+		const command = commands.get(row.pid);
+		if (command === undefined || jobs.leftovers.has(row.pid)) continue;
+		const leftover: Leftover = { pid: row.pid, pgid: row.pgid, command: shownCommand(command, by.startedBy), startedBy: by.startedBy, ...(by.callId === undefined ? {} : { callId: by.callId }), adoptedAt: now };
+		jobs.leftovers.set(row.pid, leftover);
+		adopted.push(leftover);
+	}
 	if (adopted.length === 0) return { left: adopted, untracked };
 	if (jobs.poll === undefined) {
 		let busy = false;

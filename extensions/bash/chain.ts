@@ -11,10 +11,16 @@
 // `$(…)`, a literal `bash -c '…'` or `eval` script). Explicit grouping runs: `setup && { long & }`
 // backgrounds only `long`, `( a && b ) &` the whole chain on purpose. Text in quotes, comments and
 // heredoc bodies is not parsed as commands; `&>`, `>&`, `2>&1` and `|&` are not a `&` terminator.
+//
+// Rewritten instead of refused (rewrite.ts): each such chain in the command's own text becomes
+// `setup && { long & }`, the form 137 of 143 retries after a refusal took (2026-12-06). Not when two
+// or more of them change directory (`cd a && x & cd b && y &`: parallel jobs in other directories,
+// where a `cd` in the foreground moves the next one), nor inside a `bash -c '…'` or `eval` script.
 
-import { type AndOr, forEachChild, type SyntaxNode } from "../../vendor/pi-lens/node_modules/unbash/dist/parser.js";
+import { type AndOr, forEachChild, type Statement, type SyntaxNode } from "../../vendor/pi-lens/node_modules/unbash/dist/parser.js";
 import { clip } from "../background/jobs.ts";
-import { parseBash, refusalText, scriptOf, unwrap } from "./commands.ts";
+import { commandsIn, parseBash, refusalText, scriptOf, unwrap } from "./commands.ts";
+import { applyEdits, type Rewritten, rewriteNote } from "./rewrite.ts";
 
 /** A backgrounded chain: the statement as written, and the same with only its last command in the background. */
 export interface BackgroundedChain {
@@ -44,6 +50,37 @@ function chainOf(source: string, pos: number, chain: AndOr): BackgroundedChain {
 	const head = source.slice(pos, last.pos).trimEnd();
 	const tail = source.slice(last.pos, last.end).trim();
 	return { text: source.slice(pos, chain.end).trim(), fix: `${head} { ${tail} & }` };
+}
+
+/** The statements of `source`'s own text (not of a script it runs) that background a whole chain. */
+function ownChains(source: string): (Statement & { command: AndOr })[] {
+	const found: (Statement & { command: AndOr })[] = [];
+	const visit = (node: SyntaxNode) => {
+		if (node.type === "Statement" && node.background && node.command.type === "AndOr") found.push(node as Statement & { command: AndOr });
+		forEachChild(node, visit);
+	};
+	visit(parseBash(source));
+	return found;
+}
+
+/** `source` with each of its backgrounded chains backgrounding only its last command; undefined when that is not clear or not enough. */
+export function chainRewrite(source: string): Rewritten | undefined {
+	const chains = ownChains(source);
+	if (chains.length === 0) return undefined;
+	const moves = chains.filter((s) => commandsIn(source.slice(s.pos, s.command.commands.at(-1)!.pos)).some((c) => c.name === "cd" || c.name === "pushd"));
+	if (moves.length > 1) return undefined;
+	const edits = chains.map((s) => {
+		const last = s.command.commands.at(-1)!;
+		// The `;` ends the group as the `&` ended the chain: a command may follow on the same line.
+		return { pos: s.pos, end: s.end, text: `${source.slice(s.pos, last.pos).trimEnd()} { ${source.slice(last.pos, last.end)} & };` };
+	});
+	const command = applyEdits(source, edits);
+	if (chainRefusal(command) !== undefined) return undefined;
+	const first = chains[0]!;
+	return {
+		command,
+		note: rewriteNote(source.slice(first.pos, first.end), edits[0]!.text, "a trailing `&` puts the whole `&&` chain in the background, so only its last command went there; the commands before it ran in the foreground, and a `cd` there moved the rest of the command."),
+	};
 }
 
 /** Why `source` is refused, when a trailing `&` backgrounds a whole `&&`/`||` chain; undefined otherwise. */
