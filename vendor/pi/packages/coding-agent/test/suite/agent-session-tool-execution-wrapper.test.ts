@@ -121,6 +121,101 @@ describe("pi.wrapToolExecution", () => {
 		expect(await ended).toMatchObject({ content: [{ type: "text", text: "slow done" }] });
 	});
 
+	it("a call moved to the background: its tool_execution_end says so, its real end follows once, after it, also when it came first", async () => {
+		const ends: Array<() => void> = [];
+		const extensionEnds: unknown[] = [];
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi: ExtensionAPI) => {
+					pi.registerTool({
+						name: "job",
+						label: "job",
+						description: "A job.",
+						parameters: Type.Object({ mode: Type.String() }),
+						execute: async () => ({ content: [{ type: "text", text: "fast" }], details: {} }),
+					});
+					pi.on("tool_execution_end", (event) => void extensionEnds.push(event.background));
+					pi.wrapToolExecution(async (execution) => {
+						const mode = execution.input.mode;
+						if (mode === "foreground") return execution.execute(execution.signal, execution.onUpdate);
+						const moved = execution.moveToBackground();
+						execution.moveToBackground();
+						const end = () => {
+							moved.end({
+								result: { content: [{ type: "text", text: `${mode} failed` }], details: {} },
+								isError: true,
+								stopped: mode === "stopped",
+							});
+							moved.end({ result: { content: [{ type: "text", text: "again" }], details: {} }, isError: false });
+						};
+						// "early": the call ends before the turn reports its tool_execution_end.
+						if (mode === "early") end();
+						else ends.push(end);
+						return { content: [{ type: "text", text: "moved" }], details: {} };
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		await harness.session.bindExtensions({});
+		const events: Array<Record<string, unknown>> = [];
+		harness.session.subscribe((event) => {
+			if (event.type === "tool_execution_end" || event.type === "tool_execution_background_end") events.push(event);
+			if (event.type === "agent_end") events.push({ type: "agent_end" });
+		});
+		harness.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall("job", { mode: "early" }),
+					fauxToolCall("job", { mode: "stopped" }),
+					fauxToolCall("job", { mode: "foreground" }),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("go");
+		const [earlyId, stoppedId, foregroundId] = harness.session.messages.flatMap((m) =>
+			m.role === "toolResult" ? [m.toolCallId] : [],
+		);
+		const seen = () =>
+			events.map((e) =>
+				e.type === "agent_end"
+					? "agent_end"
+					: `${e.type} ${e.toolCallId === earlyId ? "early" : e.toolCallId === stoppedId ? "stopped" : e.toolCallId === foregroundId ? "foreground" : "?"}`,
+			);
+		expect(seen()).toEqual([
+			"tool_execution_end early",
+			"tool_execution_background_end early",
+			"tool_execution_end stopped",
+			"tool_execution_end foreground",
+			"agent_end",
+		]);
+		expect(events[0]).toMatchObject({ background: true, isError: false, result: { content: [{ text: "moved" }] } });
+		expect(events[1]).toEqual({
+			type: "tool_execution_background_end",
+			toolCallId: earlyId,
+			toolName: "job",
+			result: { content: [{ type: "text", text: "early failed" }], details: {} },
+			isError: true,
+		});
+		expect(events[2]).toMatchObject({ background: true });
+		expect(events[3]).not.toHaveProperty("background");
+		expect(extensionEnds).toEqual([true, true, undefined]);
+
+		// After the run: the end comes when the call ends; a second end of the same call counts for nothing.
+		for (const end of ends.splice(0)) end();
+		expect(events.at(-1)).toEqual({
+			type: "tool_execution_background_end",
+			toolCallId: stoppedId,
+			toolName: "job",
+			result: { content: [{ type: "text", text: "stopped failed" }], details: {} },
+			isError: true,
+			stopped: true,
+		});
+		expect(events.filter((e) => e.type === "tool_execution_background_end")).toHaveLength(2);
+	});
+
 	it("a reload replaces the wrappers with the reloaded extension's", async () => {
 		let generation = 0;
 		const seen: number[] = [];

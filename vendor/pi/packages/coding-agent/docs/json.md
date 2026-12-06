@@ -104,7 +104,8 @@ The top-level `usage` is the latest cumulative provider-reported usage for the a
 |---|---|---|
 | `tool_execution_start` | `toolCallId`, `toolName`, `args` | Tool execution started. |
 | `tool_execution_update` | `toolCallId`, `toolName`, `args`, `partialResult` | The tool reported a partial result. |
-| `tool_execution_end` | `toolCallId`, `toolName`, `result`, `isError`, `durationMs` | Tool execution finished. `durationMs` is how long the tool's `execute()` took, measured with a monotonic clock; absent when the tool did not run. |
+| `tool_execution_end` | `toolCallId`, `toolName`, `result`, `isError`, `durationMs`, `background?` | Tool execution finished. `durationMs` is how long the tool's `execute()` took, measured with a monotonic clock; absent when the tool did not run. `background: true`: the call moved to the background (an extension's `execution.moveToBackground()`); `result` is what the turn goes on with, and the call still runs. |
+| `tool_execution_background_end` | `toolCallId`, `toolName`, `result`, `isError`, `stopped?` | A call whose `tool_execution_end` said `background: true` ended, possibly after its run: its result as its tool gave it, whether it failed, and `stopped: true` when it was stopped (by the user, or the session's end). Once per call, after that `tool_execution_end`. |
 
 Use `toolCallId` to correlate the lifecycle. `partialResult` is the latest partial result supplied by the tool. Whether it replaces or extends an earlier update depends on that tool's result contract.
 

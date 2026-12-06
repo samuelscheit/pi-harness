@@ -212,6 +212,7 @@ const ALL = [
 	"secret-outlives-turn-answer",
 	"secret-outlives-turn-note",
 	"tool-calls-outlive-turns",
+	"background-tool-calls",
 ];
 
 describe("patchBundle", () => {
@@ -1479,6 +1480,41 @@ describe("patchBundle", () => {
 		// The adapter sends every phase through it, and drops none for lack of an active turn.
 		for (const phase of ["start", "update", "end"]) assert.ok(text.includes(`yield* emitOwnedToolItem(state, turn, event, "${phase}");`), phase);
 		assert.ok(!/if \(turn !== null\)(?: \{\s*turn\.sawAgentActivity = true;)?\s*yield\* emitToolItem\(/.test(text));
+		// A call that moved to the background keeps its turn until its real end, run as bundled.
+		const bg = (type: string, toolCallId: string, fields: object = {}) => ({ type, toolCallId, ...fields });
+		assert.equal(piToolCallTurn(runningCalls, first, first, bg("tool_execution_start", "wf")), first);
+		assert.equal(piToolCallTurn(runningCalls, first, first, bg("tool_execution_end", "wf", { background: true })), first);
+		assert.equal(runningCalls.get("wf"), first, "a call in the background stays its turn's");
+		assert.equal(piToolCallTurn(runningCalls, null, first, bg("tool_execution_end", "wf", { background: true })), first, "a repeated background end changes nothing");
+		assert.equal(piToolCallTurn(runningCalls, second, second, bg("tool_execution_background_end", "wf", { isError: true })), first, "its real end, during a later turn, goes to the turn it started in");
+		assert.equal(runningCalls.size, 0, "and is forgotten then");
+		assert.equal(piToolCallTurn(runningCalls, null, second, bg("tool_execution_background_end", "gone")), second, "an end of an unknown call goes to the last turn");
+		assert.equal(runningCalls.size, 0);
+		const piToolItemStatus = new Function(`${fnSource("piToolItemStatus")}\nreturn piToolItemStatus;`)();
+		const end = (fields: object) => ({ type: "tool_execution_end", toolCallId: "c", ...fields });
+		const backgroundEnd = (fields: object) => ({ type: "tool_execution_background_end", toolCallId: "c", ...fields });
+		for (const [event, phase, interrupted, expected] of [
+			[{ type: "tool_execution_start" }, "start", false, "running"],
+			[{ type: "tool_execution_update" }, "update", false, "running"],
+			[end({}), "end", false, "completed"],
+			[end({ isError: true }), "end", false, "failed"],
+			[end({ isError: true }), "end", true, "interrupted"],
+			[end({ background: true }), "end", false, "running"],
+			[end({ background: true, isError: true }), "end", true, "running"],
+			[backgroundEnd({ isError: false }), "end", false, "completed"],
+			[backgroundEnd({ isError: true }), "end", false, "failed"],
+			[backgroundEnd({ isError: true }), "end", true, "failed"],
+			[backgroundEnd({ isError: true, stopped: true }), "end", false, "interrupted"],
+			[backgroundEnd({ isError: false, stopped: true }), "end", false, "interrupted"],
+		] as const) {
+			assert.equal(piToolItemStatus(event, phase, interrupted), expected, `${JSON.stringify(event)} ${phase} ${interrupted}`);
+		}
+		// The adapter: the real end goes through the same routing as every phase, the item takes the status and the end's result, and an end between turns comes again at the next turn.
+		assert.ok(text.includes('case "tool_execution_background_end":\n\t\t\t\t\t\tyield* emitOwnedToolItem(state, turn, event, "end");\n\t\t\t\t\t\treturn;'));
+		assert.ok(text.includes('const status = piToolItemStatus(event, phase, turn.interrupted);\n\t\t\t\tconst completed = status !== "running";'));
+		assert.ok(text.includes('const resultRecord = phase === "end" ? event["result"] : event["partialResult"];'), "a background end shows the moved result while it runs");
+		assert.ok(text.includes('if (turn === null && phase === "end") piLateToolEnds.push([owner, event]);'));
+		assert.ok(text.includes("const turn = state?.activeTurn ?? null;\n\t\t\t\tif (turn !== null) yield* emitLateToolEnds();\n\t\t\t\tswitch"));
 		const piConnectionFailure = new Function(`${fnSource("piConnectionFailure")}\nreturn piConnectionFailure;`)();
 		// The final errors of Pi turns that failed in November 2026, as t3 stored them.
 		for (const lost of [

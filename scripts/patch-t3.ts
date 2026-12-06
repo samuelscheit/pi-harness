@@ -336,6 +336,21 @@
 //   f4714d9a: three waits and an html_render). A call's events now go to the turn it started in
 //   (`piToolCallTurn`), and a call that starts between turns to the thread's last turn
 //   (`state.lastTurn`, between-turns-ordinal); t3 projects an item's late update as it is.
+// - background-tool-calls (a call that moved to the background shows how it really ended): Pi's
+//   harness moves a long call (and every `workflow` call) to the background and returns a
+//   "moved to the background" result, whose `tool_execution_end` made the item "completed" for
+//   good; the call's real end reached only the model, as a message. A workflow that failed after
+//   1 s with `ReferenceError: process is not defined` showed as completed (2026-12-06, thread
+//   f4714d9a, item toolu_01L5FLabmJpwHJsC76pHEeZb). Pi (vendor/pi) now marks such an end
+//   `background: true` and reports the real end as `tool_execution_background_end` (result,
+//   isError, stopped). The item stays running in its turn (`piToolCallTurn` keeps the call's turn
+//   until the real end) and then ends failed, completed, or interrupted when it was stopped, with
+//   the final output (`piToolItemStatus`). A running item of a settled run is t3's own model of
+//   background work (Claude's background shells): the item merges with Pi's pending task by its
+//   call id, and the owning run listens until the item settles. An end that comes between turns
+//   is emitted again at the next turn's first event: a run that ended interrupted stops listening
+//   at once, and the next run inherits its running items, so that run would otherwise wait on the
+//   item for good. Edits tool-calls-outlive-turns' result.
 //
 // Usage: node scripts/patch-t3.ts [path/to/T3 Code.app]   (default: T3 Code (Nightly))
 // Idempotent per patch: one already applied (its marker present) is skipped. The original archive
@@ -2530,6 +2545,80 @@ export const PATCHES: Patch[] = [
 					'\t\t\t\t\tcase "tool_execution_end":',
 					'\t\t\t\t\t\tyield* emitOwnedToolItem(state, turn, event, "end");',
 				].join("\n"),
+			],
+		],
+	},
+	{
+		name: "background-tool-calls",
+		marker: "piToolItemStatus",
+		edits: [
+			[
+				['\tif (event["type"] === "tool_execution_end") calls.delete(toolCallId);', "\telse if (owner !== null) calls.set(toolCallId, owner);", "\treturn owner;", "}"].join("\n"),
+				[
+					'\tif (event["type"] === "tool_execution_background_end" || event["type"] === "tool_execution_end" && event["background"] !== true) calls.delete(toolCallId);',
+					"\telse if (owner !== null) calls.set(toolCallId, owner);",
+					"\treturn owner;",
+					"}",
+					"/**",
+					" * pi-harness (scripts/patch-t3.ts background-tool-calls): a tool call item's status. A call that moved to",
+					" * the background (its end says `background: true`) runs until Pi reports its real end",
+					" * (`tool_execution_background_end`): failed, completed, or interrupted when it was stopped.",
+					" */",
+					"function piToolItemStatus(event, phase, turnInterrupted) {",
+					'\tif (phase !== "end" || event["background"] === true) return "running";',
+					'\tif (event["type"] === "tool_execution_background_end") return event["stopped"] === true ? "interrupted" : event["isError"] === true ? "failed" : "completed";',
+					'\treturn event["isError"] === true ? turnInterrupted ? "interrupted" : "failed" : "completed";',
+					"}",
+				].join("\n"),
+			],
+			[
+				[
+					"\t\t\t\tconst owner = piToolCallTurn(piToolCallTurns, turn, state?.lastTurn, event);",
+					"\t\t\t\tif (owner !== null) yield* emitToolItem(owner, event, phase);",
+					"\t\t\t});",
+				].join("\n"),
+				[
+					"\t\t\t\tconst owner = piToolCallTurn(piToolCallTurns, turn, state?.lastTurn, event);",
+					"\t\t\t\tif (owner === null) return;",
+					"\t\t\t\tyield* emitToolItem(owner, event, phase);",
+					"\t\t\t\t// Between turns the run owning the item may no longer listen (one that ended interrupted); the next run inherits the running item and hears its end again.",
+					'\t\t\t\tif (turn === null && phase === "end") piLateToolEnds.push([owner, event]);',
+					"\t\t\t});",
+					"\t\t\tconst piLateToolEnds = [];",
+					'\t\t\tconst emitLateToolEnds = fnUntraced(function* () {',
+					'\t\t\t\tfor (const [owner, event] of piLateToolEnds.splice(0)) yield* emitToolItem(owner, event, "end");',
+					"\t\t\t});",
+				].join("\n"),
+			],
+			[
+				[
+					"\t\t\t\tconst completed = phase === \"end\";",
+					'\t\t\t\tconst isError = event["isError"] === true;',
+					'\t\t\t\tconst resultRecord = completed ? event["result"] : event["partialResult"];',
+					'\t\t\t\tconst outputText = contentText(piRecordField(resultRecord, "content"));',
+					'\t\t\t\tconst status = completed ? isError ? turn.interrupted ? "interrupted" : "failed" : "completed" : "running";',
+				].join("\n"),
+				[
+					"\t\t\t\tconst status = piToolItemStatus(event, phase, turn.interrupted);",
+					'\t\t\t\tconst completed = status !== "running";',
+					'\t\t\t\tconst isError = event["isError"] === true;',
+					'\t\t\t\tconst resultRecord = phase === "end" ? event["result"] : event["partialResult"];',
+					'\t\t\t\tconst outputText = contentText(piRecordField(resultRecord, "content"));',
+				].join("\n"),
+			],
+			[
+				['\t\t\t\t\tcase "tool_execution_end":', '\t\t\t\t\t\tyield* emitOwnedToolItem(state, turn, event, "end");'].join("\n"),
+				[
+					'\t\t\t\t\tcase "tool_execution_background_end":',
+					'\t\t\t\t\t\tyield* emitOwnedToolItem(state, turn, event, "end");',
+					"\t\t\t\t\t\treturn;",
+					'\t\t\t\t\tcase "tool_execution_end":',
+					'\t\t\t\t\t\tyield* emitOwnedToolItem(state, turn, event, "end");',
+				].join("\n"),
+			],
+			[
+				["\t\t\t\tconst state = threadState;", "\t\t\t\tconst turn = state?.activeTurn ?? null;", '\t\t\t\tswitch (event["type"]) {'].join("\n"),
+				["\t\t\t\tconst state = threadState;", "\t\t\t\tconst turn = state?.activeTurn ?? null;", "\t\t\t\tif (turn !== null) yield* emitLateToolEnds();", '\t\t\t\tswitch (event["type"]) {'].join("\n"),
 			],
 		],
 	},

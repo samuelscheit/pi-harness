@@ -16,6 +16,13 @@
 // the turn its end message woke has settled (work.ts `wake`). `/jobs` lists the running jobs and
 // `/jobs stop <n>` stops one.
 //
+// The host's view of the call follows it: the call tells Pi it moved (`moveToBackground`), so its
+// `tool_execution_end` says `background: true` and t3 keeps its item running, and its real end
+// reaches the host as `tool_execution_background_end` (failed, completed or stopped, with its
+// result) before its end message wakes the session. t3 showed every such call "completed" with the
+// "moved to the background" text for good, also a workflow that failed after 1 s (2026-12-06,
+// thread f4714d9a: `ReferenceError: process is not defined`).
+//
 // Some tools (`BACKGROUND_TOOLS`: `workflow`) run long as a rule and their caller rarely needs the
 // result before other work: a model's call of one moves to the background at its first progress
 // update (which names what it started, e.g. a workflow's run and live view), at the latest after
@@ -42,6 +49,7 @@ import { join } from "node:path";
 import type { AgentToolResult, AgentToolUpdateCallback } from "@earendil-works/pi-agent-core";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
+	callEnd,
 	type DetachReason,
 	detachedText,
 	dropSession,
@@ -225,10 +233,12 @@ export default function background(pi: ExtensionAPI, options: BackgroundOptions 
 		output.open(job.log);
 		jobs.jobs.set(callId, job);
 		reportWork(jobs);
+		const moved = execution.moveToBackground();
 		void run.then((outcome) => {
 			// The log ends with the final output, also when a throttled write is still pending.
 			if ("result" in outcome) output.update(outcome.result);
 			output.write();
+			moved.end(callEnd(job, outcome));
 			if (!jobs.jobs.delete(callId)) return;
 			wake(jobs, [{ id: callId, content: finishedContent(finishedText(job, outcome, Date.now()), outcome), what: `the end of ${callId}` }]);
 		});

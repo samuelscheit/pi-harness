@@ -2035,7 +2035,7 @@ const { maxContextTokens, keepRecentTokens } = pi.getCompactionSettings() ?? {};
 
 Wrap the execution of every tool call the model makes, of any tool (built-in, extension or MCP). The wrapper runs after `tool_call` handlers and before `tool_result` handlers. `execution.execute(signal, onUpdate)` runs the call (through wrappers registered later); the tool's context gets that signal, so it is also the default signal of the tool's `ctx.executeTool()` calls. Calls a tool makes through `ctx.executeTool()` do not pass through wrappers. Wrappers nest in extension load order, the first outermost.
 
-A wrapper may return a result before the call ends: the turn goes on with it while the call keeps running. This is how a harness moves long calls to the background:
+A wrapper may return a result before the call ends: the turn goes on with it while the call keeps running. `execution.moveToBackground()` says so: that result's `tool_execution_end` carries `background: true`, and the returned handle's `end({ result, isError, stopped? })` reports the call's real end as `tool_execution_background_end` (once, after that `tool_execution_end`), so a host shows the call running until then and then how it really ended. This is how a harness moves long calls to the background:
 
 ```typescript
 pi.wrapToolExecution(async (execution, ctx) => {
@@ -2043,9 +2043,11 @@ pi.wrapToolExecution(async (execution, ctx) => {
   const running = execution.execute(own.signal, () => {});
   const first = await Promise.race([running, sleep(120_000).then(() => undefined)]);
   if (first) return first;
-  void running.then((result) =>
-    pi.sendMessage({ customType: "job", content: result.content, display: true }, { triggerTurn: true, deliverAs: "steer" }),
-  );
+  const moved = execution.moveToBackground();
+  void running.then((result) => {
+    moved.end({ result, isError: result.isError === true });
+    pi.sendMessage({ customType: "job", content: result.content, display: true }, { triggerTurn: true, deliverAs: "steer" });
+  });
   return { content: [{ type: "text", text: `${execution.toolName} moved to the background` }], details: undefined };
 });
 ```

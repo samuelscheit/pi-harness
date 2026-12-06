@@ -33,6 +33,7 @@ import {
 import type { VirtualModelDefinition } from "../virtual-models.ts";
 import type {
 	AgentBeforeSettleEvent,
+	BackgroundToolCall,
 	BeforeAgentStartCustomEvent,
 	BeforeAgentStartEvent,
 	BeforeAgentStartEventResult,
@@ -869,8 +870,14 @@ export class ExtensionRunner {
 		return resolve(0);
 	}
 
-	/** Run a model-issued tool call through the extensions' execution wrappers, in load order. */
-	executeToolCall(context: ExecuteToolCallContext): Promise<AgentToolResult<unknown>> {
+	/**
+	 * Run a model-issued tool call through the extensions' execution wrappers, in load order;
+	 * `moveToBackground` serves their `execution.moveToBackground()`.
+	 */
+	executeToolCall(
+		context: ExecuteToolCallContext,
+		moveToBackground: () => BackgroundToolCall,
+	): Promise<AgentToolResult<unknown>> {
 		const wrappers = this.extensions.flatMap((ext) => ext.toolExecutionWrappers ?? []);
 		const { toolCall } = context;
 		const run = (
@@ -887,6 +894,7 @@ export class ExtensionRunner {
 							signal,
 							onUpdate,
 							execute: (nextSignal, nextUpdate) => run(index + 1, nextSignal, nextUpdate),
+							moveToBackground,
 						},
 						this.createContext(),
 					)

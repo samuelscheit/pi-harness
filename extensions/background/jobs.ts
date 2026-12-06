@@ -8,7 +8,7 @@
 import { writeFileSync } from "node:fs";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { ImageContent } from "@earendil-works/pi-ai";
-import type { BackgroundWorkItem, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { BackgroundToolCallEnd, BackgroundWorkItem, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { Leftovers, Named } from "../bash/leftovers.ts";
 
 export const JOB_MESSAGE_TYPE = "background-job";
@@ -31,6 +31,8 @@ export interface Job {
 	log: string;
 	/** Stops the call: at the session's end, or with /jobs stop. */
 	controller: AbortController;
+	/** /jobs stop stopped it (a workflow's run is stopped through `workflow { stop }`, not this controller). */
+	stopped?: boolean;
 }
 
 /** A workflow run of the session, while it runs (../workflow). */
@@ -187,14 +189,24 @@ export function detachedText(job: Job, reason: DetachReason, output: string, now
 
 export type Outcome = { result: AgentToolResult<unknown> & { isError?: boolean } } | { error: unknown };
 
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/**
+ * How a job's call ended, for the host's view of the call (`tool_execution_background_end`): its
+ * result as the tool gave it, a thrown error as its message; stopped when /jobs stop or the
+ * session's end stopped it.
+ */
+export function callEnd(job: Pick<Job, "controller" | "stopped">, outcome: Outcome): BackgroundToolCallEnd {
+	const stopped = job.stopped === true || job.controller.signal.aborted;
+	const end = "error" in outcome ? { result: { content: [{ type: "text" as const, text: errorText(outcome.error) }], details: {} }, isError: true } : { result: outcome.result, isError: outcome.result.isError === true };
+	return stopped ? { ...end, stopped } : end;
+}
+
 /** The message a job's end sends: its call, how it ended and its result as the tool gives it. */
 export function finishedText(job: Pick<Job, "callId" | "toolName" | "input" | "startedAt">, outcome: Outcome, now: number): string {
 	const took = minutes(now - job.startedAt);
 	const head = `Your background ${callLabel(job.toolName, job.input)} (call ${job.callId})`;
-	if ("error" in outcome) {
-		const message = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
-		return `${head} failed after ${took}:\n\n${message}`;
-	}
+	if ("error" in outcome) return `${head} failed after ${took}:\n\n${errorText(outcome.error)}`;
 	const exit = (outcome.result as { structuredContent?: { exit_code?: number } }).structuredContent?.exit_code;
 	const code = exit === undefined ? "" : ` with exit code ${exit}`;
 	const status = outcome.result.isError ? `failed${code}` : "finished";

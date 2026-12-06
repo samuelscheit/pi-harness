@@ -34,6 +34,9 @@ export type {
 	// App keybindings (for custom editors)
 	AppKeybinding,
 	AutocompleteProviderFactory,
+	BackgroundToolCall,
+	BackgroundToolCallEnd,
+	BackgroundWorkItem,
 	// Events - Tool (ToolCallEvent types)
 	BashToolCallEvent,
 	BashToolResultEvent,
@@ -47,11 +50,10 @@ export type {
 	BoundaryContextPreview,
 	BoundaryResult,
 	BoundaryState,
-	BackgroundWorkItem,
 	BuildSystemPromptOptions,
 	CacheWarmingDecisionEvent,
-	CacheWarmingEvent,
 	CacheWarmingDecisionEventResult,
+	CacheWarmingEvent,
 	CompactionEntryDraft,
 	// Context
 	CompactOptions,

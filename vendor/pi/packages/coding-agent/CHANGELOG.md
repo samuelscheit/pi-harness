@@ -4,6 +4,7 @@
 
 ### Added
 
+- `execution.moveToBackground()` in `pi.wrapToolExecution` wrappers: a call that returns before it ends says so, its `tool_execution_end` carries `background: true`, and its real end (result, `isError`, `stopped`) arrives as `tool_execution_background_end`, so hosts no longer show such a call as finished with its interim result
 - `read` takes `tiles: true` to send an image at native resolution as a grid of overlapping tiles (at most the model's image size each, 16 per read, each labeled with its pixel box) and `region: {x, y, width, height}` to send one box of an image; a capped grid names the regions left to read
 - Added `compat.supportsStrictMode` for `google-generative-ai` and `google-vertex` models in `models.json`, so Gemini 3+ models served under IDs without the version can use strict tools ([#12321](https://github.com/earendil-works/pi/issues/12321))
 

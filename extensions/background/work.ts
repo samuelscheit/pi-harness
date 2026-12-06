@@ -59,6 +59,7 @@ function callItem(job: Job, run: Run | undefined): WorkItem {
 		...(run ? { url: run.url } : {}),
 		toolCallId: job.callId,
 		stop: async () => {
+			job.stopped = true;
 			if (run) return run.stop();
 			const killed = job.pgid !== undefined && signal(-job.pgid);
 			job.controller.abort(new Error(STOPPED));

@@ -24,6 +24,7 @@ import {
 	type AgentMessage,
 	type AgentState,
 	type AgentTool,
+	type AgentToolCall,
 	type AgentToolCallOutcome,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
@@ -128,7 +129,7 @@ import {
 	wrapRegisteredTools,
 } from "./extensions/index.ts";
 import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "./extensions/runner.ts";
-import type { BackgroundWorkItem } from "./extensions/types.ts";
+import type { BackgroundToolCall, BackgroundToolCallEnd, BackgroundWorkItem } from "./extensions/types.ts";
 import type { ForkBaseMeta } from "./fork-base.ts";
 import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
 import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "./messages.ts";
@@ -228,16 +229,31 @@ export function parseSkillBlock(text: string): ParsedSkillBlock | null {
 	};
 }
 
-/** Tool execution events of calls a tool made through `ctx.executeTool()` carry `parentToolCallId`. */
-type WithParentToolCallId<E> = E extends {
-	type: "tool_execution_start" | "tool_execution_update" | "tool_execution_end";
-}
+/**
+ * Tool execution events of calls a tool made through `ctx.executeTool()` carry `parentToolCallId`;
+ * the `tool_execution_end` of a call that moved to the background says `background: true`.
+ */
+type SessionToolExecutionEvent<E> = E extends { type: "tool_execution_start" | "tool_execution_update" }
 	? E & { parentToolCallId?: string }
-	: E;
+	: E extends { type: "tool_execution_end" }
+		? E & { parentToolCallId?: string; background?: true }
+		: E;
+
+/** The end of a call that moved to the background (`execution.moveToBackground()`). */
+export type ToolExecutionBackgroundEndEvent = {
+	type: "tool_execution_background_end";
+	toolCallId: string;
+	toolName: string;
+} & BackgroundToolCallEnd;
 
 /** Session-specific events that extend the core AgentEvent */
 export type AgentSessionEvent =
-	| WithParentToolCallId<Exclude<AgentEvent, { type: "agent_end" }>>
+	| SessionToolExecutionEvent<Exclude<AgentEvent, { type: "agent_end" }>>
+	/**
+	 * A call whose `tool_execution_end` said `background: true` ended: its result, whether it failed
+	 * and whether it was stopped. Comes after that `tool_execution_end`, once per call.
+	 */
+	| ToolExecutionBackgroundEndEvent
 	| {
 			type: "agent_end";
 			messages: AgentMessage[];
@@ -583,6 +599,11 @@ export class AgentSession {
 	private _cacheWarmingEmitted?: string;
 	/** Pending background work by extension key (`pi.setBackgroundWork`); kept across reloads. */
 	private _backgroundWork = new Map<string, readonly BackgroundWorkItem[]>();
+	/**
+	 * Calls moved to the background whose end was not emitted yet, by call id: whether their
+	 * `tool_execution_end` was emitted, and their end when it came first. Kept across reloads.
+	 */
+	private _backgroundToolCalls = new Map<string, { reported: boolean; end?: ToolExecutionBackgroundEndEvent }>();
 
 	// Tool registry for extension getTools/setTools
 	private _toolRegistry: Map<string, AgentTool> = new Map();
@@ -830,7 +851,8 @@ export class AgentSession {
 		this.agent.beforeToolCall = (context) => this._beforeToolCall(context);
 		this.agent.resolveTool = (name) => this._resolveDeferredTool(name);
 		this.agent.afterToolCall = (context) => this._afterToolCall(context);
-		this.agent.executeToolCall = (context) => this._extensionRunner.executeToolCall(context);
+		this.agent.executeToolCall = (context) =>
+			this._extensionRunner.executeToolCall(context, () => this._moveToBackground(context.toolCall));
 	}
 
 	/**
@@ -1526,7 +1548,12 @@ export class AgentSession {
 
 		// Emit to extensions first, then notify public listeners.
 		await this._emitExtensionEvent(event);
-		this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
+		if (event.type === "agent_end") this._emit({ ...event, willRetry: this._willRetryAfterAgentEnd(event) });
+		else if (event.type === "tool_execution_end" && this._backgroundToolCalls.has(event.toolCallId)) {
+			this._emit({ ...event, background: true });
+			this._backgroundToolCalls.get(event.toolCallId)!.reported = true;
+			this._emitBackgroundToolEnd(event.toolCallId);
+		} else this._emit(event);
 
 		// Handle session persistence
 		if (event.type === "message_end") {
@@ -1686,6 +1713,34 @@ export class AgentSession {
 	}
 
 	/** Emit extension events based on agent events */
+	/** A model-issued call goes on after its wrapper returned; see ToolExecution.moveToBackground. */
+	private _moveToBackground({ id, name }: AgentToolCall): BackgroundToolCall {
+		if (!this._backgroundToolCalls.has(id)) this._backgroundToolCalls.set(id, { reported: false });
+		return {
+			end: ({ result, isError, stopped }) => {
+				const call = this._backgroundToolCalls.get(id);
+				if (!call || call.end) return;
+				call.end = {
+					type: "tool_execution_background_end",
+					toolCallId: id,
+					toolName: name,
+					result,
+					isError,
+					...(stopped ? { stopped } : {}),
+				};
+				if (call.reported) this._emitBackgroundToolEnd(id);
+			},
+		};
+	}
+
+	/** Emit the end of call `id` that moved to the background, once both its `tool_execution_end` and its end came. */
+	private _emitBackgroundToolEnd(id: string): void {
+		const end = this._backgroundToolCalls.get(id)?.end;
+		if (!end) return;
+		this._backgroundToolCalls.delete(id);
+		this._emit(end);
+	}
+
 	private async _emitExtensionEvent(event: AgentEvent): Promise<void> {
 		if (event.type === "agent_start") {
 			this._turnIndex = 0;
@@ -1761,6 +1816,7 @@ export class AgentSession {
 				result: event.result,
 				isError: event.isError,
 				...(event.durationMs === undefined ? {} : { durationMs: event.durationMs }),
+				...(this._backgroundToolCalls.has(event.toolCallId) ? { background: true as const } : {}),
 			};
 			await this._extensionRunner.emit(extensionEvent);
 		}

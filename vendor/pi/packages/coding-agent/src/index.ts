@@ -22,6 +22,7 @@ export {
 	type PromptOptions,
 	parseSkillBlock,
 	type SessionStats,
+	type ToolExecutionBackgroundEndEvent,
 } from "./core/agent-session.ts";
 export { readStoredCredential } from "./core/auth-storage.ts";
 export type { CacheWarmingDecision, CacheWarmingStatus } from "./core/cache-warmer.ts";
@@ -69,6 +70,8 @@ export type {
 	AgentToolUpdateCallback,
 	AppKeybinding,
 	AutocompleteProviderFactory,
+	BackgroundToolCall,
+	BackgroundToolCallEnd,
 	BackgroundWorkItem,
 	BashToolCallEvent,
 	BeforeAgentStartCustomEvent,

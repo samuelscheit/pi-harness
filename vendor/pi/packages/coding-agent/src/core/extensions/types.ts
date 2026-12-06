@@ -764,13 +764,35 @@ export interface ToolExecution {
 	 * The tool's context gets `signal`, so it is also the default signal of its `ctx.executeTool()` calls.
 	 */
 	execute(signal: AbortSignal | undefined, onUpdate: AgentToolUpdateCallback): Promise<AgentToolResult<unknown>>;
+	/**
+	 * Move the call to the background before returning a result that is not its end: the turn goes on
+	 * with that result, whose `tool_execution_end` says `background: true`, and the returned handle
+	 * reports the call's real end as `tool_execution_background_end`.
+	 */
+	moveToBackground(): BackgroundToolCall;
+}
+
+/** How a call that moved to the background ended. */
+export interface BackgroundToolCallEnd {
+	/** Its result, as its tool gave it (a thrown error as its message). */
+	result: AgentToolResult<unknown>;
+	isError: boolean;
+	/** It ended because it was stopped (by the user, or the session's end). */
+	stopped?: boolean;
+}
+
+/** A call that went on after its wrapper returned ({@link ToolExecution.moveToBackground}). */
+export interface BackgroundToolCall {
+	/** Report the call's end (`tool_execution_background_end`, after its `tool_execution_end`); only the first end counts. */
+	end(end: BackgroundToolCallEnd): void;
 }
 
 /**
  * Wraps the execution of every tool call the model makes, of any tool: built-in, extension or MCP.
  * Calls a tool makes through `ctx.executeTool()` do not pass through it. It runs after `tool_call`
  * handlers and before `tool_result` handlers, and may return a result before the call ends: the
- * turn then goes on with that result while the call keeps running.
+ * turn then goes on with that result while the call keeps running (`execution.moveToBackground()`
+ * says so, and reports its real end).
  */
 export type ToolExecutionWrapper = (
 	execution: ToolExecution,
@@ -1227,6 +1249,8 @@ export interface ToolExecutionEndEvent {
 	durationMs?: number;
 	/** Set when another tool (for example a codemode script) made this call. */
 	parentToolCallId?: string;
+	/** The call moved to the background ({@link ToolExecution.moveToBackground}): `result` is what the turn goes on with, not its end. */
+	background?: true;
 }
 
 // ============================================================================

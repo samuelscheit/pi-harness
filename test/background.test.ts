@@ -9,10 +9,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, before, beforeEach, describe, test } from "node:test";
 import { fauxAssistantMessage, fauxToolCall, getApiProvider, registerApiProvider, registerFauxProvider, type FauxResponseStep } from "@earendil-works/pi-ai/compat";
-import { type AgentSession, createAgentSession, DefaultResourceLoader, type ExtensionAPI, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { type AgentSession, type AgentSessionEvent, createAgentSession, DefaultResourceLoader, type ExtensionAPI, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import background from "../extensions/background/index.ts";
-import { callLabel, detachedText, finishedContent, finishedText, JOB_MESSAGE_TYPE, type Job, sessionJobs } from "../extensions/background/jobs.ts";
+import { callEnd, callLabel, detachedText, finishedContent, finishedText, JOB_MESSAGE_TYPE, type Job, sessionJobs } from "../extensions/background/jobs.ts";
+import { releaseWork, stopItem, workItems } from "../extensions/background/work.ts";
 
 const job = (overrides: Partial<Job> = {}): Job => ({
 	callId: "c1",
@@ -60,6 +61,26 @@ describe("messages and state", () => {
 		const image = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
 		assert.deepEqual(finishedContent("t", { result: { content: [{ type: "text", text: "x" }, image], details: undefined } }), [{ type: "text", text: "t" }, image]);
 		assert.equal(finishedContent("t", { error: new Error("x") }), "t");
+	});
+
+	test("a job's end for the host: the tool's result, a thrown error as its message, stopped by /jobs stop or the session's end", () => {
+		const result = { content: [{ type: "text" as const, text: "ok" }], details: { a: 1 } };
+		assert.deepEqual(callEnd(job(), { result }), { result, isError: false });
+		assert.deepEqual(callEnd(job(), { result: { ...result, isError: true } }), { result: { ...result, isError: true }, isError: true });
+		assert.deepEqual(callEnd(job(), { error: new Error("ReferenceError: process is not defined") }), {
+			result: { content: [{ type: "text", text: "ReferenceError: process is not defined" }], details: {} },
+			isError: true,
+		});
+		assert.deepEqual(callEnd(job(), { error: "plain" }), { result: { content: [{ type: "text", text: "plain" }], details: {} }, isError: true });
+		// A workflow stopped by /jobs stop ends without an error (its run says "stopped"): it is still stopped.
+		assert.deepEqual(callEnd(job({ stopped: true }), { result }), { result, isError: false, stopped: true });
+		const aborted = new AbortController();
+		aborted.abort(new Error("the session ended"));
+		assert.deepEqual(callEnd(job({ controller: aborted }), { error: new Error("slow: aborted") }), {
+			result: { content: [{ type: "text", text: "slow: aborted" }], details: {} },
+			isError: true,
+			stopped: true,
+		});
 	});
 
 	test("session state made by an older release gets the fields a newer one added, and keeps its own", () => {
@@ -132,14 +153,17 @@ function tools(pi: ExtensionAPI) {
 		name: "slow",
 		label: "slow",
 		description: "Sleeps.",
-		parameters: Type.Object({ ms: Type.Number(), text: Type.String(), image: Type.Optional(Type.Boolean()) }),
+		parameters: Type.Object({ ms: Type.Number(), text: Type.String(), image: Type.Optional(Type.Boolean()), outcome: Type.Optional(Type.String()) }),
 		async execute(id, params, signal, onUpdate) {
 			const call: SlowCall = { signal, ended: false };
 			slowCalls.set(id, call);
 			onUpdate?.({ content: [{ type: "text", text: `progress of ${params.text}` }], details: undefined });
 			await sleep(params.ms, signal);
 			call.ended = true;
-			return { content: [{ type: "text", text: `slept: ${params.text}` }, ...(params.image ? [{ type: "image" as const, data: PNG, mimeType: "image/png" }] : [])], details: { text: params.text } };
+			// `throw`: the tool fails by throwing; `error`: it reports a failure (a command's non-zero exit).
+			if (params.outcome === "throw") throw new Error(`slow: ${params.text} broke`);
+			const isError = params.outcome === "error" ? { isError: true, structuredContent: { exit_code: 2 } } : {};
+			return { content: [{ type: "text", text: `slept: ${params.text}` }, ...(params.image ? [{ type: "image" as const, data: PNG, mimeType: "image/png" }] : [])], details: { text: params.text }, ...isError };
 		},
 	});
 	pi.registerTool({
@@ -203,6 +227,19 @@ function workEvents(s: AgentSession): number[] {
 	});
 	return seen;
 }
+type ToolEnd = Extract<AgentSessionEvent, { type: "tool_execution_end" | "tool_execution_background_end" }>;
+/** What the host hears of the calls (tool_execution_end and tool_execution_background_end) and of each run's start, in order. */
+function hostView(s: AgentSession): { ends: ToolEnd[]; order: string[] } {
+	const view = { ends: [] as ToolEnd[], order: [] as string[] };
+	s.subscribe((event) => {
+		if (event.type === "agent_start") view.order.push("agent_start");
+		if (event.type !== "tool_execution_end" && event.type !== "tool_execution_background_end") return;
+		view.ends.push(event);
+		view.order.push(event.type === "tool_execution_end" && event.background ? "tool_execution_end (background)" : event.type);
+	});
+	return view;
+}
+const backgroundEnds = (view: { ends: ToolEnd[] }) => view.ends.flatMap((e) => (e.type === "tool_execution_background_end" ? [e] : []));
 const onlyCall = () => {
 	assert.equal(slowCalls.size, 1);
 	return [...slowCalls.values()][0]!;
@@ -212,6 +249,7 @@ describe("long tool calls move to the background", () => {
 	test("after the limit: the tool returns the output so far, the run ends, and the call's end wakes the session with its result", async () => {
 		const s = await newSession();
 		const work = workEvents(s);
+		const host = hostView(s);
 		let wakeSeen = "";
 		respond(slow(1200, "build"), fauxAssistantMessage("It runs in the background."), (context) => {
 			wakeSeen = JSON.stringify(context.messages.at(-1));
@@ -235,6 +273,64 @@ describe("long tool calls move to the background", () => {
 		assert.equal(jobsOf(s).size, 0);
 		assert.deepEqual(work, [1, 0]);
 		assert.equal(readFileSync(running!.log, "utf8"), "slept: build", "the log ends with the final output");
+		// The host saw the call move, then its real end with the tool's own result, before the run it woke.
+		assert.deepEqual(host.order, ["agent_start", "tool_execution_end (background)", "tool_execution_background_end", "agent_start"]);
+		const [moved, ended] = host.ends;
+		assert.ok(moved?.type === "tool_execution_end");
+		assert.equal(moved.isError, false);
+		assert.equal(textOf(moved.result.content), detached);
+		assert.deepEqual(ended, { type: "tool_execution_background_end", toolCallId: moved.toolCallId, toolName: "slow", result: { content: [{ type: "text", text: "slept: build" }], details: { text: "build" } }, isError: false });
+	});
+
+	test("the host hears how a background call really ended: a thrown error, a reported failure, both with their output", async () => {
+		const s = await newSession();
+		const host = hostView(s);
+		respond(call("slow", { ms: 600, text: "a", outcome: "throw" }), call("slow", { ms: 700, text: "b", outcome: "error" }), fauxAssistantMessage("Both in the background."), fauxAssistantMessage("Seen."), fauxAssistantMessage("Seen too."));
+		await s.prompt("go");
+		await until("both ends", () => backgroundEnds(host).length === 2);
+		const [thrown, reported] = backgroundEnds(host);
+		assert.deepEqual(thrown, { type: "tool_execution_background_end", toolCallId: thrown!.toolCallId, toolName: "slow", result: { content: [{ type: "text", text: "slow: a broke" }], details: {} }, isError: true });
+		assert.equal(reported?.isError, true);
+		assert.equal(textOf(reported!.result.content), "slept: b");
+		assert.deepEqual(reported!.result.structuredContent, { exit_code: 2 }, "a command's exit code comes along");
+		assert.ok(!("stopped" in reported!));
+		const moved = host.ends.filter((e) => e.type === "tool_execution_end");
+		assert.deepEqual(moved.map((e) => [e.toolCallId, e.type === "tool_execution_end" && e.background, e.isError]), [[thrown!.toolCallId, true, false], [reported!.toolCallId, true, false]]);
+		await until("the wake runs", () => !s.isStreaming && reports(s).length === 2);
+		assert.match(textOf(reports(s)[0]!.content), /failed after \d s:\n\nslow: a broke$/);
+	});
+
+	test("a call /jobs stop stopped, or the session's end, ends stopped", async () => {
+		const s = await newSession();
+		const host = hostView(s);
+		respond(slow(30_000, "a"), slow(30_000, "b"), fauxAssistantMessage("Both in the background."), fauxAssistantMessage("Stopped one."));
+		await s.prompt("go");
+		const jobs = sessionJobs(s.sessionManager.getSessionId());
+		const [a, b] = [...jobs.jobs.values()];
+		assert.match(await stopItem(workItems(jobs), a!.callId), /^Stopped slow: /);
+		await until("a's end", () => backgroundEnds(host).length === 1);
+		assert.deepEqual(backgroundEnds(host)[0], { type: "tool_execution_background_end", toolCallId: a!.callId, toolName: "slow", result: { content: [{ type: "text", text: "slow: aborted" }], details: {} }, isError: true, stopped: true });
+		await until("the wake run", settled(s, "Stopped one."));
+		await s.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+		await until("b's end", () => backgroundEnds(host).length === 2);
+		assert.deepEqual(backgroundEnds(host)[1], { type: "tool_execution_background_end", toolCallId: b!.callId, toolName: "slow", result: { content: [{ type: "text", text: "slow: aborted" }], details: {} }, isError: true, stopped: true });
+	});
+
+	test("a delegated child that released its work: the call still ends for the host with its result", async () => {
+		const s = await newSession();
+		const host = hostView(s);
+		const items: unknown[] = [];
+		s.subscribe((event) => {
+			if (event.type === "background_work") items.push(...event.items);
+		});
+		respond(slow(800, "miri"), fauxAssistantMessage("Submitted; it runs on."), fauxAssistantMessage("Done."));
+		await s.prompt("go");
+		releaseWork(sessionJobs(s.sessionManager.getSessionId()), true);
+		assert.equal((items.at(-1) as { awaited?: boolean }).awaited, false, "its work holds no result");
+		await until("its end", () => backgroundEnds(host).length === 1);
+		assert.equal(backgroundEnds(host)[0]!.isError, false);
+		assert.equal(textOf(backgroundEnds(host)[0]!.result.content), "slept: miri");
+		await until("the wake run", settled(s, "Done."));
 	});
 
 	test("a user message moves it at once; the agent reads the message with the result", async () => {
@@ -331,6 +427,7 @@ describe("long tool calls move to the background", () => {
 	test("a fast call is untouched: its own result, details and updates; no job, no log, no background work", async () => {
 		const s = await newSession();
 		const work = workEvents(s);
+		const host = hostView(s);
 		const updates: string[] = [];
 		s.subscribe((event) => {
 			if (event.type === "tool_execution_update") updates.push(textOf(event.partialResult.content));
@@ -347,6 +444,7 @@ describe("long tool calls move to the background", () => {
 		assert.equal(existsSync(join(dir, "logs")), false);
 		await new Promise((r) => setTimeout(r, DETACH_MS + 100));
 		assert.equal(reports(s).length, 0);
+		assert.deepEqual(host.order, ["agent_start", "tool_execution_end"], "its end is its real end: not in the background");
 	});
 
 	test("a tool of the background set starts there at once, and its result arrives as a message; called nested, it stays in the foreground", async () => {
