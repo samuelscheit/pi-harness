@@ -1,6 +1,7 @@
 // The commands a set of changed paths affects, from a configuration's rules (config.ts). Shared by
 // `test_changed` (an agent's own changes) and the verifier (what landed on the target).
 
+import { dirname } from "node:path/posix";
 import { shellQuote } from "../lib/process.ts";
 import { globRegex, type LandConfig, matches } from "./config.ts";
 
@@ -9,7 +10,7 @@ export interface Affected {
 	commands: string[];
 	/** The changed paths no rule matched (nothing runs for them). */
 	unmatched: string[];
-	/** A path that matched `everything`, when one did: then its commands are all that runs. */
+	/** A path that matched `everything`, when one did: its commands run besides the rules'. */
 	everything?: string;
 }
 
@@ -37,6 +38,7 @@ function ruleCommands(rule: LandConfig["rules"][number], paths: readonly string[
 			commands.push(
 				template.replace(/\{(\w+)\}/g, (whole, name: string) => {
 					if (name === "files") return files.map(shellQuote).join(" ");
+					if (name === "dirs") return [...new Set(files.map((file) => dirname(file)))].map(shellQuote).join(" ");
 					// A capture another glob of the rule names but this path's glob did not: left as written.
 					return name in captures ? captures[name]! : whole;
 				}),
@@ -46,10 +48,13 @@ function ruleCommands(rule: LandConfig["rules"][number], paths: readonly string[
 }
 
 export function affectedCommands(config: LandConfig, paths: readonly string[]): Affected {
-	const everything = config.everything && paths.find((path) => matches(config.everything!.match, path));
-	if (everything) return { commands: [...new Set(config.everything!.run)], unmatched: [], everything };
 	const hit = new Set<string>();
 	const commands = new Set<string>();
 	for (const rule of config.rules) for (const command of ruleCommands(rule, paths, hit)) commands.add(command);
-	return { commands: [...commands], unmatched: paths.filter((path) => !hit.has(path)) };
+	const everything = config.everything && paths.find((path) => matches(config.everything!.match, path));
+	if (everything) {
+		for (const path of paths) if (matches(config.everything!.match, path)) hit.add(path);
+		for (const command of config.everything!.run) commands.add(command);
+	}
+	return { commands: [...commands], unmatched: paths.filter((path) => !hit.has(path)), ...(everything ? { everything } : {}) };
 }

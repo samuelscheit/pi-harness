@@ -13,17 +13,20 @@
 //       { "match": ["rust/crates/{crate}/**"], "run": ["cargo test -p {crate}"] },
 //       { "match": ["site/**"], "exclude": ["site/**/*.md"], "run": ["cd site && bun test {files}"] }
 //     ],
-//     "everything": { "match": ["Cargo.lock", "rust-toolchain.toml"], "run": ["cargo test --workspace"] },
+//     "everything": { "match": ["Cargo.lock", "rust-toolchain.toml"], "run": ["cargo test --workspace --no-run"] },
 //     "full": ["cargo test --workspace", "lake build"],   // the whole suite: verifier only
 //     "fullTimeoutMinutes": 180,
 //     "verifier": { "pollSeconds": 15, "idleLoad": 0.25, "idleMinutes": 20, "fullEveryHours": 24,
 //                   "nightlyHour": 3, "notifyThread": "<T3 thread id of the orchestrator>",
-//                   "worktree": "<path of the verifier's own checkout>" }
+//                   "worktree": "<path of the verifier's own checkout>",
+//                   "setup": "scripts/worktree-setup.sh",      // once, when its checkout is made
+//                   "prepare": "cargo xtask codegen abi" }     // at each commit it checks out
 //   }
 //
 // Globs are anchored at the repository root: `*` matches within one path segment, `**` any number of
 // segments, `?` one character, `{a,b}` either, and `{name}` one whole or partial segment captured as
-// `name` for the commands (`{files}` in a command is the matched files, quoted).
+// `name` for the commands. In a command, `{files}` is the matched files and `{dirs}` their folders,
+// each quoted. A path matching `everything` adds its commands to the rules' (a lockfile change).
 
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -51,6 +54,10 @@ export interface VerifierConfig {
 	notifyThread?: string;
 	/** The verifier's own checkout; default ~/.pi/agent/land/<repo>/worktree. */
 	worktree?: string;
+	/** Run once in the verifier's checkout when it is made (seed caches, install dependencies). */
+	setup?: string;
+	/** Run in the verifier's checkout at each commit it checks out (generated files); a failure fails that commit's commands. */
+	prepare?: string;
 }
 
 export interface LandConfig {
@@ -122,6 +129,8 @@ export function parseConfig(text: string): LandConfig {
 			nightlyHour: number(v.nightlyHour, 3, "verifier.nightlyHour"),
 			notifyThread: typeof v.notifyThread === "string" && v.notifyThread ? v.notifyThread : undefined,
 			worktree: typeof v.worktree === "string" && v.worktree ? v.worktree : undefined,
+			setup: strings(v.setup, "verifier.setup")[0],
+			prepare: strings(v.prepare, "verifier.prepare")[0],
 		},
 	};
 }
@@ -168,7 +177,7 @@ export function globRegex(glob: string): Glob {
 			if (end < 0) throw new Error(`${CONFIG_PATH}: unclosed { in glob ${glob}`);
 			const body = glob.slice(i + 1, end);
 			if (/^[A-Za-z_]\w*$/.test(body)) {
-				if (body === "files") throw new Error(`${CONFIG_PATH}: {files} is reserved, not a capture (glob ${glob})`);
+				if (body === "files" || body === "dirs") throw new Error(`${CONFIG_PATH}: {${body}} is reserved, not a capture (glob ${glob})`);
 				names.push(body);
 				source += "([^/]+)";
 			} else source += `(?:${body.split(",").map(escape).join("|")})`;

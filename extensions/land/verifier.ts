@@ -117,9 +117,13 @@ export class Verifier {
 		return sha;
 	}
 
-	/** The verifier's checkout at `sha`, made on first use, sparse like the main checkout. */
+	/** `verifier.prepare`'s failure at the commit checked out, which fails every command there. */
+	private unprepared: RunResult | undefined;
+
+	/** The verifier's checkout at `sha`, made on first use (sparse like the main checkout, then `setup`), then `prepare`. */
 	async checkoutAt(sha: string): Promise<void> {
-		if (!existsSync(join(this.worktree, ".git"))) {
+		const made = !existsSync(join(this.worktree, ".git"));
+		if (made) {
 			mkdirSync(dirname(this.worktree), { recursive: true });
 			await git(this.repo, ["worktree", "prune"], { check: false });
 			await git(this.repo, ["worktree", "add", "--force", "--detach", "--no-checkout", this.worktree, sha]);
@@ -130,9 +134,21 @@ export class Verifier {
 			}
 		}
 		await git(this.worktree, ["checkout", "--quiet", "--force", "--detach", sha]);
+		const { setup, prepare } = this.config.verifier;
+		const timeoutMs = this.config.timeoutMinutes * 60_000;
+		if (made && setup) {
+			const result = await this.deps.run(setup, this.worktree, { timeoutMs, background: false });
+			if (result.exitCode !== 0) this.log(`setup failed (${result.exitCode}): ${tail(result.output, 10)}`);
+		}
+		this.unprepared = undefined;
+		if (prepare) {
+			const result = await this.deps.run(prepare, this.worktree, { timeoutMs, background: false });
+			if (result.exitCode !== 0) this.unprepared = { ...result, output: `verifier.prepare \`${prepare}\` failed at ${sha.slice(0, 10)}:\n${result.output}` };
+		}
 	}
 
 	private async exec(command: string, kind: Red["kind"]): Promise<RunResult> {
+		if (this.unprepared) return this.unprepared;
 		const minutes = kind === "full" ? this.config.fullTimeoutMinutes : this.config.timeoutMinutes;
 		return this.deps.run(command, this.worktree, { timeoutMs: minutes * 60_000, background: kind === "full" });
 	}

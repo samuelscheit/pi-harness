@@ -29,6 +29,7 @@ function run(file: string, args: string[], input: string, timeoutMs = 60_000): P
 			const code = error ? (typeof (error as any).code === "number" ? (error as any).code : 1) : 0;
 			resolve({ code, stdout: String(stdout), stderr: String(stderr || (error && !stderr ? error.message : "")) });
 		});
+		child.stdin?.on("error", () => {}); // the program may exit before reading it
 		child.stdin?.end(input);
 	});
 }

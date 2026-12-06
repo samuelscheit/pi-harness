@@ -356,6 +356,29 @@ describe("verifier", () => {
 		assert.equal(h.starts[0]!.base, "origin/main");
 	});
 
+	test("setup runs once when the checkout is made, prepare at every commit; a failing prepare fails that commit", async () => {
+		const h = harness({}, { files: { "prepare.sh": 'test "$(cat a/state 2>/dev/null)" != broken-gen || { echo gen failed; exit 1; }\necho >> ../prepared.log\n' } });
+		const config = JSON.parse(git(h.f.main, "show", "main:.pi/land.json"));
+		config.verifier.setup = "echo >> ../setup.log";
+		config.verifier.prepare = "sh prepare.sh";
+		commit(h.f.main, { ".pi/land.json": JSON.stringify(config) }, "setup and prepare");
+		const v = await h.verifier();
+		await v.tick();
+		const c1 = await h.landAs("T1", { "a/x": "1" });
+		await v.tick();
+		const log = (name: string) => readFileSync(join(v.worktree, "..", name), "utf8").split("\n").length - 1;
+		assert.equal(log("setup.log"), 1);
+		assert.equal(log("prepared.log"), 1);
+		await h.landAs("T2", { "a/state": "broken-gen" });
+		await v.tick();
+		const [red] = readReds(common(h)).open;
+		assert.equal(red!.culprit!.landing!.thread, "T2");
+		assert.match(red!.output, /verifier\.prepare `sh prepare\.sh` failed[\s\S]*gen failed/);
+		assert.equal(red!.lastGood, c1);
+		assert.equal(log("setup.log"), 1, "setup ran once");
+		assert.equal(h.calls.filter((c) => c.command === "sh check.sh a" && c.sha !== c1).length, 0, "no command ran where prepare failed");
+	});
+
 	test("the verifier's checkout is sparse like the main checkout", async () => {
 		const h = harness({}, { files: { "a/x": "1", "b/x": "1" } });
 		git(h.f.main, "sparse-checkout", "set", "--cone", "a", ".pi");

@@ -25,6 +25,7 @@ describe("affected commands", () => {
 				{ match: ["site/**"], exclude: ["site/**/*.md"], run: ["cd site && bun test {files}"] },
 				{ match: ["**/*.{lean,olean}", "lake*"], run: "lake build" },
 				{ match: ["docs/?.txt"], run: "check-docs" },
+				{ match: ["src/Law/**/*.lf"], run: "kernel test {dirs}" },
 			],
 			everything: { match: ["Cargo.lock", "rust-toolchain.toml"], run: ["cargo test --workspace"] },
 		}),
@@ -47,11 +48,19 @@ describe("affected commands", () => {
 		assert.deepEqual(affectedCommands(config, ["docs/ab.txt", "x/docs/a.txt", "rust/crates/a"]).commands, []);
 	});
 
-	test("a path matching `everything` runs only its commands", () => {
+	test("a path matching `everything` adds its commands to the rules'", () => {
 		const affected = affectedCommands(config, ["rust/crates/a/x.rs", "Cargo.lock"]);
-		assert.deepEqual(affected.commands, ["cargo test --workspace"]);
+		assert.deepEqual(affected.commands, ["cargo test -p a", "cargo test --workspace"]);
 		assert.equal(affected.everything, "Cargo.lock");
-		assert.equal(affectedCommands(config, ["sub/Cargo.lock"]).everything, undefined);
+		assert.deepEqual(affected.unmatched, []);
+		const nested = affectedCommands(config, ["sub/Cargo.lock"]);
+		assert.equal(nested.everything, undefined);
+		assert.deepEqual(nested.unmatched, ["sub/Cargo.lock"]);
+	});
+
+	test("{dirs} is the matched files' folders, each once", () => {
+		const { commands } = affectedCommands(config, ["src/Law/BGB/A/x.lf", "src/Law/BGB/A/y.lf", "src/Law/HGB/z.lf"]);
+		assert.deepEqual(commands, ["kernel test 'src/Law/BGB/A' 'src/Law/HGB'"]);
 	});
 
 	test("invalid configurations name their field", () => {
@@ -61,6 +70,7 @@ describe("affected commands", () => {
 		assert.throws(() => parseConfig(JSON.stringify({ rules: [{ match: ["a/**"] }] })), /rules\[0\] needs match and run/);
 		assert.throws(() => parseConfig(JSON.stringify({ rules: [{ match: ["a/{x"], run: "y" }] })), /unclosed/);
 		assert.throws(() => parseConfig(JSON.stringify({ rules: [{ match: ["{files}/x"], run: "y" }] })), /reserved/);
+		assert.throws(() => parseConfig(JSON.stringify({ rules: [{ match: ["{dirs}/x"], run: "y" }] })), /reserved/);
 		assert.throws(() => parseConfig(JSON.stringify({ verifier: { pollSeconds: 0 } })), /pollSeconds/);
 		const defaults = parseConfig("{}");
 		assert.equal(defaults.target, "main");

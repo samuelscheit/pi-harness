@@ -26,8 +26,11 @@ node ~/.pi/agent/harness/current/extensions/land/cli.ts test-changed [--dry-run]
 
 The schema is documented at the top of [config.ts](../extensions/land/config.ts). Globs are anchored at
 the repository root: `*` one segment, `**` any depth, `{a,b}` alternatives, `{name}` a captured segment
-used in the command (`cargo test -p {crate}`), `{files}` the matched files. A path matching
-`everything` (Cargo.lock, toolchain files) runs only `everything.run`. `full` is the whole suite.
+used in the command (`cargo test -p {crate}`), `{files}` the matched files, `{dirs}` their folders. A
+path matching `everything` (Cargo.lock, toolchain files) adds `everything.run` to the rules' commands.
+`full` is the whole suite. `verifier.setup` runs once in the verifier's checkout when it is made,
+`verifier.prepare` at every commit it checks out (generated files); a failing prepare fails that
+commit's commands.
 
 ## Verifier
 
