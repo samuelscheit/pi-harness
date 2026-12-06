@@ -32,6 +32,7 @@ The design is grounded in a literature and source-code survey of how other harne
 | Bash | Long commands move to the background after 2 minutes and wake the agent when they finish; a guard against orphaned background processes; `tool <name>` calls any agent tool from a shell script | [tools.md](docs/tools.md#bash) |
 | Goal | `/goal <objective>` (or the agent's `goal` tool) keeps a session working until the objective is achieved, its check passes, it is blocked, or its budget is spent; with background jobs running, the agent does the independent steps instead of waiting | [goal.md](docs/goal.md) |
 | Workflows | The agent writes TypeScript scripts that do a procedure in code and call a model only for judgments (`llm()`, `delegate()`); saved workflows become tools; `fix_loop` hands a failing check to a cheaper child agent | [tools.md](docs/tools.md#workflow-and-fix_loop) |
+| Landing | `land` rebases and advances the target atomically in seconds without tests; `test_changed` runs only the tests a worktree's changes affect; a launchd verifier tests the target after each landing, bisects a red to its landing and sends the fix request to that thread | [landing.md](docs/landing.md) |
 | Other tools | `ask_user` that waits for the answer or a chat reply, `web_search` / `web_fetch` through Anthropic server tools, layered [pi-lens](https://github.com/apmantza/pi-lens) configuration (LSP, linters, structural search) | [tools.md](docs/tools.md) |
 
 ## How it fits together
@@ -104,6 +105,7 @@ npm run metrics -- --since 2026-11-01   # the stats report from a shell
 - [Releases and hot reload](docs/releases.md)
 - [Tools](docs/tools.md): bash, workflows, `ask_user`, web, pi-lens
 - [Goal](docs/goal.md): `/goal` and the end-of-turn check
+- [Landing](docs/landing.md): `land`, `test_changed`, `.pi/land.json` and the verifier
 - [Metrics and dashboard](docs/metrics.md)
 - [Self-improvement](docs/self-improvement.md): notes, dreaming, changelog
 - [Roadmap and open questions](docs/roadmap.md)
