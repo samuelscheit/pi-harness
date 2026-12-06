@@ -214,7 +214,9 @@ async function main(): Promise<number> {
 			mkdirSync(join(homedir(), ".pi", "agent", "land", basename(repo)), { recursive: true });
 			const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: homedir(), LANG: process.env.LANG ?? "en_US.UTF-8", T3CODE_CLI_PATH: t3Cli() };
 			writeFileSync(plistPath(repo), plist(repo, process.execPath, harnessCli(), env));
+			// `bootout` returns before the old job is gone, and a `bootstrap` meanwhile fails (EIO).
 			launchctl("bootout", `${domain()}/${label(repo)}`);
+			for (let i = 0; i < 100 && !/Could not find service/.test(launchctl("print", `${domain()}/${label(repo)}`)); i++) execFileSync("sleep", ["0.1"]);
 			const out = launchctl("bootstrap", domain(), plistPath(repo));
 			console.log(`${out.trim() ? `${out.trim()}\n` : ""}installed ${plistPath(repo)}\n${status(repo)}`);
 			return 0;

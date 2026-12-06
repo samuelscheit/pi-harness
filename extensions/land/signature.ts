@@ -25,6 +25,8 @@ const NOISE: [RegExp, string][] = [
 	[/\(\d+,\s*\d+\)/g, "(<n>)"],
 	[/\b(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):\d+/g, "$1:<port>"],
 	[/\b(port|pid)[ =:]+\d+/gi, "$1 <n>"],
+	// A thread or process id in parentheses (Rust's `thread 'x' (22162024) panicked`).
+	[/\(\d+\)/g, "(<n>)"],
 	[/\b\d+(\.\d+)?\s*(ns|µs|us|ms|s|sec|secs|seconds|m|min|minutes)\b/g, "<duration>"],
 ];
 

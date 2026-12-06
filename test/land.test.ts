@@ -119,6 +119,13 @@ describe("affected commands", () => {
 		assert.throws(() => parseConfig(JSON.stringify({ rules: [{ match: ["a/**"], run: "x {crates}" }] })), /cargo/);
 	});
 
+	test("signatures: a Rust thread id, a line number and the checkout's path do not tell two runs apart", async () => {
+		const { signature } = await import("../extensions/land/signature.ts");
+		const run = (thread: number, line: number, root: string) => signature(`thread 'case' (${thread}) panicked at ${root}/lexde-cli/tests/daemon_session.rs:${line}:9:\ntest case ... FAILED\ntest result: FAILED. 7 passed; 1 failed; finished in 21.12s`);
+		assert.deepEqual(run(22162024, 168, "/Users/u/.pi/agent/land/lf/worktree/rust"), run(918, 170, "/Users/u/.t3/worktrees/lf/t3-x/rust"));
+		assert.deepEqual(run(1, 1, "/a/b/rust"), ["test case ... FAILED", "thread 'case' (<n>) panicked at …/tests/daemon_session.rs:<n>:"]);
+	});
+
 	test("invalid configurations name their field", () => {
 		assert.throws(() => parseConfig("{"), /not JSON/);
 		assert.throws(() => parseConfig(JSON.stringify({ mode: "merge" })), /mode must be/);
