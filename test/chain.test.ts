@@ -2,26 +2,28 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { backgroundedChains, chainRefusal, chainRewrite } from "../extensions/bash/chain.ts";
 
-describe("rewritten: only the last command of a backgrounded chain goes to the background", () => {
+describe("rewritten: the setup of a backgrounded chain runs in the foreground, in a subshell", () => {
 	for (const [command, rewritten] of [
-		["cd /repo && (long job > log 2>&1; echo EXIT $? >> log) & echo started", "cd /repo && { (long job > log 2>&1; echo EXIT $? >> log) & }; echo started"],
-		["cd x && make > log 2>&1 &\nsed -n 1,5p a.txt", "cd x && { make > log 2>&1 & };\nsed -n 1,5p a.txt"],
-		["a && b || c &", "a && b || { c & };"],
-		["a && b &\nc && d & # both", "a && { b & };\nc && { d & }; # both"],
+		["cd /repo && (long job > log 2>&1; echo EXIT $? >> log) & echo started", " ( cd /repo && { (long job > log 2>&1; echo EXIT $? >> log) & } ); echo started"],
+		["cd x && make > log 2>&1 &\nsed -n 1,5p a.txt", " ( cd x && { make > log 2>&1 & } );\nsed -n 1,5p a.txt"],
+		["a && b || c &", " ( a && b || { c & } );"],
+		["a && b &\nc && d & # both", " ( a && { b & } );\n ( c && { d & } ); # both"],
 		// A heredoc of the chain stays below its line; the edit runs in the foreground.
-		["cd x && tool edit - <<'EOF' && (timeout 1500 ./run > log 2>&1) &\na.ts\nEOF\nls", "cd x && tool edit - <<'EOF' && { (timeout 1500 ./run > log 2>&1) & };\na.ts\nEOF\nls"],
-		["out=$(cd x && make &)", "out=$(cd x && { make & };)"],
-		["{ cd x && make & }", "{ cd x && { make & }; }"],
-		["( cd x && make & )", "( cd x && { make & }; )"],
-		["if true; then cd x && make & fi", "if true; then cd x && { make & }; fi"],
-		// One chain changes directory, the other does not.
-		["cd a && x &\nb && y &", "cd a && { x & };\nb && { y & };"],
+		["cd x && tool edit - <<'EOF' && (./run > log 2>&1) &\na.ts\nEOF\nls", " ( cd x && tool edit - <<'EOF' && { (./run > log 2>&1) & } );\na.ts\nEOF\nls"],
+		// `$(` and `(` before it stay a substitution and a subshell, not `$((`/`((`.
+		["out=$(cd x && make &)", "out=$( ( cd x && { make & } );)"],
+		["( cd x && make & )", "(  ( cd x && { make & } ); )"],
+		["{ cd x && make & }", "{  ( cd x && { make & } ); }"],
+		["if true; then cd x && make & fi", "if true; then  ( cd x && { make & } ); fi"],
+		// Parallel jobs in other directories: each `cd` stays in its own subshell.
+		["cd a && make & cd b && make &", " ( cd a && { make & } );  ( cd b && { make & } );"],
+		["for d in a b; do cd $d && make & done", "for d in a b; do  ( cd $d && { make & } ); done"],
 	] as const) {
 		test(JSON.stringify(command), () => {
 			const out = chainRewrite(command)!;
@@ -29,14 +31,21 @@ describe("rewritten: only the last command of a backgrounded chain goes to the b
 			assert.equal(chainRefusal(out.command), undefined);
 			const syntax = spawnSync("bash", ["-n", "-c", out.command], { encoding: "utf8" });
 			assert.equal(syntax.status, 0, `bash parses it: ${syntax.stderr}`);
-			assert.match(out.note, /^Rewritten before it ran: `.*` → `.*`: a trailing `&` puts the whole `&&` chain in the background, so only its last command went there/);
+			assert.match(out.note, /^Rewritten before it ran: `.*` → `\( .* \);`: a trailing `&` puts the whole `&&` chain in the background, so only its last command went there; .* in a subshell, so a `cd` there did not move the rest/s);
 		});
 	}
 
 	for (const command of [
-		// Parallel jobs in other directories: a `cd` in the foreground would move the next one.
-		"cd a && make & cd b && make &",
-		"cd a && x &\npushd b && y &",
+		// The job table: a subshell's job is not the shell's (review of 81fe1b6ef5).
+		"cd web && sleep 0 > /dev/null 2>&1 & pwd > fg.txt; wait",
+		"cd x && server & PID=$!; curl localhost",
+		"cd x && make & jobs",
+		"cd x && make & kill %1",
+		// A setup that waits or runs a check would delay what follows.
+		"sleep 30 & PID=$!; sleep 2 && kill $PID & echo work",
+		"sleep 2 && kill 123 & echo work",
+		"cd x && cargo build && ./server & echo started",
+		"while true; do sleep 1; done && x &",
 		// A script of another shell keeps its own positions.
 		"bash -c 'cd x && make &'",
 		"eval 'cd x && make &'",
@@ -47,12 +56,20 @@ describe("rewritten: only the last command of a backgrounded chain goes to the b
 		test(`not rewritten: ${JSON.stringify(command)}`, () => assert.equal(chainRewrite(command), undefined));
 	}
 
-	test("the setup runs in the foreground: the next command is in the directory the chain went to, and the job still runs in the background", () => {
+	test("the commands after the chain run where they did before, the setup's errors show, and the job runs in the background", () => {
 		const dir = realpathSync(mkdtempSync(join(tmpdir(), "chain-")));
 		try {
-			const { command } = chainRewrite(`cd ${dir} && sleep 0.3 &\npwd; jobs | wc -l`)!;
-			const run = spawnSync("bash", ["-c", command], { encoding: "utf8" });
-			assert.deepEqual(run.stdout.split("\n").map((l) => l.trim()), [dir, "1", ""]);
+			mkdirSync(join(dir, "web"));
+			const run = (command: string) => spawnSync("bash", ["-c", command], { cwd: dir, encoding: "utf8" });
+			const { command } = chainRewrite("cd web && sleep 0.3 > /dev/null 2>&1 & pwd; cd missing && sleep 1 &")!;
+			const out = run(command);
+			assert.equal(out.stdout, `${dir}\n`, "pwd ran where it ran before, not in web");
+			assert.match(out.stderr, /cd: missing: No such file or directory/, "the failing setup's error shows in the result");
+			// The loop builds both directories.
+			mkdirSync(join(dir, "a"));
+			mkdirSync(join(dir, "b"));
+			run(`${chainRewrite("for d in a b; do cd $d && touch built & done")!.command}\nsleep 0.3`);
+			assert.ok(existsSync(join(dir, "a", "built")) && existsSync(join(dir, "b", "built")));
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

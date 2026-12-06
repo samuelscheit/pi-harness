@@ -25,6 +25,10 @@ export interface RunCommand {
 	env: Record<string, string>;
 	/** The file its standard input is redirected from (`< file`, `0< file`), if any; heredocs and here-strings are not files. */
 	stdin?: string;
+	/** The files its output redirects write (`> f`, `>> f`, `2> f`, `&> f`, `<> f`), as written. */
+	outputs?: Word[];
+	/** The text its stdin heredoc or here-string passes (as written, before expansion), if any. */
+	input?: string;
 	/** It runs in a background job: under a list item ended by `&` (`cmd &`, `( … ) &`, `{ …; } &`) or a `coproc`. */
 	background?: boolean;
 	/** The innermost loop (`while`, `until`, `for`, `select`) it runs in, clause or body; one node per loop. */
@@ -105,6 +109,8 @@ const WRAPPERS = new Set(["builtin", "caffeinate", "command", "env", "exec", "gt
 const WRAPPER_ARGUMENT = /^(?:-.*|[A-Za-z_][A-Za-z0-9_]*=.*|\d+(?:\.\d+)?[smhd]?)$/;
 const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s;
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
+/** Redirect operators that write their target file. */
+const OUTPUTS = new Set([">", ">>", ">|", "&>", "&>>", "<>"]);
 
 /** The commands a simple command runs: its name, then the command each wrapper runs, with their arguments. */
 export function unwrap(command: Command, text: string, { assignments = false }: Expand = {}): RunCommand[] {
@@ -121,14 +127,26 @@ export function unwrap(command: Command, text: string, { assignments = false }: 
 	const stdin = command.redirects
 		.flatMap((r) => (r.type === "Redirect" && r.operator === "<" && (r.descriptor === undefined || (r.descriptor.type === "FileDescriptor" && r.descriptor.value === 0)) && r.target ? [r.target.value] : []))
 		.at(-1);
+	const outputs = command.redirects.flatMap((r) => (r.type === "Redirect" && OUTPUTS.has(r.operator) && r.target ? [r.target] : []));
+	const input = command.redirects.flatMap((r) => (r.type === "HereDoc" ? [r.body.text] : r.type === "HereString" && r.target ? [r.target.value] : [])).at(-1);
 	const found: RunCommand[] = [];
-	if (nodes.length === 0) return assignments && sets.length > 0 ? [{ name: "", args: [], words: [], sets, text, env }] : [];
+	if (nodes.length === 0) return assignments && sets.length > 0 ? [{ name: "", args: [], words: [], sets, text, env, ...(outputs.length ? { outputs } : {}) }] : [];
 	let i = 0;
 	while (i < words.length) {
 		const slash = words[i]!.lastIndexOf("/");
 		const name = slash >= 0 ? words[i]!.slice(slash + 1) : words[i]!;
 		const declared: Assigned[] = DECLARES.has(name) && i === 0 ? command.args.flatMap((arg) => (arg.type === "Assignment" ? [{ name: arg.name, word: arg.value?.type === "Word" ? arg.value : undefined, skip: 0, scope: "shell" as const }] : [])) : [];
-		found.push({ name, args: words.slice(i + 1), words: nodes.slice(i + 1), sets: [...sets, ...declared], text, env: { ...env }, ...(stdin === undefined ? {} : { stdin }) });
+		found.push({
+			name,
+			args: words.slice(i + 1),
+			words: nodes.slice(i + 1),
+			sets: [...sets, ...declared],
+			text,
+			env: { ...env },
+			...(stdin === undefined ? {} : { stdin }),
+			...(outputs.length ? { outputs } : {}),
+			...(input === undefined ? {} : { input }),
+		});
 		if (!WRAPPERS.has(name)) break;
 		i += 1;
 		while (i < words.length && WRAPPER_ARGUMENT.test(words[i]!)) {

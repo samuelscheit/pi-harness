@@ -4,17 +4,19 @@
 // `t3_thread_send` steer as `auto` (send.ts), which also reaches a thread whose turn just ended.
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { isThreadSend, STEER_NOTE, steerToAuto } from "./send.ts";
+import { isThreadSend, runningChild, STEER_NOTE, steerToAuto } from "./send.ts";
 import { idleRewait, isThreadWait, ownChildWait } from "./wait.ts";
 
 export default function threadWait(pi: ExtensionAPI) {
 	const steered = new Set<string>();
-	pi.on("tool_call", (event) => {
+	pi.on("tool_call", (event, ctx) => {
 		// A script's own steer (a workflow's `h.steer`) means the running turn only.
-		if (event.parentToolCallId === undefined && isThreadSend(event.toolName) && steerToAuto(event.input)) steered.add(event.toolCallId);
+		const input = event.input as Record<string, unknown>;
+		if (event.parentToolCallId !== undefined || !isThreadSend(event.toolName) || input.mode !== "steer") return;
+		if (runningChild(ctx.sessionManager.getBranch(), input.threadId) && steerToAuto(input)) steered.add(event.toolCallId);
 	});
 	pi.on("tool_result", (event) => {
-		if (!steered.delete(event.toolCallId)) return;
+		if (!steered.delete(event.toolCallId) || event.isError) return;
 		return { content: [...event.content, { type: "text", text: STEER_NOTE }] };
 	});
 	pi.on("tool_call", (event, ctx) => {

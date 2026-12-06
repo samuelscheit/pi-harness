@@ -17,12 +17,12 @@ import {
 	commitRefusal,
 	dropSessionFiles,
 	fileBlob,
-	namedFiles,
 	RECORD_ENTRY,
 	type RecordEntry,
 	recordWorktreeChanges,
 	restoreFiles,
 	sessionFiles,
+	writtenFiles,
 } from "../extensions/bash/commit.ts";
 
 let repo: string;
@@ -81,15 +81,16 @@ describe("`PI_COMMIT_CHECKED=1` set in the shell before the commit counts (2026-
 	}
 });
 
-describe("a bash command's changes to files it names are the session's own", () => {
-	/** Runs `command` in `cwd` as the bash tool does: the files it names before, its changes after. */
+describe("a bash command's changes to files it writes are the session's own", () => {
+	/** Runs `command` in `cwd` as the bash tool does: the files it writes before, its changes after. */
 	const runOwn = (command: string, cwd = repo, vars: Record<string, string> = {}) => {
-		const before = namedFiles(command, cwd, vars, files());
+		const before = writtenFiles(command, cwd, vars, files());
 		execFileSync("bash", ["-c", command], { cwd, env: { ...process.env, ...vars } });
 		return commandChanged(files(), before).map((p) => p.slice(p.lastIndexOf("/commit-guard-")).replace(/^\/commit-guard-[^/]+\//, ""));
 	};
+	const writes = (command: string, cwd = repo) => [...writtenFiles(command, cwd, { PI_SCRATCH: "/nonexistent" }).keys()].map((p) => p.slice(realpathSync(repo).length + 1));
 
-	test("`sed -i`, a redirect, a new file, a variable path and a path after `cd`: then the commit runs", () => {
+	test("`perl -i`, a redirect, a new file, a variable path and a path after `cd`: then the commit runs", () => {
 		assert.deepEqual(runOwn("perl -pi -e 's/a/A/' a.ts"), ["a.ts"]);
 		assert.deepEqual(runOwn("printf 'new\\n' > new.txt"), ["new.txt"]);
 		assert.deepEqual(runOwn("F=b.ts; echo more >> $F"), ["b.ts"]);
@@ -97,25 +98,54 @@ describe("a bash command's changes to files it names are the session's own", () 
 		assert.equal(refusal("git add -A && git commit -m x"), undefined);
 	});
 
-	test("a Python script writing a path it names, a `git checkout <ref> -- path`, a removal, and a path in $PI_SCRATCH", () => {
+	test("a Python script writing a path literal, a `git checkout <ref> -- path`, a removal, and a path in $PI_SCRATCH", () => {
 		own("a.ts", "mine\n");
 		assert.deepEqual(runOwn("python3 - <<'PY'\np='a.ts'\nopen(p,'w').write('py\\n')\nPY"), ["a.ts"]);
 		assert.deepEqual(runOwn("git checkout HEAD -- b.ts && echo x >> b.ts && git checkout HEAD -- b.ts"), [], "back to HEAD: no change to record");
 		assert.deepEqual(runOwn("rm sub/c.ts"), ["sub/c.ts"]);
 		const scratch = mkdtempSync(join(tmpdir(), "scratch-"));
 		try {
-			assert.deepEqual(runOwn('cp "$PI_SCRATCH/../x" b.ts 2>/dev/null; echo s > "$PI_SCRATCH/out.md"', repo, { PI_SCRATCH: scratch }).length, 1, "the scratch file, not b.ts (unchanged)");
+			assert.deepEqual(runOwn('echo s > "$PI_SCRATCH/out.md"', repo, { PI_SCRATCH: scratch }).length, 1);
 		} finally {
 			rmSync(scratch, { recursive: true, force: true });
 		}
 		assert.equal(refusal("git add -A && git commit -m x"), undefined);
 	});
 
-	test("files the command does not name stay someone else's, also when it changes them (a generator), and globs and directories name nothing", () => {
-		assert.deepEqual(runOwn("python3 -c \"open('b'+'.ts','w').write('gen')\"; true a.ts"), [], "b.ts is not named; a.ts is named but unchanged");
-		assert.deepEqual(runOwn("for f in *.ts; do echo x >> $f; done"), []);
-		assert.deepEqual(runOwn("touch sub && echo y >> sub/c.ts"), ["sub/c.ts"]);
-		assert.deepEqual(refused("git commit -am x"), ["a.ts: not changed by your edit or write tools in this session", "b.ts: not changed by your edit or write tools in this session"]);
+	test("files a command only reads stay someone else's when they change while it runs (review of 81fe1b6ef5: `cat a.ts` claimed another agent's edit)", () => {
+		for (const command of ["cat a.ts", "git diff a.ts", "npx vitest run a.ts", "wc -l a.ts", "grep x a.ts > out.txt", "python3 check.py a.ts", "cp a.ts copy.ts"]) {
+			const before = writtenFiles(command, repo, {}, files());
+			other("a.ts", `theirs during ${command}\n`);
+			commandChanged(files(), before);
+			assert.deepEqual(refused("git commit --only a.ts -m x"), ["a.ts: not changed by your edit or write tools in this session"], command);
+		}
+		assert.deepEqual(runOwn("python3 -c \"open('b'+'.ts','w').write('gen')\""), [], "a generator that does not name its output");
+		assert.deepEqual(runOwn("for f in *.ts; do echo x >> $f; done"), [], "a glob names nothing");
+	});
+
+	test("write positions: redirects, tee, sed/perl in place, cp/mv/install/ln destinations, rm/touch, git checkout/restore/rm/mv, dd, inline interpreter code", () => {
+		const cases: [string, string[]][] = [
+			["cmd > a.ts 2>/dev/null; cmd 2> err.log &> both.log; cmd >> b.ts; cmd <> sub/c.ts", ["a.ts", "err.log", "both.log", "b.ts", "sub/c.ts"]],
+			["cmd | tee -a a.ts b.ts", ["a.ts", "b.ts"]],
+			["sed -i '' 's/x/y/' a.ts b.ts", ["a.ts", "b.ts"]],
+			["sed -i -e 's/x/y/' -e 's/z/w/' a.ts", ["a.ts"]],
+			["sed 's/x/y/' a.ts > b.ts", ["b.ts"]],
+			["perl -pi -e 's/x/y/' a.ts", ["a.ts"]],
+			["perl -ne 'print' a.ts", []],
+			["cp a.ts new.ts; cp a.ts b.ts sub; install -m 644 a.ts dest.ts", ["new.ts", "sub/a.ts", "sub/b.ts", "dest.ts"]],
+			["mv a.ts moved.ts", ["moved.ts", "a.ts"]],
+			["rm -f a.ts; touch new.md; truncate -s 0 b.ts", ["a.ts", "new.md", "b.ts"]],
+			["git checkout HEAD~1 -- a.ts; git restore --staged --worktree b.ts; git checkout main sub/c.ts", ["a.ts", "b.ts", "sub/c.ts"]],
+			["git rm -q a.ts; git mv b.ts c2.ts", ["a.ts", "b.ts", "c2.ts"]],
+			["dd if=a.ts of=b.ts", ["b.ts"]],
+			["node -e \"require('fs').writeFileSync('out.json', '{}')\"", ["out.json"]],
+			["python3 - <<'PY'\nopen('sub/c.ts').read()\nPY", ["sub/c.ts"]],
+			// Reads: nothing.
+			["cat a.ts; git diff a.ts; head b.ts | wc -l; npx vitest run a.ts; less a.ts", []],
+			// Unknown or unwritable: nothing.
+			["cmd > $UNKNOWN/a.ts; cmd > missing/dir/x.ts; cmd > /dev/null; cmd > *.ts", []],
+		];
+		for (const [command, expected] of cases) assert.deepEqual(writes(command).filter((p) => !p.startsWith("..")), expected, command);
 	});
 
 	test("a change on top of another agent's uncommitted change stays theirs; one on the session's own continues it", () => {
@@ -131,7 +161,7 @@ describe("a bash command's changes to files it names are the session's own", () 
 
 	test("a `tool edit` inside the command (its own record) is not taken for someone else's change, also when the command changes the file again after it", () => {
 		other("a.ts", "theirs\n");
-		const before = namedFiles("tool edit - <<'EOF'\na.ts\nEOF\ncat b.ts", repo, {}, files());
+		const before = writtenFiles("cat a.ts > a.ts.bak; echo > a.ts; echo >> b.ts", repo, {}, files());
 		git("checkout", "--", "a.ts");
 		own("a.ts", "edited\n");
 		own("b.ts", "edited\n");
@@ -144,17 +174,12 @@ describe("a bash command's changes to files it names are the session's own", () 
 		assert.deepEqual(runOwn("echo x >> a.ts && git -c user.name=t -c user.email=t@t commit -qm y a.ts"), ["a.ts"]);
 		assert.deepEqual(files().files.get(join(realpathSync(repo), "a.ts"))?.foreign, undefined);
 	});
-
-	test("namedFiles: at most what exists or could be created; a URL, an option or an unknown variable names nothing", () => {
-		const named = [...namedFiles("cat a.ts missing/x.ts new.md https://x.y/a.ts -o $UNKNOWN/a.ts --file=b.ts sub", repo).keys()].map((p) => p.slice(realpathSync(repo).length + 1));
-		assert.deepEqual(named, ["a.ts", "new.md", "b.ts"], "`--file=b.ts` names b.ts");
-	});
 });
 
 describe("the records outlive the process: written to the session, read back by a new one", () => {
 	test("every change goes to the sink; a new process's records come from the entries, the last one per path winning", () => {
 		const entries: { type: string; customType: string; data: RecordEntry }[] = [];
-		files().sink = (path, record) => entries.push({ type: "custom", customType: RECORD_ENTRY, data: { path, ...record } });
+		files().sink = (path, record) => entries.push({ type: "custom", customType: RECORD_ENTRY, data: { path, ...record, session } });
 		own("a.ts", "a2\n");
 		own("a.ts", "a3\n");
 		other("b.ts", "theirs\n");
@@ -163,13 +188,21 @@ describe("the records outlive the process: written to the session, read back by 
 
 		// A restart: the process's records are gone; the session's entries bring them back.
 		dropSessionFiles(session);
-		assert.equal(restoreFiles(files(), [{ type: "message" }, ...entries, { type: "custom", customType: "other", data: {} }]), 2);
+		assert.equal(restoreFiles(files(), [{ type: "message" }, ...entries, { type: "custom", customType: "other", data: {} }], session), 2);
 		assert.equal(refusal("git commit --only a.ts -m x"), undefined);
 		assert.deepEqual(refused("git commit --only b.ts -m x"), ["b.ts: had uncommitted changes before your first edit"]);
 
 		// A reload keeps the process's records: nothing is read again.
-		assert.equal(restoreFiles(files(), []), 0);
+		assert.equal(restoreFiles(files(), [], session), 0);
 		assert.equal(files().files.size, 2);
+
+		// A fork has its parent's entries on its branch: they are the parent's, which may still change those files.
+		const fork = `${session}-fork`;
+		try {
+			assert.equal(restoreFiles(sessionFiles(fork), entries, fork), 0);
+		} finally {
+			dropSessionFiles(fork);
+		}
 	});
 });
 

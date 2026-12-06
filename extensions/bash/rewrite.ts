@@ -7,12 +7,15 @@
 // the corrected form follows mechanically from the command and the agents' own retries show the
 // intent (2026-12-06: 137 of 143 retries of a backgrounded `&&` chain kept its setup in the
 // foreground), the tool makes the correction and runs the result:
-// - chain.ts: `setup && long &` → `setup && { long & }`;
+// - chain.ts: `setup && long &` → ` ( setup && { long & } );`;
 // - heredoc.ts: `tool edit - <<EOF` → block lines escaped, path lines still expanded;
-// - gate.ts: `check | tail && git commit` → `( set -o pipefail; check | tail ) && git commit`;
+// - gate.ts: `check | tail && git commit` → ` ( set -o pipefail; check | tail ) && git commit`;
 // - checks.ts: a check followed by a publish on the next line → `check || exit $?`;
 // - kill.ts: `pkill -f x` → `pkill -g <this session's process groups> -f x`.
-// Each rewriter returns a command its own guard accepts, or nothing (the guard's refusal stands).
+// Each rewriter returns a command its own guard accepts, or nothing (the guard's refusal stands),
+// and only where the result does what the command did, the refused part aside (a review of
+// 81fe1b6ef5 found three that did not: a `cd` moving later commands, a `$((` from `$( (`, and an
+// exit skipping a cleanup; each rewriter now checks for them).
 // The result names every rewrite in one line, so the agent knows what ran and writes it so next time.
 
 import { spawnSync } from "node:child_process";

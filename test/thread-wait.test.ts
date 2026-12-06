@@ -285,21 +285,36 @@ describe("a steer is sent as `auto` (2026-12-06: 31 `thread_not_sendable` failur
 		}
 	});
 
-	test("an idle thread gets a new turn and the result says how it was sent; restart and queue are left alone", async () => {
+	test("a running child of the session gets `auto`; another thread, a failing send, restart and queue are left alone", async () => {
 		const calls: string[] = [];
 		const s = await newSession(calls);
 		respond(
-			call(SEND, { threadId: "thread:idle", message: "item 1 landed", mode: "steer" }),
-			call(SEND, { threadId: "thread:busy", message: "also this", mode: "restart" }),
-			call(SEND, { threadId: "thread:idle", message: "later", mode: "queue" }),
+			// thread:script is the session's own running child; thread:idle is someone else's thread.
+			call("mcp__t3-code__delegate_task", { task: "Port it." }),
+			call(SEND, { threadId: "thread:script", message: "item 1 landed", mode: "steer" }),
+			call(SEND, { threadId: "thread:idle", message: "not mine", mode: "steer" }),
+			call(SEND, { threadId: "thread:script", message: "also this", mode: "restart" }),
+			call(SEND, { threadId: "thread:script", message: "later", mode: "queue" }),
 			fauxAssistantMessage("sent"),
 		);
 		await s.prompt("tell the child");
 		const texts = toolTexts(s);
-		assert.deepEqual(calls, ["send thread:idle auto", "send thread:busy restart", "send thread:idle queue"]);
-		assert.match(texts[0]!, /^\{"runId":"run:2","dispatch":"start_immediately"\}Sent with `mode: "auto"` instead of `"steer"`/);
-		assert.doesNotMatch(texts[1]!, /Sent with/);
-		assert.doesNotMatch(texts[2]!, /Sent with/);
+		assert.deepEqual(calls, ["send thread:script auto", "send thread:idle steer", "send thread:script restart", "send thread:script queue"]);
+		assert.match(texts[1]!, /Sent with `mode: "auto"` instead of `"steer"`/);
+		assert.match(texts[2]!, /^error: .*thread_not_sendable/);
+		assert.doesNotMatch(texts[2]!, /Sent with/, "no note on a failed send");
+		assert.doesNotMatch(texts[3]! + texts[4]!, /Sent with/);
+	});
+
+	test("a child whose result was delivered is no longer running: its steer goes as written", async () => {
+		const calls: string[] = [];
+		const s = await newSession(calls);
+		respond(call("mcp__t3-code__delegate_task", { task: "Port it." }), fauxAssistantMessage("delegated"));
+		await s.prompt("delegate");
+		// t3 delivers the result as a message, which ends the task.
+		respond(call(SEND, { threadId: "thread:script", message: "more", mode: "steer" }), fauxAssistantMessage("ok"));
+		await s.prompt("Delegated task node:t1 (Port) [completed]: done");
+		assert.deepEqual(calls.at(-1), "send thread:script steer");
 	});
 });
 

@@ -18,6 +18,11 @@ describe("refused: a publish gated on a pipeline whose status is a filter's", ()
 		["git apply p.diff | tail -1 && git commit -m y", ["git apply p.diff | tail -1"], ["git commit -m y"]],
 		["git status | ./check.sh | tail -1 && git commit -m y", ["git status | ./check.sh | tail -1"], ["git commit -m y"]],
 		["tests | grep -q ok || git commit -m y", ["tests | grep -q ok"], ["git commit -m y"]],
+		// Inspectors that run checks or report by their status.
+		["find . -name '*.test.ts' -exec node --test {} + | tail -3 && git commit -am x", ["find . -name '*.test.ts' -exec node --test {} + | tail -3"], ["git commit -am x"]],
+		["find . -delete | wc -l && git commit -am x", ["find . -delete | wc -l"], ["git commit -am x"]],
+		["git diff --check | cat && git commit -am x", ["git diff --check | cat"], ["git commit -am x"]],
+		["git diff --quiet | cat && git commit -am x", ["git diff --quiet | cat"], ["git commit -am x"]],
 		["tests | grep -q ok && make && git -C repo commit -m y", ["tests | grep -q ok"], ["git -C repo commit -m y"]],
 		["if npm test | tail -3; then git commit -m y; fi", ["npm test | tail -3"], ["git commit -m y"]],
 		["if true; then :; elif npm test | tail -3; then git push; fi", ["npm test | tail -3"], ["git push"]],
@@ -101,6 +106,7 @@ describe("allowed", () => {
 		"ls out | head -3 && git commit -m y",
 		"find . -name '*.rs' | wc -l && git commit -m y",
 		"git rev-parse HEAD | cut -c1-7 && git push origin HEAD",
+		"find . -name '*.ts' -newer x | head && git commit -m y",
 		"if npm test | tail -3; then echo ok; fi; git push",
 		"",
 	]) {
@@ -129,12 +135,15 @@ describe("the refusal", () => {
 
 describe("rewritten: the gating pipeline runs under pipefail", () => {
 	for (const [command, rewritten] of [
-		[INCIDENT, 'cd /repo && ( set -o pipefail; bun test src/ 2>&1 | grep -E " pass$| fail$" ) && git add -A && git commit -m "fix: parse" && git push'],
-		["npm test | tail -20 && git push", "( set -o pipefail; npm test | tail -20 ) && git push"],
-		["if npm test | tail -3; then git commit -m y; fi", "if ( set -o pipefail; npm test | tail -3 ); then git commit -m y; fi"],
+		[INCIDENT, 'cd /repo &&  ( set -o pipefail; bun test src/ 2>&1 | grep -E " pass$| fail$" )  && git add -A && git commit -m "fix: parse" && git push'],
+		["npm test | tail -20 && git push", " ( set -o pipefail; npm test | tail -20 )  && git push"],
+		["if npm test | tail -3; then git commit -m y; fi", "if  ( set -o pipefail; npm test | tail -3 ) ; then git commit -m y; fi"],
 		// Two gates, a heredoc after the line, and a pipeline split over lines.
-		["a | tail -1 && b | grep -q ok && git commit -F - <<'EOF'\nmsg\nEOF", "( set -o pipefail; a | tail -1 ) && ( set -o pipefail; b | grep -q ok ) && git commit -F - <<'EOF'\nmsg\nEOF"],
-		["npm test 2>&1 |\n  tail -5 &&\n  git push", "( set -o pipefail; npm test 2>&1 |\n  tail -5 ) &&\n  git push"],
+		["a | tail -1 && b | grep -q ok && git commit -F - <<'EOF'\nmsg\nEOF", " ( set -o pipefail; a | tail -1 )  &&  ( set -o pipefail; b | grep -q ok )  && git commit -F - <<'EOF'\nmsg\nEOF"],
+		["npm test 2>&1 |\n  tail -5 &&\n  git push", " ( set -o pipefail; npm test 2>&1 |\n  tail -5 )  &&\n  git push"],
+		// In a substitution or a subshell: still a subshell, never `$((`/`((` arithmetic (review of 81fe1b6ef5).
+		["x=$(npm test | tail -1) && git commit -am x", "x=$( ( set -o pipefail; npm test | tail -1 ) ) && git commit -am x"],
+		["(npm test | tail) && git commit -am x", "( ( set -o pipefail; npm test | tail ) ) && git commit -am x"],
 	] as const) {
 		test(JSON.stringify(command), () => {
 			const out = gateRewrite(command)!;

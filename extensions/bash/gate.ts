@@ -42,10 +42,26 @@ const GIT_INSPECTORS = new Set(["blame", "branch", "cat-file", "count-objects", 
 /** Whether `command` only prints what it reads or inspects, so its status hides no failed check. */
 const onlyPrints = (command: RunCommand | undefined) => {
 	if (!command) return false;
+	// `find -exec`/`-delete` runs or changes things; `git diff --check`/`--quiet` reports by status.
+	if (command.name === "find" || command.name === "fd") return !command.args.some((arg) => /^-(?:exec|execdir|ok|okdir|delete|x|X|-exec|-exec-batch)$/.test(arg));
 	if (PRINTERS.has(command.name)) return true;
 	const git = gitCommand(command);
-	return git !== undefined && GIT_INSPECTORS.has(git.subcommand) && !command.args.includes("--exit-code");
+	return git !== undefined && GIT_INSPECTORS.has(git.subcommand) && !git.args.some((arg) => arg === "--exit-code" || arg === "--quiet" || arg === "--check");
 };
+
+/** `text` in a subshell under pipefail; the spaces keep a `$(`/`(` before it from reading `((` as arithmetic. */
+export const underPipefail = (text: string) => ` ( set -o pipefail; ${text} ) `;
+
+/** How many subshells `source` runs that start with `set -o pipefail;` (that a rewrite still parses as subshells, not as `$((`). */
+export function pipefailSubshells(source: string): number {
+	let count = 0;
+	const visit = (node: SyntaxNode) => {
+		if (node.type === "Subshell" && /^\(\s*set -o pipefail;/.test(source.slice(node.pos, node.end))) count++;
+		forEachChild(node, visit);
+	};
+	visit(parseBash(source));
+	return count;
+}
 
 /** The shell options a pipeline's status depends on. */
 export interface Options {
@@ -215,12 +231,12 @@ export function gatedPublishes(source: string): { pipelines: string[]; commands:
 export function gateRewrite(source: string): Rewritten | undefined {
 	const { own, commands } = gatedPublishes(source);
 	if (own.length === 0) return undefined;
-	const edits = own.map((p) => ({ pos: p.pos, end: p.end, text: `( set -o pipefail; ${source.slice(p.pos, p.end)} )` }));
+	const edits = own.map((p) => ({ pos: p.pos, end: p.end, text: underPipefail(source.slice(p.pos, p.end)) }));
 	const command = applyEdits(source, edits);
-	if (gateRefusal(command) !== undefined) return undefined;
+	if (gateRefusal(command) !== undefined || pipefailSubshells(command) !== pipefailSubshells(source) + edits.length) return undefined;
 	return {
 		command,
-		note: rewriteNote(source.slice(own[0]!.pos, own[0]!.end), edits[0]!.text, `${commands.map((c) => `\`${clip(c, 80)}\``).join(", ")} was gated on it, and a filter at its end succeeds even when the command before it fails, so it ran with \`pipefail\`: the publish ran only if every command of the pipeline succeeded.`),
+		note: rewriteNote(source.slice(own[0]!.pos, own[0]!.end), edits[0]!.text.trim(), `${commands.map((c) => `\`${clip(c, 80)}\``).join(", ")} was gated on it, and a filter at its end succeeds even when the command before it fails, so it ran with \`pipefail\`: the publish ran only if every command of the pipeline succeeded.`),
 	};
 }
 

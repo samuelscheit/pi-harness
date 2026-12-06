@@ -13,12 +13,15 @@
 // heredoc bodies is not parsed as commands; `&>`, `>&`, `2>&1` and `|&` are not a `&` terminator.
 //
 // Rewritten instead of refused (rewrite.ts): each such chain in the command's own text becomes
-// `setup && { long & }`, the form 137 of 143 retries after a refusal took (2026-12-06). Not when two
-// or more of them change directory (`cd a && x & cd b && y &`: parallel jobs in other directories,
-// where a `cd` in the foreground moves the next one), nor inside a `bash -c '…'` or `eval` script.
+// ` ( setup && { long & } );` (2026-12-06: 137 of 143 retries after a refusal kept the setup in the
+// foreground). The subshell keeps what the command did otherwise: a `cd` in the setup moves only
+// the chain, as when the whole chain ran in the background (81fe1b6ef5 wrote `setup && { long & }`,
+// and `cd web && dev & npm test` then ran the tests in web). See {@link chainRewrite} for the
+// commands left refused; inside a `bash -c '…'` or `eval` script nothing is rewritten.
 
 import { type AndOr, forEachChild, type Statement, type SyntaxNode } from "../../vendor/pi-lens/node_modules/unbash/dist/parser.js";
 import { clip } from "../background/jobs.ts";
+import { isCheck } from "./checks.ts";
 import { commandsIn, parseBash, refusalText, scriptOf, unwrap } from "./commands.ts";
 import { applyEdits, type Rewritten, rewriteNote } from "./rewrite.ts";
 
@@ -63,24 +66,54 @@ function ownChains(source: string): (Statement & { command: AndOr })[] {
 	return found;
 }
 
-/** `source` with each of its backgrounded chains backgrounding only its last command; undefined when that is not clear or not enough. */
+/** Commands that use the shell's job table, which a job started in a subshell is not in. */
+const JOB_CONTROL = new Set(["wait", "jobs", "fg", "bg", "disown"]);
+/** Commands that make a chain's setup take long or wait: run in the foreground, they would delay what follows. */
+const WAITS = new Set(["sleep", "wait", "read", "timeout", "gtimeout", "until", "while"]);
+const LOOPS = new Set(["While", "For", "ArithmeticFor", "Select"]);
+
+/**
+ * `source` with each backgrounded chain `setup && long &` as ` ( setup && { long & } );`: the setup runs
+ * in the foreground, in a subshell, so a `cd` or a variable it sets moves nothing after it, as
+ * before. Undefined when that would still change what the command does: it uses the job table
+ * (`$!`, `wait`, `jobs`, `kill %1`: a subshell's job is not in it), or a setup waits or runs a check
+ * (`sleep`, a loop, a build or test, which would then delay the commands after it).
+ */
 export function chainRewrite(source: string): Rewritten | undefined {
 	const chains = ownChains(source);
 	if (chains.length === 0) return undefined;
-	const moves = chains.filter((s) => commandsIn(source.slice(s.pos, s.command.commands.at(-1)!.pos)).some((c) => c.name === "cd" || c.name === "pushd"));
-	if (moves.length > 1) return undefined;
+	if (source.includes("$!") || commandsIn(source).some((c) => JOB_CONTROL.has(c.name) || (c.name === "kill" && c.args.some((a) => a.startsWith("%"))))) return undefined;
+	for (const s of chains) {
+		const head = s.command.commands.slice(0, -1);
+		if (head.some((node) => LOOPS.has(node.type) || hasLoop(node))) return undefined;
+		const runs = commandsIn(source.slice(s.pos, s.command.commands.at(-1)!.pos));
+		if (runs.some((c) => WAITS.has(c.name) || isCheck(c))) return undefined;
+	}
 	const edits = chains.map((s) => {
 		const last = s.command.commands.at(-1)!;
-		// The `;` ends the group as the `&` ended the chain: a command may follow on the same line.
-		return { pos: s.pos, end: s.end, text: `${source.slice(s.pos, last.pos).trimEnd()} { ${source.slice(last.pos, last.end)} & };` };
+		// Spaces keep `$(`/`(` before it from reading `((` as arithmetic; `;` ends it as the `&` ended the chain.
+		return { pos: s.pos, end: s.end, text: ` ( ${source.slice(s.pos, last.pos).trimEnd()} { ${source.slice(last.pos, last.end)} & } );` };
 	});
 	const command = applyEdits(source, edits);
 	if (chainRefusal(command) !== undefined) return undefined;
 	const first = chains[0]!;
 	return {
 		command,
-		note: rewriteNote(source.slice(first.pos, first.end), edits[0]!.text, "a trailing `&` puts the whole `&&` chain in the background, so only its last command went there; the commands before it ran in the foreground, and a `cd` there moved the rest of the command."),
+		note: rewriteNote(
+			source.slice(first.pos, first.end),
+			edits[0]!.text.trim(),
+			"a trailing `&` puts the whole `&&` chain in the background, so only its last command went there; the commands before it ran in the foreground (their errors show here), in a subshell, so a `cd` there did not move the rest of the command.",
+		),
 	};
+}
+
+/** Whether `node` holds a loop. */
+function hasLoop(node: SyntaxNode): boolean {
+	let found = false;
+	forEachChild(node, (child) => {
+		if (!found) found = LOOPS.has(child.type) || hasLoop(child);
+	});
+	return found;
 }
 
 /** Why `source` is refused, when a trailing `&` backgrounds a whole `&&`/`||` chain; undefined otherwise. */

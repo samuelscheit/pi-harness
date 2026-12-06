@@ -289,7 +289,9 @@ describe("the `tool` command reaches every tool the model can call", () => {
 		model(bash(`tool --help | grep -c '^  workflow ' && tool workflow --budget 0.1 --code '${code}'`));
 		await x.s.prompt("go");
 		// The bash call may outlast the short detach limit of these tests: then its result arrives as the job's end.
-		const output = () => [...x.s.messages.flatMap((m) => (m.role === "toolResult" ? [textOf(m.content)] : [])), ...jobMessages(x.s)].find((text) => text.includes("Workflow "));
+		// The moved call's own result is a snapshot of its output so far, cut anywhere: read the job's end message then.
+		const output = () =>
+			[...x.s.messages.flatMap((m) => (m.role === "toolResult" ? [textOf(m.content)] : [])), ...jobMessages(x.s)].find((text) => text.includes("Workflow ") && !/moved to the background and keeps running/.test(text));
 		await until("its result", () => output() !== undefined);
 		const result = output()!;
 		assert.match(result, /(^|\n)1\n/, "listed by tool --help");

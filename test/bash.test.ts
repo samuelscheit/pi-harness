@@ -16,7 +16,7 @@ import { Type } from "typebox";
 import background from "../extensions/background/index.ts";
 import { JOB_MESSAGE_TYPE, type Job, sessionJobs } from "../extensions/background/jobs.ts";
 import { dropSessionFiles, RECORD_ENTRY } from "../extensions/bash/commit.ts";
-import bashExtension, { jobsFile, readGroup, readJobs, recordLine } from "../extensions/bash/index.ts";
+import bashExtension, { jobsFile, killAfterSeconds, readGroup, readJobs, recordLine } from "../extensions/bash/index.ts";
 import { delegatedChild } from "../extensions/workflow/child.ts";
 import { delegationMessage, readState, writeSpec } from "../extensions/workflow/delegation.ts";
 
@@ -153,7 +153,7 @@ const DETACH_MS = 600;
 const extensionErrors: string[] = [];
 
 /** A session with the harness's background and bash extensions, then `extra` (loaded after them, as `workflow` is). */
-async function newSession(detachAfterMs = DETACH_MS, extra: ((pi: ExtensionAPI) => void)[] = []): Promise<AgentSession> {
+async function newSession(detachAfterMs = DETACH_MS, extra: ((pi: ExtensionAPI) => void)[] = [], bashOptions: { claimWithinMs?: number } = {}): Promise<AgentSession> {
 	const cwd = join(dir, "repo");
 	const settingsManager = SettingsManager.inMemory({});
 	const resourceLoader = new DefaultResourceLoader({
@@ -165,7 +165,7 @@ async function newSession(detachAfterMs = DETACH_MS, extra: ((pi: ExtensionAPI) 
 		noContextFiles: true,
 		extensionFactories: [
 			(pi: ExtensionAPI) => background(pi, { detachAfterMs, logRoot: join(dir, "logs") }),
-			(pi: ExtensionAPI) => bashExtension(pi, { dir: join(dir, "groups"), detachAfterMs, pollMs: 100 }),
+			(pi: ExtensionAPI) => bashExtension(pi, { dir: join(dir, "groups"), detachAfterMs, pollMs: 100, ...bashOptions }),
 			nestedBash,
 			...extra,
 		],
@@ -476,24 +476,24 @@ describe("shared disks and build dirs", () => {
 });
 
 describe("a trailing & on an && chain", () => {
-	test("is rewritten to background only its last command and runs, the result naming the rewrite; parallel chains that change directory stay refused", async () => {
+	test("is rewritten so only its last command runs in the background and its setup in a foreground subshell; the result names it; one that uses the job table stays refused", async () => {
 		const seen: string[] = [];
 		const s = await newSession(DETACH_MS, [(pi) => pi.on("tool_call", (event) => void (event.toolName === "bash" && seen.push(String(event.input.command))))]);
 		const refused = marker();
 		mkdirSync(join(dir, "repo", "sub"));
 		respond(
 			bash("cd sub && sleep 0.3 > /dev/null 2>&1 & pwd"),
-			bash(`cd sub && touch '${refused}' & cd .. && true &`),
+			bash(`cd sub && touch '${refused}' & wait`),
 			fauxAssistantMessage("ok"),
 		);
 		await s.prompt("start the job");
 		const results = s.messages.filter((m) => m.role === "toolResult");
 		const [ran, kept] = results.map((r) => textOf(r.content));
 		assert.ok(!results[0]!.isError);
-		assert.match(ran!, new RegExp(`^${realpathSync(join(dir, "repo", "sub"))}\\n`), "the `cd` ran in the foreground and moved the rest of the command");
-		assert.match(ran!, /\n\nRewritten before it ran: `cd sub && sleep 0\.3 > \/dev\/null 2>&1 &` → `cd sub && \{ sleep 0\.3 > \/dev\/null 2>&1 & \};`: a trailing `&` puts the whole `&&` chain in the background/);
+		assert.match(ran!, new RegExp(`^${realpathSync(join(dir, "repo"))}\\n`), "the `cd` moved only the chain, as before");
+		assert.match(ran!, /\n\nRewritten before it ran: `cd sub && sleep 0\.3 > \/dev\/null 2>&1 &` → `\( cd sub && \{ sleep 0\.3 > \/dev\/null 2>&1 & \} \);`: a trailing `&` puts the whole `&&` chain in the background/);
 		assert.match(ran!, /Still running in the background, left by this command \(1 process\):\n- pid \d+: `sleep 0\.3`/);
-		assert.equal(seen[0], "cd sub && { sleep 0.3 > /dev/null 2>&1 & }; pwd", "handlers loaded after bash see the command that runs");
+		assert.equal(seen[0], " ( cd sub && { sleep 0.3 > /dev/null 2>&1 & } ); pwd", "handlers loaded after bash see the command that runs");
 		assert.ok(results[1]!.isError);
 		assert.match(kept!, /^Not run: this command ends an `&&`\/`\|\|` chain with `&`/);
 		assert.ok(!existsSync(refused), "nothing of the refused command ran");
@@ -638,6 +638,16 @@ describe("shared checkouts", () => {
 		await s.prompt("commit");
 		const texts = toolTexts(s);
 		assert.equal(texts.at(-1)!.trim(), "2", texts.at(-1));
+	});
+
+	test("a bash call's write counts as the session's only when the call was short: over a long one another agent's edit reads the same", async () => {
+		initRepo();
+		const s = await newSession(FOREGROUND_MS, [], { claimWithinMs: 400 });
+		respond(bash("sleep 0.8; echo long >> a.ts"), bash("echo short >> b.ts"), bash("git commit --only a.ts -qm x"), bash(`${commitEnv} git commit --only b.ts -qm y && echo committed`), fauxAssistantMessage("ok"));
+		await s.prompt("go");
+		const texts = toolTexts(s);
+		assert.match(texts[2]!, /^Not run: this command commits changes your edit and write tools did not make:[^]*- `a\.ts`: not changed by your edit or write tools/);
+		assert.equal(texts[3], "committed\n");
 	});
 
 	test("without the session's records (no restart reading them back) the same commit is refused", async () => {
@@ -991,10 +1001,17 @@ describe("long commands move to the background", () => {
 		assert.match(jobMessages(s)[0]!, /^Your background `bash` call `echo started; sleep 1\.2; echo done` \(call [^)]+\) finished after \d s:\n\nstarted\ndone\n$/);
 	});
 
+	test("killAfterSeconds: a model's timeout kills at 10 times it, at least 10 minutes; a script's at its timeout; none without one", () => {
+		assert.equal(killAfterSeconds(30, false), 600);
+		assert.equal(killAfterSeconds(120, false), 1200);
+		assert.equal(killAfterSeconds(30, true), 30);
+		for (const timeout of [undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY, "60"]) assert.equal(killAfterSeconds(timeout, false), undefined, String(timeout));
+	});
+
 	test("the tool's `timeout` parameter says it moves the call, and a script's call (not moved) is still killed at its timeout", async () => {
 		const s = await newSession(FOREGROUND_MS);
 		const tool = s.getAllTools().find((t) => t.name === "bash")!;
-		assert.match((tool.parameters as { properties: { timeout: { description: string } } }).properties.timeout.description, /^Seconds after which the call moves to the background/);
+		assert.match((tool.parameters as { properties: { timeout: { description: string } } }).properties.timeout.description, /^Seconds after which the call moves to the background[^]*It is killed only after 10 times that \(at least 10 minutes\)/);
 		respond(fauxAssistantMessage([fauxToolCall("script", { command: "echo started; sleep 5", timeout: 0.5 })], { stopReason: "toolUse" }), fauxAssistantMessage("ok"));
 		await s.prompt("go");
 		assert.match(toolTexts(s)[0]!, /^started\n+Command timed out after 0\.5 seconds$/);

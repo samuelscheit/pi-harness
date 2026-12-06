@@ -53,7 +53,7 @@ describe("rewritten: `|| exit $?` after each top-level check before the last pub
 		[`${EDIT}\ngit add a.ts && git commit -m 'merge'`, `tool edit - <<'EOF' || exit $?\na.ts\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\nEOF\ngit add a.ts && git commit -m 'merge'`],
 		["cd x && tool edit --path a.ts --edits '[]'; git commit -m x", "cd x && tool edit --path a.ts --edits '[]' || exit $?; git commit -m x"],
 		// A masking pipeline runs under pipefail first.
-		["cargo clippy -- -D warnings 2>&1 | grep -E '^error' | head; git commit -m x", "( set -o pipefail; cargo clippy -- -D warnings 2>&1 | grep -E '^error' | head ) || exit $?; git commit -m x"],
+		["cargo clippy -- -D warnings 2>&1 | grep -E '^error' | head; git commit -m x", "( set -o pipefail; cargo clippy -- -D warnings 2>&1 | grep -E '^error' | head )  || exit $?; git commit -m x"],
 		// Two checks, a diagnostic between them and the commit.
 		["npm test\ngit status --short\nnpm run lint\ngit commit -m x && git push", "npm test || exit $?\ngit status --short\nnpm run lint || exit $?\ngit commit -m x && git push"],
 	] as const) {
@@ -64,6 +64,10 @@ describe("rewritten: `|| exit $?` after each top-level check before the last pub
 			assert.match(out.note, /^Rewritten before it ran: `\|\| exit \$\?` after .*, so .* ran only if it succeeded/s);
 		});
 	}
+
+	test("statements after the publish do not stop the rewrite when the command started nothing to clean up", () => {
+		assert.equal(ungatedRewrite("npm test\ngit commit -m x\ngit log --oneline -1")!.command, "npm test || exit $?\ngit commit -m x\ngit log --oneline -1");
+	});
 
 	test("a failed check stops the publish and keeps its exit code; a passing one runs it", () => {
 		const run = (status: number) => spawnSync("bash", ["-c", `npm() { echo test; return ${status}; }; git() { echo committed; }\n${ungatedRewrite("npm test\ngit commit -m x")!.command}`], { encoding: "utf8" });
@@ -80,6 +84,9 @@ describe("rewritten: `|| exit $?` after each top-level check before the last pub
 		"bash -c 'npm test; git commit -m x'",
 		// Already gated.
 		"npm test && git commit -m x",
+		// An exit would skip the cleanup after the publish of what the command started (review of 81fe1b6ef5).
+		"./dev-server & PID=$!; npm test; git commit -m x; kill $PID",
+		"trap 'rm -rf tmp' EXIT; npm test; git commit -m x; echo done",
 		"",
 	]) {
 		test(`not rewritten: ${JSON.stringify(command)}`, () => assert.equal(ungatedRewrite(command), undefined));

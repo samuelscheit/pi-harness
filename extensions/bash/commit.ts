@@ -28,11 +28,13 @@
 // - the records lived in the process only, and t3 restarts a thread's Pi process (an app restart, an
 //   idle thread reopened): every file edited before was "not changed by your edit or write tools".
 //   Each change is now also written to the session ({@link FileRecordSink}, an entry the model never
-//   sees) and read back when the session starts in a new process ({@link restoreFiles});
+//   sees, with the session's id) and read back when the session starts in a new process
+//   ({@link restoreFiles}); a fork's copy of its parent's entries is not its own and is not read;
 // - a change made by a bash command (`sed -i`, `cat > f`, a Python script writing a file, `git
-//   checkout <ref> -- f`) is the session's when the command names the file as a literal path
-//   ({@link namedFiles}, {@link commandChanged}; as ../workflow/own-writes.ts tells a delegated
-//   child's writes apart): its content before and after the call is compared;
+//   checkout <ref> -- f`) is the session's when the command writes the file there
+//   ({@link writtenFiles}: only a write position, never a file it only reads, which another agent
+//   may edit while it runs; {@link commandChanged}), and only for a call that ended within seconds
+//   in the foreground (bash/index.ts);
 // - `export PI_COMMIT_CHECKED=1` (or a plain `PI_COMMIT_CHECKED=1;` before the commit) was not
 //   seen: only the commit's own `PI_COMMIT_CHECKED=1 git commit` counted. Now any such assignment
 //   before the commit in the command counts (also one in a subshell: the agent wrote it to vouch).
@@ -44,8 +46,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { wordsOf } from "../workflow/own-writes.ts";
-import { assignedValue, commandsIn, type GitCommand, gitCommand, gitOptions, refusalText } from "./commands.ts";
+import { assignedValue, commandsIn, commandsWithDirs, type GitCommand, gitCommand, gitOptions, type RunCommand, refusalText } from "./commands.ts";
 import { withGitConfig } from "./git-env.ts";
 
 /** The variable that runs a refused commit after its changes were checked. */
@@ -83,9 +84,10 @@ interface SessionFiles {
 /** The custom session entry type a record is written as ({@link restoreFiles}). */
 export const RECORD_ENTRY = "commit-record";
 
-/** A file record as written to the session. */
+/** A file record as written to the session, by session `session`. */
 export interface RecordEntry extends FileRecord {
 	path: string;
+	session: string;
 }
 
 /** Sets the record of `path` and writes it to the session's sink. */
@@ -94,13 +96,17 @@ function setRecord(files: SessionFiles, path: string, record: FileRecord): void 
 	files.sink?.(path, record);
 }
 
-/** Reads the records back from a session's entries (its branch, oldest first), when this process has none yet: a restart, not a reload. */
-export function restoreFiles(files: SessionFiles, entries: readonly { type: string; customType?: string; data?: unknown }[]): number {
+/**
+ * Reads session `session`'s records back from its entries (its branch, oldest first), when this
+ * process has none yet: a restart, not a reload. Entries another session wrote (a fork's copy of
+ * its parent's branch) are not read: that session may still be changing those files.
+ */
+export function restoreFiles(files: SessionFiles, entries: readonly { type: string; customType?: string; data?: unknown }[], session: string): number {
 	if (files.files.size > 0) return 0;
 	for (const entry of entries) {
 		if (entry.type !== "custom" || entry.customType !== RECORD_ENTRY) continue;
-		const { path, last, foreign, changes } = entry.data as RecordEntry;
-		if (typeof path === "string" && typeof changes === "number") files.files.set(path, { last: last ?? null, changes, ...(foreign ? { foreign } : {}) });
+		const { path, last, foreign, changes, session: writer } = entry.data as RecordEntry;
+		if (writer === session && typeof path === "string" && typeof changes === "number") files.files.set(path, { last: last ?? null, changes, ...(foreign ? { foreign } : {}) });
 	}
 	return files.files.size;
 }
@@ -365,68 +371,117 @@ function ended(files: SessionFiles, pending: Pending, last: string | null): void
 	setRecord(files, pending.path, { last, ...(foreign ? { foreign } : {}), changes: (record?.changes ?? 0) + 1 });
 }
 
-/** At most this many files a command names are read before it runs. */
-const NAMED_LIMIT = 64;
+/** At most this many files a command writes are read before it runs. */
+const WRITTEN_LIMIT = 64;
 /** Files larger than this are not read before a command runs. */
-const NAMED_MAX_BYTES = 16 * 1024 * 1024;
-/** A variable a command assigns a literal value: `F=src/a.ts`, `export F='a b'`. */
-const LITERAL_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const WRITTEN_MAX_BYTES = 16 * 1024 * 1024;
+/** Commands that change the files they are given (options aside). */
+const CHANGES_ARGS = new Set(["rm", "touch", "truncate", "unlink", "shred"]);
+/** Commands whose last argument is where they write (a file, or a directory the sources go into). */
+const COPIES = new Set(["cp", "mv", "install", "ln", "rsync", "ditto"]);
+/** Interpreters whose inline code (`-c`/`-e`, or a heredoc on stdin) writes the files it names in string literals. */
+const INTERPRETERS = /^(?:python[0-9.]*|node|nodejs|bun|deno|tsx|ruby|perl|php)$/;
+/** A path-like string literal in inline code: `'a.ts'`, `"src/x.rs"` (no spaces, a `/` or an extension). */
+const PATH_LITERAL = /(["'])((?:[\w@%+~.-]+\/)*[\w@%+~-]+\.[A-Za-z0-9]+|(?:[\w@%+~.-]+\/)+[\w@%+~.-]+)\1/g;
 
-/** The values of the variables `command` assigns literally (or that `vars` holds), for its words. */
-function literalVars(command: string, vars: Readonly<Record<string, string | undefined>>): Record<string, string | undefined> {
-	const known: Record<string, string | undefined> = { ...vars };
-	for (const run of commandsIn(command, {}, { assignments: true })) {
-		for (const set of run.sets ?? []) {
-			if (set.scope !== "shell" || !LITERAL_ASSIGNMENT.test(set.name)) continue;
-			known[set.name] = assignedValue(set, known);
+/** Options of those commands that take the next word as their value. */
+const VALUED: Record<string, ReadonlySet<string>> = {
+	truncate: new Set(["-s", "-r"]),
+	touch: new Set(["-t", "-d", "-r", "-A"]),
+	install: new Set(["-m", "-o", "-g", "-t", "-B", "-f"]),
+	cp: new Set(["-t"]),
+	mv: new Set(["-t"]),
+	ln: new Set(["-t"]),
+	tee: new Set(["--output-error"]),
+};
+
+/** `args` without options and their values (`--` ends the options). */
+const options = (args: readonly string[], valued: ReadonlySet<string> = new Set()) => {
+	const end = args.indexOf("--");
+	return args.filter((arg, i) => (end >= 0 && i > end) || (!arg.startsWith("-") && i !== end && !(i > 0 && valued.has(args[i - 1]!) && (end < 0 || i < end))));
+};
+
+/** The paths (as written, relative to where the command runs) `command` writes. */
+function writes(command: RunCommand): string[] {
+	const { name, args } = command;
+	const out: string[] = [];
+	const plain = options(args, VALUED[name]);
+	if (name === "tee") out.push(...plain);
+	else if (CHANGES_ARGS.has(name)) out.push(...plain);
+	else if (COPIES.has(name) && plain.length >= 2) {
+		const dest = plain.at(-1)!;
+		out.push(dest, ...plain.slice(0, -1).map((source) => `${dest}/${basename(source)}`));
+		if (name === "mv") out.push(...plain.slice(0, -1));
+	} else if (name === "dd") out.push(...args.flatMap((arg) => (arg.startsWith("of=") ? [arg.slice(3)] : [])));
+	else if ((name === "sed" || name === "gsed") && args.some((arg) => /^-[a-zA-Z]*i|^--in-place/.test(arg))) {
+		// The script is the first plain word unless one comes with -e/-f.
+		const scripted = args.some((arg) => /^-[a-zA-Z]*[ef]$|^--(?:expression|file)/.test(arg));
+		const values = new Set(args.flatMap((arg, i) => (/^-[a-zA-Z]*[ef]$/.test(arg) ? [i + 1] : [])));
+		const files = args.filter((arg, i) => !arg.startsWith("-") && !values.has(i));
+		out.push(...(scripted ? files : files.slice(1)));
+	} else if (name === "perl" && args.some((arg) => /^-[a-zA-Z]*i/.test(arg))) {
+		const values = new Set(args.flatMap((arg, i) => (/^-[a-zA-Z]*[eE]$/.test(arg) ? [i + 1] : [])));
+		out.push(...args.filter((arg, i) => !arg.startsWith("-") && !values.has(i)));
+	} else if (INTERPRETERS.test(name)) {
+		const flag = args.findIndex((arg) => /^-[a-zA-Z]*[ceE]$/.test(arg));
+		const code = flag >= 0 ? args[flag + 1] : args.includes("-") || !plain.length ? command.input : undefined;
+		for (const match of (code ?? "").matchAll(PATH_LITERAL)) out.push(match[2]!);
+	} else {
+		const git = gitCommand(command);
+		if (git && ["checkout", "restore", "rm", "mv"].includes(git.subcommand)) {
+			const end = git.args.indexOf("--");
+			const paths = end >= 0 ? git.args.slice(end + 1) : options(git.args).slice(git.subcommand === "checkout" ? 1 : 0);
+			out.push(...paths);
 		}
 	}
-	return known;
+	for (const word of command.outputs ?? []) out.push(word.value);
+	return out;
 }
 
-/** A file a command names, before it runs: its content (null: it does not exist yet), and how many changes the session's record of it counted. */
-export interface NamedFile {
+/** A file a command writes, before it runs: its content (null: it does not exist yet), and how many changes the session's record of it counted. */
+export interface WrittenFile {
 	blob: string | null;
 	changes: number | undefined;
 }
 
 /**
- * The files `command`, run in `cwd`, names as literal paths (a variable it or `vars` sets is
- * expanded), each as it is before the command runs ({@link NamedFile}; `files`: the session's
- * records). A directory, a glob or a word with an unknown variable names nothing.
+ * The files `command`, run in `cwd` with `vars`, writes, each as it is before the command runs
+ * (`files`: the session's records). Only where a command writes counts: a redirect's target, `tee`,
+ * `sed -i`/`perl -i`, `cp`/`mv`/`install`/`ln` destinations, `rm`/`touch`, `git checkout|restore|rm|mv`
+ * paths, `dd of=`, and path literals in an interpreter's inline code. A file a command only reads
+ * (`cat a.ts`, `git diff a.ts`, a test run) is not its change: another agent may edit it meanwhile.
  */
-export function namedFiles(command: string, cwd: string, vars: Readonly<Record<string, string | undefined>> = {}, files?: SessionFiles): Map<string, NamedFile> {
-	const named = new Map<string, NamedFile>();
-	const add = (path: string, blob: string | null) => named.set(path, { blob, changes: files?.files.get(path)?.changes });
-	const known = literalVars(command, vars);
-	const expand = (word: string) => word.replace(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g, (all, a, b) => known[a ?? b] ?? all);
-	for (const { word, glob, dir } of wordsOf(command, cwd).words) {
-		if (named.size >= NAMED_LIMIT) break;
-		const text = expand(expandHome(word));
-		if (glob || text.includes("$") || text.startsWith("-") || text.includes("://") || (!isAbsolute(text) && dir === undefined)) continue;
-		const path = canonical(resolve(dir ?? "/", text));
-		if (named.has(path) || path.startsWith("/dev/")) continue;
-		try {
-			const stat = statSync(path);
-			if (stat.isFile() && stat.size <= NAMED_MAX_BYTES) add(path, fileBlob(path));
-		} catch {
-			// A file the command may create: its directory exists and its name has an extension.
+export function writtenFiles(command: string, cwd: string, vars: Readonly<Record<string, string | undefined>> = {}, files?: SessionFiles): Map<string, WrittenFile> {
+	const found = new Map<string, WrittenFile>();
+	for (const { command: run, dir, vars: shell } of commandsWithDirs(command, cwd, vars)) {
+		for (const written of writes(run)) {
+			if (found.size >= WRITTEN_LIMIT) return found;
+			const text = expandHome(written.replace(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g, (all, a, b) => shell[a ?? b] ?? all));
+			if (!text || text.includes("$") || /[*?[]/.test(text) || text.includes("://") || (!isAbsolute(text) && dir === undefined)) continue;
+			const path = canonical(resolve(dir ?? "/", text));
+			if (found.has(path) || path.startsWith("/dev/")) continue;
 			try {
-				if (/\.[A-Za-z0-9]+$/.test(path) && statSync(dirname(path)).isDirectory()) add(path, null);
+				const stat = statSync(path);
+				if (stat.isFile() && stat.size <= WRITTEN_MAX_BYTES) found.set(path, { blob: fileBlob(path), changes: files?.files.get(path)?.changes });
 			} catch {
-				// Neither: no path.
+				// A file the command may create: its directory exists.
+				try {
+					if (statSync(dirname(path)).isDirectory()) found.set(path, { blob: null, changes: files?.files.get(path)?.changes });
+				} catch {
+					// Neither: no path.
+				}
 			}
 		}
 	}
-	return named;
+	return found;
 }
 
 /**
- * Records, as the session's own changes, the files of `before` ({@link namedFiles}) whose content a
+ * Records, as the session's own changes, the files of `before` ({@link writtenFiles}) whose content a
  * command changed. One the session's own tools changed during the command (`tool edit` in it) and
  * left as it is now needs nothing more; after one, the command's change continues the session's.
  */
-export function commandChanged(files: SessionFiles, before: ReadonlyMap<string, NamedFile>): string[] {
+export function commandChanged(files: SessionFiles, before: ReadonlyMap<string, WrittenFile>): string[] {
 	const changed: string[] = [];
 	for (const [path, { blob, changes }] of before) {
 		const after = fileBlob(path);

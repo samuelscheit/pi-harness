@@ -92,7 +92,7 @@ export function lex(command: string): Lexeme[] {
 }
 
 /** A word of a command and the directory it is relative to (undefined: unknown, after `cd ~`). */
-export interface Word {
+interface Word {
 	word: string;
 	glob: boolean;
 	dir: string | undefined;
@@ -106,7 +106,7 @@ const goTo = (dir: string | undefined, target: { text: string; glob: boolean } |
 };
 
 /** The command's words with the directory each is in, following its `cd`s; the `cd` targets are no words. */
-export function wordsOf(command: string, cwd: string): { words: Word[]; dirs: string[] } {
+function wordsOf(command: string, cwd: string): { words: Word[]; dirs: string[] } {
 	const words: Word[] = [];
 	const dirs = [canonical(cwd)];
 	let dir: string | undefined = dirs[0];

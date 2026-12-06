@@ -32,8 +32,8 @@
 
 import { type Command, forEachChild, type Statement, type SyntaxNode } from "../../vendor/pi-lens/node_modules/unbash/dist/parser.js";
 import { clip } from "../background/jobs.ts";
-import { commandsIn, parseBash, type RunCommand, refusalText, scriptOf, unwrap } from "./commands.ts";
-import { applyOptions, type Options, publishes } from "./gate.ts";
+import { commandsIn, parseBash, type RunCommand, refusalText, scriptOf, startsSubshellJobs, unwrap } from "./commands.ts";
+import { applyOptions, type Options, publishes, underPipefail } from "./gate.ts";
 import { applyEdits, type Edit, type Rewritten } from "./rewrite.ts";
 
 /** Tools that are a check whatever their arguments. */
@@ -339,12 +339,15 @@ export function ungatedRewrite(source: string): Rewritten | undefined {
 	const statements = parseBash(source).commands;
 	const runs = statements.map((s) => commandsIn(source.slice(s.pos, s.end)));
 	const lastPublish = runs.findLastIndex((r) => r.some((c) => publishes(c) !== undefined));
+	// An exit would skip what follows the publish: a cleanup of what the command started (`kill $PID`).
+	const starts = statements.some((s) => s.background) || startsSubshellJobs(source) || runs.flat().some((c) => c.name === "trap");
+	if (lastPublish < statements.length - 1 && starts) return undefined;
 	const edits: Edit[] = [];
 	statements.slice(0, lastPublish).forEach((s, i) => {
 		if (s.background || !runs[i]!.some((c) => isCheck(c) || isFileChange(c))) return;
 		const text = source.slice(s.pos, s.end);
 		const piped = s.command.type === "Pipeline" && s.command.commands.length > 1;
-		edits.push({ pos: s.pos, end: s.end, text: `${piped ? `( set -o pipefail; ${text} )` : text} || exit $?` });
+		edits.push({ pos: s.pos, end: s.end, text: `${piped ? underPipefail(text).trimStart() : text} || exit $?` });
 	});
 	if (edits.length === 0) return undefined;
 	const command = applyEdits(source, edits);
