@@ -56,6 +56,7 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext, SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { sessionCommandEnv } from "../bash/shell-env.ts";
 import { runShell } from "../lib/process.ts";
 import { T3_TOOL } from "../lib/t3-result.ts";
 import { isUserInput } from "../lib/user-input.ts";
@@ -361,7 +362,7 @@ export default function goal(pi: ExtensionAPI, options: GoalOptions = {}) {
 			if (params.action === "achieved" && current) {
 				if (current.status === "achieved") return done("The goal is already achieved.");
 				if (current.check) {
-					const result = await runShell(current.check, { cwd: ctx.cwd, timeoutMs: CHECK_TIMEOUT_MS, ...(signal ? { signal } : {}) });
+					const result = await runShell(current.check, { cwd: ctx.cwd, env: sessionCommandEnv(ctx), timeoutMs: CHECK_TIMEOUT_MS, ...(signal ? { signal } : {}) });
 					if (result.exitCode !== 0) {
 						const how = result.timedOut ? `did not finish within ${CHECK_TIMEOUT_MS / 60_000} minutes` : result.aborted ? "was aborted" : `exited with code ${result.exitCode ?? "(killed by a signal)"}`;
 						throw new Error(`The goal's check \`${current.check}\` ${how}, so the goal is not achieved and stays ${current.status}. Fix what it reports, then mark it achieved again.\n\n${tail(result.output.trim(), CHECK_TAIL) || "(no output)"}`);

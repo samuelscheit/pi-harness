@@ -14,15 +14,16 @@ export interface ShellResult {
 
 /**
  * Run `command` with bash in `cwd`. The command runs in its own process group, so a timeout or an
- * abort kills everything it started (test runners spawn workers), not only the shell.
+ * abort kills everything it started (test runners spawn workers), not only the shell. `env`:
+ * default Pi's own; a command the model wrote gets its session's (../bash/shell-env.ts).
  */
-export function runShell(command: string, { cwd, signal, timeoutMs }: { cwd: string; signal?: AbortSignal; timeoutMs?: number }): Promise<ShellResult> {
+export function runShell(command: string, { cwd, env, signal, timeoutMs }: { cwd: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal; timeoutMs?: number }): Promise<ShellResult> {
 	return new Promise((resolve, reject) => {
 		if (signal?.aborted) {
 			resolve({ exitCode: null, output: "", timedOut: false, aborted: true });
 			return;
 		}
-		const child = spawn("bash", ["-c", command], { cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+		const child = spawn("bash", ["-c", command], { cwd, ...(env ? { env } : {}), detached: true, stdio: ["ignore", "pipe", "pipe"] });
 		const chunks: Buffer[] = [];
 		let timedOut = false;
 		let aborted = false;

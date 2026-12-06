@@ -33,6 +33,7 @@ import {
 	statusLine,
 	waitNudgeText,
 } from "../extensions/goal/goal.ts";
+import { scratchDir } from "../extensions/bash/scratch.ts";
 import goal, { type GoalOptions, MAX_IDLE_CONTINUES, MESSAGE_TYPE } from "../extensions/goal/index.ts";
 import prompt from "../extensions/prompt/index.ts";
 
@@ -500,6 +501,16 @@ describe("a goal set by the agent", () => {
 		assert.equal(current(s)?.status, "achieved");
 		assert.match(prompts[0]!, /<goal>\nThis session has a goal, set by you:/);
 		assert.equal(continues(s).length, 2);
+	});
+
+	test("the check runs with the bash tool's environment: the session's $PI_SCRATCH and PI_* variables", async () => {
+		const { s } = await newSession();
+		const id = s.sessionId;
+		after(() => rmSync(scratchDir(id), { recursive: true, force: true }));
+		const check = `test "$PI_SCRATCH" = ${JSON.stringify(scratchDir(id))} && test -d "$PI_SCRATCH" && test "$PI_SESSION_ID" = ${JSON.stringify(id)}`;
+		respond(goalCall({ action: "set", objective: "Scratch.", check }), goalCall({ action: "achieved" }), say("done"));
+		await s.prompt("go");
+		assert.equal(current(s)?.status, "achieved", toolTexts(s).join("\n"));
 	});
 
 	test("the agent cannot replace or resume the user's goal, but can update its own", async () => {

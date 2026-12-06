@@ -13,6 +13,8 @@
 // agent reaches it. It stays in the system temp dir, so the OS reaps it after the session like any
 // scratch. Created (0700) when a shell is spawned; a session id the tool does not pass (session
 // environment off) leaves it unset, also when the parent shell had one: that was another session's.
+// A workflow run keeps the directory of the session that started it, also when another session
+// resumes it (shell-env.ts).
 
 import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,10 +26,9 @@ export const SCRATCH_ROOT = join(tmpdir(), "pi-scratch");
 /** The scratch directory of session `id`. */
 export const scratchDir = (id: string, root = SCRATCH_ROOT) => join(root, encodeURIComponent(id));
 
-/** `env` with `PI_SCRATCH` set to its session's directory under `root`, created (a new object; `env` is not changed). */
-export function withScratch(env: NodeJS.ProcessEnv, root = SCRATCH_ROOT): NodeJS.ProcessEnv {
+/** `env` with `PI_SCRATCH` set to the directory of session `id` (default its own) under `root`, created (a new object; `env` is not changed). */
+export function withScratch(env: NodeJS.ProcessEnv, { id = env.PI_SESSION_ID, root = SCRATCH_ROOT }: { id?: string; root?: string } = {}): NodeJS.ProcessEnv {
 	const { PI_SCRATCH: _inherited, ...rest } = env;
-	const id = env.PI_SESSION_ID;
 	if (!id) return rest;
 	const dir = scratchDir(id, root);
 	try {

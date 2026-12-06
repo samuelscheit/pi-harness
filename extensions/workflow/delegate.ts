@@ -52,6 +52,7 @@ import { relative } from "node:path";
 import { type AgentSession, type ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 import { canonical, changedPaths, type Snapshot, snapshot } from "../lib/workspace.ts";
 import askUser from "../ask-user/index.ts";
+import { childBash } from "../bash/shell-env.ts";
 import { modelFinder } from "../template/index.ts";
 import { templateUse } from "../template/store.ts";
 import warm from "../warm/index.ts";
@@ -314,9 +315,10 @@ function inProcess(options: DelegateOptions, dir: string, label: string, env: De
 			model,
 			thinking,
 			sessionManager: manager,
-			// ask_user, whose questions the workflow answers (questionsUi below); h.warm's /warm.
+			// ask_user, whose questions the workflow answers (questionsUi below); h.warm's /warm; bash with `$PI_SCRATCH`.
 			extensionFactories: [
 				{ name: "workflow-delegate", factory: (pi) => void delegatedChild(pi, dir) },
+				{ name: "bash", factory: childBash },
 				{ name: "ask-user", factory: askUser },
 				{ name: "warm", factory: warm },
 			],

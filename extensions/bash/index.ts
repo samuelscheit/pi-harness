@@ -59,15 +59,13 @@ import { startsSubshellJobs } from "./commands.ts";
 import { changeEnds, changeStarts, commandChanged, commitRefusal, dropSessionFiles, RECORD_ENTRY, type RecordEntry, restoreFiles, sessionFiles, toolPath, writtenFiles } from "./commit.ts";
 import { refusal, setsidCommands, systemGuideline } from "./detach.ts";
 import { gateRefusal, gateRewrite } from "./gate.ts";
-import { withGitConfig } from "./git-env.ts";
-import { withScratch } from "./scratch.ts";
+import { agentSpawnHook, sessionCommandEnv } from "./shell-env.ts";
 import { gitRefusal } from "./git.ts";
 import { groupRunsGit, locksText, removeStaleLocks, wasKilled, workDirs } from "./locks.ts";
 import { headRefusal } from "./head.ts";
 import { killRefusal, killRewrite } from "./kill.ts";
 import { type DiskOptions, diskWarning, heavyBuildRefusal } from "./disk.ts";
 import { lockRemovalRefusal } from "./lock-removal.ts";
-import { scratchDir } from "./scratch.ts";
 import { targetDirRefusal } from "./target-dir.ts";
 import { toolHeredocRefusal, toolHeredocRewrite, toolQuotedArgumentRefusal } from "./heredoc.ts";
 import { messageFileRefusal } from "./message.ts";
@@ -207,7 +205,7 @@ export default function bash(pi: ExtensionAPI, options: BashOptions = {}) {
 	const groupFile = (id: string, callId: string) => join(sessionDir(id), encodeURIComponent(callId));
 	const ps = options.ps ?? defaultPs;
 	const pollMs = options.pollMs ?? POLL_MS;
-	const builtin = createBashToolDefinition(process.cwd(), { spawnHook: (spawn) => ({ ...spawn, env: withScratch(withGitConfig(spawn.env)) }) });
+	const builtin = createBashToolDefinition(process.cwd(), { spawnHook: agentSpawnHook });
 	const binDir = toolBinDir();
 
 	setProcessGroupOf("bash", (sessionId, callId) => readGroup(groupFile(sessionId, callId)));
@@ -248,7 +246,7 @@ export default function bash(pi: ExtensionAPI, options: BashOptions = {}) {
 		const id = ctx.sessionManager.getSessionId();
 		const { command, notes } = rewriteCommand(event.input.command, [chainRewrite, toolHeredocRewrite, gateRewrite, ungatedRewrite, (source) => killRewrite(source, ownGroups(sessionJobs(id)))]);
 		// The variables a command's paths may use, as its shell has them.
-		const vars = { ...process.env, PI_SCRATCH: scratchDir(id) };
+		const vars = sessionCommandEnv(ctx);
 		const reasons = refusals(command, ctx.cwd, sessionFiles(id), vars, options.disk);
 		if (reasons.length > 0) return { block: true, reason: reasons.join("\n\n") };
 		if (notes.length === 0) return;
@@ -310,7 +308,7 @@ export default function bash(pi: ExtensionAPI, options: BashOptions = {}) {
 			// workflow: an id `<parent>/<n>`) does not move, so it is killed at its timeout.
 			const killAfter = killAfterSeconds(params.timeout, callId.includes("/"));
 			// The files the command writes, to record its own changes to them (commit.ts).
-			const written = writtenFiles(command, ctx.cwd, { ...process.env, PI_SCRATCH: scratchDir(sessionId) }, sessionFiles(sessionId));
+			const written = writtenFiles(command, ctx.cwd, sessionCommandEnv(ctx), sessionFiles(sessionId));
 			const bridge = await openBridge(ctx as ExtensionToolContext, signal, binDir, sessionJobs(sessionId), pollMs);
 			// Whether git ran in the call's group when it was killed (locks.ts): this timer and abort
 			// listener, made before the built-in tool's, run right before its kill.

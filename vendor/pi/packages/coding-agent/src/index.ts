@@ -421,6 +421,7 @@ export {
 	type ReadToolDetails,
 	type ReadToolInput,
 	type ReadToolOptions,
+	sessionShellEnv,
 	type ToolsOptions,
 	type TruncationOptions,
 	type TruncationResult,

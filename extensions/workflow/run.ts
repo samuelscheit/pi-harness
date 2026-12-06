@@ -22,7 +22,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { type ToolCall, type Usage, validateToolArguments } from "@earendil-works/pi-ai";
-import { type ExtensionUIQuestion, type ModelRuntime, truncateHead } from "@earendil-works/pi-coding-agent";
+import { type ExtensionUIQuestion, type ModelRuntime, sessionShellEnv, truncateHead } from "@earendil-works/pi-coding-agent";
+import { agentShellEnv } from "../bash/shell-env.ts";
 import { stringify } from "yaml";
 import { acquireLock } from "../lib/lock.ts";
 import { runShell } from "../lib/process.ts";
@@ -90,6 +91,8 @@ export interface RunEnv {
 	model?: string;
 	/** The calling session's id and file. */
 	sessionId?: string;
+	/** Pi's shell environment of the calling session (sessionShellEnv); default one without a session. */
+	shellEnv?: NodeJS.ProcessEnv;
 	/** The saved workflows as their files are now, for workflows.*; default none. */
 	library?: () => Library;
 	sessionDir?: string;
@@ -437,6 +440,11 @@ async function execute(header: RunHeader, recorded: readonly JournalEntry[], jou
 		entries.push(edit);
 	}
 	const entry: WorkflowEntry = { ...header.entry, source: currentSource(entries) };
+	// shell() commands get the bash tool's environment, with the scratch directory of the session
+	// that started the run, also when another session resumes it: later calls find the files of
+	// earlier ones, and `env` stays the same on every resume.
+	const shellEnv = agentShellEnv(env.shellEnv ?? sessionShellEnv(), header.sessionId);
+	const scriptEnv = Object.freeze(Object.fromEntries(Object.entries(shellEnv).filter((e): e is [string, string] => e[0].startsWith("PI_") && e[1] !== undefined)));
 
 	const started = performance.now();
 	const controller = new AbortController();
@@ -609,6 +617,7 @@ async function execute(header: RunHeader, recorded: readonly JournalEntry[], jou
 
 	const globals: Record<string, unknown> = {
 		cwd: env.cwd,
+		env: scriptEnv,
 		tools: new Proxy(
 			{},
 			{
@@ -643,7 +652,7 @@ async function execute(header: RunHeader, recorded: readonly JournalEntry[], jou
 			return durable.call({ kind: "shell", args: { command, cwd: cwd ?? null, timeoutSeconds: timeoutSeconds ?? null }, label: firstLine(command), idempotent }, async (call) => {
 				progress(`shell ${firstLine(command)}`);
 				const where = resolve(env.cwd, cwd ?? ".");
-				const result = await recording("bash", { command }, where, call.signal, () => runShell(command, { cwd: where, signal: call.signal, timeoutMs: timeoutSeconds === undefined ? undefined : timeoutSeconds * 1000 }));
+				const result = await recording("bash", { command }, where, call.signal, () => runShell(command, { cwd: where, env: shellEnv, signal: call.signal, timeoutMs: timeoutSeconds === undefined ? undefined : timeoutSeconds * 1000 }));
 				live();
 				return { value: { exitCode: result.exitCode, output: result.output, timedOut: result.timedOut } };
 			});

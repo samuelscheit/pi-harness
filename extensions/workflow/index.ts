@@ -28,7 +28,7 @@
 import { readFileSync } from "node:fs";
 import { relative } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import { type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, getAgentDir, ModelRuntime, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, getAgentDir, ModelRuntime, sessionShellEnv, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { type TSchema, Type } from "typebox";
 import { applyToolSwitches, EXPERIMENTS_DIR, listExperiments, recordedArms, toolSwitches } from "../lib/experiments.ts";
 import { HARNESS_ROOT } from "../lib/repository.ts";
@@ -187,6 +187,7 @@ export default function workflow(pi: ExtensionAPI, options: WorkflowExtensionOpt
 			parent: turnOf(sessionId, !ctx.isIdle()),
 			...(ctx.model ? { model: `${ctx.model.provider}/${ctx.model.id}` } : {}),
 			sessionId,
+			shellEnv: sessionShellEnv(ctx),
 			library: () => current(ctx.cwd),
 			sessionDir: parentSessionFile ? session.getSessionDir() : undefined,
 			parentSessionFile,

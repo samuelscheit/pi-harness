@@ -211,20 +211,21 @@ export interface BashSpawnContext {
 
 export type BashSpawnHook = (context: BashSpawnContext) => BashSpawnContext;
 
-function resolveSpawnContext(
-	command: string,
-	cwd: string,
-	spawnHook: BashSpawnHook | undefined,
-	exposeSessionEnvironment: boolean,
-	ctx: ExtensionContext | undefined,
-): BashSpawnContext {
+/**
+ * The environment of a shell command run for the session of `ctx`: the shell environment with the
+ * session's PI_SESSION_ID, PI_SESSION_FILE, PI_PROVIDER, PI_MODEL and PI_REASONING_LEVEL. Without
+ * `ctx` it has none of them, not even inherited ones (those are another session's).
+ */
+export function sessionShellEnv(
+	ctx?: Pick<ExtensionContext, "sessionManager" | "model" | "thinkingLevel">,
+): NodeJS.ProcessEnv {
 	const env = { ...getShellEnv() };
 	delete env.PI_SESSION_ID;
 	delete env.PI_SESSION_FILE;
 	delete env.PI_PROVIDER;
 	delete env.PI_MODEL;
 	delete env.PI_REASONING_LEVEL;
-	if (exposeSessionEnvironment && ctx) {
+	if (ctx) {
 		const model = ctx.model;
 		env.PI_SESSION_ID = ctx.sessionManager.getSessionId();
 		const sessionFile = ctx.sessionManager.getSessionFile();
@@ -235,6 +236,17 @@ function resolveSpawnContext(
 		}
 		if (ctx.thinkingLevel) env.PI_REASONING_LEVEL = ctx.thinkingLevel;
 	}
+	return env;
+}
+
+function resolveSpawnContext(
+	command: string,
+	cwd: string,
+	spawnHook: BashSpawnHook | undefined,
+	exposeSessionEnvironment: boolean,
+	ctx: ExtensionContext | undefined,
+): BashSpawnContext {
+	const env = sessionShellEnv(exposeSessionEnvironment ? ctx : undefined);
 	const baseContext: BashSpawnContext = { command, cwd, env };
 	return spawnHook ? spawnHook(baseContext) : baseContext;
 }

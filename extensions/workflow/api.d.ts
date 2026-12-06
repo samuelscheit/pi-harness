@@ -27,7 +27,7 @@ declare const tools: Record<string, (args: Record<string, unknown>, options?: { 
 	"mcp__t3-code__delegate_task": typeof delegate;
 };
 
-/** Run a bash command in `cwd`; resolves also for non-zero exits. Output is stdout and stderr interleaved. Build commands from values with `sh`. */
+/** Run a bash command in `cwd` with the bash tool's environment (`$PI_SCRATCH` is `env.PI_SCRATCH`); resolves also for non-zero exits. Output is stdout and stderr interleaved. Build commands from values with `sh`. */
 declare function shell(command: string, options?: { cwd?: string; timeoutSeconds?: number; idempotent?: boolean }): Promise<{ exitCode: number | null; output: string; timedOut: boolean }>;
 
 /**
@@ -136,6 +136,13 @@ declare const workflows: Record<string, (input: Record<string, unknown>) => Prom
 
 /** The run's working directory: the session's, or where a saved workflow's `workspace` input points. */
 declare const cwd: string;
+
+/**
+ * The session's PI_* variables, as shell() has them (there is no `process`). `env.PI_SCRATCH`: the
+ * scratch directory of the session that started the run, also on a resume. A delegate has its own
+ * `$PI_SCRATCH`: give it absolute paths.
+ */
+declare const env: Readonly<Record<string, string | undefined>>;
 
 /**
  * A saved workflow is a file `<repo>/.pi/workflows/<name>.ts` (`<repo>`: the session's repository or

@@ -8,6 +8,7 @@ export {
 	createBashTool,
 	createBashToolDefinition,
 	createLocalBashOperations,
+	sessionShellEnv,
 } from "./bash.ts";
 export {
 	createEditTool,

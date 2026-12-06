@@ -13,13 +13,14 @@ import { join } from "node:path";
 import { after, afterEach, before, beforeEach, describe, test } from "node:test";
 import type { AssistantMessage, Context, JsonObject } from "@earendil-works/pi-ai";
 import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@earendil-works/pi-ai/compat";
-import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { ModelRuntime, sessionShellEnv } from "@earendil-works/pi-coding-agent";
 import { compile, evaluate, inlineModule, scriptStack } from "../extensions/workflow/compile.ts";
 import { HARNESS_WORKFLOWS, loadWorkflows, metaProblem, savedRun, type SavedWorkflow, workspaceOf } from "../extensions/workflow/library.ts";
 
 import { readJournal } from "../extensions/workflow/journal.ts";
 import { phaseStatus, renderWorkflow } from "../extensions/workflow/render.ts";
 import { INLINE_FILE, type RunEnv, resumeWorkflow, runWorkflow, type WorkflowDetails } from "../extensions/workflow/run.ts";
+import { scratchDir } from "../extensions/bash/scratch.ts";
 import { steerRun } from "../extensions/workflow/steer.ts";
 import { priced } from "./priced.ts";
 
@@ -110,8 +111,14 @@ describe("scripts", () => {
 		assert.equal(imported.details.status, "failed");
 		assert.match(imported.details.error!, /'import' and 'export' may only appear at the top level/, "inline code is a function body");
 		assert.throws(() => evaluate(compile('import { readFileSync } from "node:fs";\nexport default async function () { return readFileSync; }', "m.ts"), "m.ts", {}), /cannot import modules \("node:fs"\)/);
-		const globals = await run("return [typeof process, typeof require === 'function' ? 'guarded' : 'none', typeof fetch, typeof llm, typeof setTimeout, typeof cwd].join(',');");
-		assert.equal(globals.text.split("\n\n")[1], "undefined,guarded,undefined,function,function,string");
+		const globals = await run("return [typeof require === 'function' ? 'guarded' : 'none', typeof fetch, typeof llm, typeof setTimeout, typeof cwd, typeof env].join(',');");
+		assert.equal(globals.text.split("\n\n")[1], "guarded,undefined,function,function,string,object");
+		assert.throws(() => evaluate(compile('import { x } from "./helper";\nexport default async function () { return x; }', "m.ts"), "m.ts", {}), /cannot import modules \("\.\/helper"\); use tools, shell, llm, delegate and workflows instead/);
+		for (const code of ["return process.env.PI_SCRATCH;", "return globalThis.process.cwd();", "return typeof process;"]) {
+			const failed = await run(code);
+			assert.equal(failed.details.status, "failed", code);
+			assert.match(failed.details.error!, /^ReferenceError: process is not available in workflow scripts: read the session's PI_\* variables from `env` \(env\.PI_SCRATCH\), run commands with shell\(\)\n {4}at .*workflow\.ts:1:/, code);
+		}
 	});
 
 	test("compile keeps lines; evaluate refuses modules without a default function; scriptStack keeps script frames only", async () => {
@@ -277,6 +284,101 @@ describe("scripts", () => {
 	});
 });
 
+describe("the session's environment: shell() and env", () => {
+	const ids: string[] = [];
+	after(() => {
+		for (const id of ids) rmSync(scratchDir(id), { recursive: true, force: true });
+	});
+	/** A run in session `name`: its id, and Pi's shell environment of it (sessionShellEnv). */
+	const session = (name: string): Partial<RunEnv> => {
+		const id = `wf-env-${process.pid}-${name}`;
+		ids.push(id);
+		return { sessionId: id, shellEnv: { ...sessionShellEnv(), PI_SESSION_ID: id, PI_PROVIDER: "faux", PI_MODEL: "faux-1" } };
+	};
+	const value = (text: string) => JSON.parse(text.split("\n\n").at(-1)!);
+	/** Sets process.env entries for the duration of `fn` (Pi runs inside another session's shell). */
+	const outer = async <T>(vars: Record<string, string>, fn: () => Promise<T>): Promise<T> => {
+		const saved = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+		Object.assign(process.env, vars);
+		try {
+			return await fn();
+		} finally {
+			for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
+	};
+
+	test("shell() has the bash tool's environment, also with its cwd option; env holds its PI_* variables, frozen", async () => {
+		const a = session("a");
+		const { text, details } = await outer({ PI_SCRATCH: "/another-session", PI_SESSION_FILE: "/another.jsonl" }, () =>
+			run(
+				"await shell('echo brief > \"$PI_SCRATCH/brief.md\"');\nconst r = await shell('cat \"$PI_SCRATCH/brief.md\"; echo \"$PI_SCRATCH|$PI_SESSION_ID|$PI_MODEL|$PI_SESSION_FILE\"; git config core.fsmonitor; pwd', { cwd: 'src' });\nreturn JSON.stringify({ lines: r.output.trim().split('\\n'), env, frozen: Object.isFrozen(env), others: Object.keys(env).filter((k) => !k.startsWith('PI_')) });",
+				1,
+				a,
+			),
+		);
+		assert.equal(details.status, "completed", details.error);
+		const { lines, env: seen, frozen, others } = value(text);
+		const scratch = scratchDir(a.sessionId!);
+		assert.deepEqual(lines.slice(0, 3), ["brief", `${scratch}|${a.sessionId}|faux-1|`, "false"], "the file is in the session's scratch; another session's variables are gone; git without fsmonitor");
+		assert.match(lines[3], /\/src$/);
+		assert.equal(readFileSync(join(scratch, "brief.md"), "utf8"), "brief\n");
+		assert.equal(seen.PI_SCRATCH, scratch);
+		assert.equal(seen.PI_SESSION_ID, a.sessionId);
+		assert.equal(seen.PI_MODEL, "faux-1");
+		assert.equal(seen.PI_SESSION_FILE, undefined);
+		assert.equal(frozen, true);
+		assert.deepEqual(others, []);
+		const write = await run("env.PI_SCRATCH = '/tmp';", 1, a);
+		assert.match(write.details.error!, /^TypeError: Cannot assign to read only property 'PI_SCRATCH'/);
+	});
+
+	test("without a session: no session's variables, not even those Pi inherited from another session's shell", async () => {
+		const { text, details } = await outer({ PI_SESSION_ID: "outer", PI_SCRATCH: "/outer", PI_SESSION_FILE: "/outer.jsonl" }, () =>
+			run("const r = await shell('echo \"[$PI_SESSION_ID][$PI_SCRATCH][$PI_SESSION_FILE]\"');\nreturn JSON.stringify([env.PI_SESSION_ID ?? null, env.PI_SCRATCH ?? null, r.output]);"),
+		);
+		assert.equal(details.status, "completed", details.error);
+		assert.deepEqual(value(text), [null, null, "[][][]\n"]);
+	});
+
+	test("a resume in another session keeps the scratch directory of the session that started the run", async () => {
+		const a = session("starter");
+		const b = session("resumer");
+		const write = "await shell('echo from-a > \"$PI_SCRATCH/brief.md\"');\n";
+		const first = await run(`${write}throw new Error('stop here');`, 1, a);
+		assert.equal(first.details.status, "failed");
+		const again = await resumeWorkflow(
+			{ id: first.details.id, code: `${write}const r = await shell('cat "$PI_SCRATCH/brief.md"; echo "$PI_SESSION_ID"');\nreturn JSON.stringify([env.PI_SCRATCH, env.PI_SESSION_ID, r.output]);` },
+			env(b),
+		);
+		assert.equal(again.details.status, "completed", again.details.error);
+		assert.equal(again.details.replayedCalls, 1, "the write was not repeated: its file is where the run left it");
+		assert.deepEqual(value(again.text), [scratchDir(a.sessionId!), b.sessionId, `from-a\n${b.sessionId}\n`], "the resuming session runs the commands, in the starter's scratch");
+		assert.equal(existsSync(join(scratchDir(b.sessionId!), "brief.md")), false);
+		rmSync(scratchDir(a.sessionId!), { recursive: true, force: true });
+		const reaped = await resumeWorkflow({ id: first.details.id, code: "return (await shell('test -d \"$PI_SCRATCH\" && echo there')).output;" }, env(b));
+		assert.equal(reaped.text.split("\n\n").at(-1), "there\n", "a reaped scratch directory is made again");
+	});
+
+	test("saved workflows: as a run of their own and as workflows.*, the session's environment", async () => {
+		const c = session("saved");
+		const folder = join(dir, "saved");
+		mkdirSync(folder);
+		writeFileSync(
+			join(folder, "scratch_path.ts"),
+			'export const meta: WorkflowMeta = { description: "Where the scratch is.", parameters: { type: "object", properties: {} }, budget: 0.1 };\nexport default async function () {\n  return (await shell(\'echo "$PI_SCRATCH"\')).output.trim() + "|" + env.PI_SCRATCH;\n}\n',
+		);
+		const library = () => loadWorkflows(repo, [folder]);
+		const saved = library().workflows.get("scratch_path")!;
+		const start = await savedRun(saved, {}, repo);
+		const own = await runWorkflow(start.entry, start.budget, env({ cwd: start.cwd, ...c }));
+		const nested = await run("return await workflows.scratch_path({});", 1, { library, ...c });
+		const expected = `${scratchDir(c.sessionId!)}|${scratchDir(c.sessionId!)}`;
+		assert.equal(own.text.split("\n\n").at(-1), expected, own.details.error);
+		assert.equal(nested.text.split("\n\n").at(-1), expected, nested.details.error);
+	});
+});
+
 describe("llm()", () => {
 	test("text answers; the session cache answers repeated input, cache: false asks again", async () => {
 		const prompts: string[] = [];
@@ -406,6 +508,28 @@ describe("delegate()", () => {
 		const file = readFileSync(join(dir, "sessions", (await import("node:fs")).readdirSync(join(dir, "sessions")).find((f) => f.includes(details.childSessions[0]!))!), "utf8");
 		const header = JSON.parse(file.split("\n")[0]!);
 		assert.equal(header.parentSession, env().parentSessionFile);
+	});
+
+	test("an in-process delegate's bash has $PI_SCRATCH, its own session's, not the run's", async () => {
+		let output = "";
+		respond(tool("bash", { command: 'echo "scratch=$PI_SCRATCH id=$PI_SESSION_ID"' }), (context) => {
+			output = seen(context);
+			return say("done");
+		});
+		const parent = `wf-env-${process.pid}-parent`;
+		const { text, details } = await run("await delegate({ target: { model: 'faux/faux-1' } }).run('where is your scratch?');\nreturn env.PI_SCRATCH;", 1, {
+			runtime: priced(runtime, 0.01),
+			sessionId: parent,
+			shellEnv: { ...sessionShellEnv(), PI_SESSION_ID: parent },
+		});
+		const child = details.childSessions[0]!;
+		after(() => {
+			for (const id of [parent, child]) rmSync(scratchDir(id), { recursive: true, force: true });
+		});
+		assert.equal(details.status, "completed", details.error);
+		assert.match(output, new RegExp(`scratch=${scratchDir(child).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} id=${child}`));
+		assert.equal(text.split("\n\n").at(-1), scratchDir(parent));
+		assert.notEqual(child, parent);
 	});
 
 	test("each run returns the files changed meanwhile and its cost", async () => {

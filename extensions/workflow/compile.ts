@@ -1,9 +1,12 @@
 // Workflow scripts are TypeScript, compiled to CommonJS by jiti (Pi's own TypeScript loader; its
 // transform keeps every statement on its source line) and evaluated in a fresh node:vm context per
 // run, whose globals are the script API (api.d.ts) plus a few standard ones. Nothing else of Node is
-// reachable: no require, process or file system; scripts act through tools, shell, llm and agent,
-// so their effects pass the session's hooks and metrics. The context is not a security boundary
-// (the script runs in Pi's process with the agent's own rights), only a scope.
+// reachable: no require, process or file system; scripts act through tools, shell, llm and
+// delegate, so their effects pass the session's hooks and metrics, and read the session's PI_*
+// variables from `env`. Using `require` or `process` throws an error that names these instead of
+// "process is not defined" (2026-12-06: a script's `process.env.PI_SCRATCH` failed a run that way).
+// The context is not a security boundary (the script runs in Pi's process with the agent's own
+// rights), only a scope.
 //
 // Inline code is the body of an async function. It is wrapped as a module's default export on its
 // first line, so line numbers in errors are the script's own.
@@ -65,6 +68,10 @@ const PRELUDE = `(() => {
 	Math.random = () => host.random();
 })();`;
 
+// Runs in every script's realm: `process` throws with what to use instead. Defined from inside the
+// realm: an accessor on the object given to vm.createContext is not consulted.
+const GUARDS = `Object.defineProperty(globalThis, "process", { get() { throw new ReferenceError(${JSON.stringify("process is not available in workflow scripts: read the session's PI_* variables from `env` (env.PI_SCRATCH), run commands with shell()")}); } });`;
+
 /** Timers that count as pending work while they wait. */
 function heldTimers(hold: ScriptHost["hold"]) {
 	const releases = new Map<NodeJS.Timeout, () => void>();
@@ -106,9 +113,10 @@ export interface WorkflowModule {
 export function evaluate(js: string, filename: string, globals: Record<string, unknown>, host?: ScriptHost): WorkflowModule {
 	const module = { exports: {} as Record<string, unknown> };
 	const require = (id: string) => {
-		throw new Error(`workflows cannot import modules ("${id}"); use tools, shell, llm, agent and workflows instead`);
+		throw new Error(`workflows cannot import modules ("${id}"); use tools, shell, llm, delegate and workflows instead`);
 	};
 	const context = vm.createContext({ ...STANDARD_GLOBALS, ...(host ? heldTimers(host.hold) : {}), ...globals, module, exports: module.exports, require, ...(host ? { __host: host } : {}) });
+	new vm.Script(GUARDS, { filename: "workflow-guards.js" }).runInContext(context);
 	if (host) new vm.Script(PRELUDE, { filename: "workflow-prelude.js" }).runInContext(context);
 	new vm.Script(js, { filename }).runInContext(context, { timeout: LOAD_TIMEOUT_MS });
 	const run = module.exports.default;
