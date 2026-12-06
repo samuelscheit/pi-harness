@@ -149,7 +149,6 @@ export interface NestedToolCallHost {
 /** Calls below one model-issued call share its recorder. */
 interface CallScope {
 	recorder: NestedCallRecorder;
-	nextId: number;
 	/** Set inside a call that holds the exclusive queue, so its own nested calls do not wait on it. */
 	holdsQueue: boolean;
 }
@@ -165,6 +164,13 @@ export class NestedToolCallRunner {
 	private readonly host: NestedToolCallHost;
 	/** Scopes by the id of the calling tool call. */
 	private readonly scopes = new Map<string, CallScope>();
+	/**
+	 * The last nested-call number of each caller, for the session's lifetime. A caller can go on
+	 * calling after its record was taken or the run ended (a call that moved to the background, a
+	 * page rendered after the result); restarting at 1 reused an ended call's id, which hosts key
+	 * their items by, so the ended call's item ran again and never ended.
+	 */
+	private readonly lastIds = new Map<string, number>();
 	/** Serializes nested calls that must not run concurrently. */
 	private queueTail: Promise<void> = Promise.resolve();
 
@@ -184,12 +190,14 @@ export class NestedToolCallRunner {
 	): Promise<AgentToolCallOutcome> {
 		let scope = this.scopes.get(callerId);
 		if (!scope) {
-			scope = { recorder: new NestedCallRecorder(), nextId: 1, holdsQueue: false };
+			scope = { recorder: new NestedCallRecorder(), holdsQueue: false };
 			this.scopes.set(callerId, scope);
 		}
+		const n = (this.lastIds.get(callerId) ?? 0) + 1;
+		this.lastIds.set(callerId, n);
 		const toolCall: AgentToolCall = {
 			type: "toolCall",
-			id: `${callerId}/${scope.nextId++}`,
+			id: `${callerId}/${n}`,
 			name,
 			arguments: (args ?? {}) as AgentToolCall["arguments"],
 		};
@@ -217,7 +225,6 @@ export class NestedToolCallRunner {
 		}
 		this.scopes.set(toolCall.id, {
 			recorder: scope.recorder,
-			nextId: 1,
 			holdsQueue: scope.holdsQueue || exclusive,
 		});
 		let outcome: AgentToolCallOutcome;
@@ -267,6 +274,7 @@ export class NestedToolCallRunner {
 		return { calls: scope.recorder.snapshot(), usage: scope.recorder.totalUsage };
 	}
 
+	/** Drop the records of a finished run; call ids keep counting. */
 	clear(): void {
 		this.scopes.clear();
 	}

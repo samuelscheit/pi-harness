@@ -97,6 +97,100 @@ describe("NestedToolCallRunner", () => {
 		expect(runner.takeRecord("other")).toBeUndefined();
 	});
 
+	it("never reuses an id: a caller goes on after its record was taken and after the run ended", async () => {
+		let finishSlow!: () => void;
+		const slow: AgentTool = {
+			name: "slow",
+			label: "Slow",
+			description: "Ends when released",
+			parameters: Type.Object({}),
+			execute: () =>
+				new Promise((resolve) => {
+					finishSlow = () => resolve({ content: [{ type: "text", text: "late" }], details: {} });
+				}),
+		};
+		const fails: AgentTool = {
+			name: "fails",
+			label: "Fails",
+			description: "Times out",
+			parameters: Type.Object({}),
+			execute: async () => ({ content: [{ type: "text", text: "timed out after 15000ms" }], details: {}, isError: true }),
+		};
+		const echo: AgentTool = { ...fails, name: "echo", execute: async () => ({ content: [], details: {} }) };
+		const tools: AgentTool[] = [slow, fails, echo];
+		const { runner, events } = createRunner(tools);
+
+		// A wait still runs when the caller's result message takes the record: it stays unfinished there.
+		await runner.execute("call", "echo", {});
+		const pending = runner.execute("call", "slow", {});
+		await new Promise((resolve) => setImmediate(resolve));
+		expect(runner.takeRecord("call")?.calls).toEqual({
+			calls: [
+				{ id: "call/1", name: "echo", arguments: {}, status: "ok", durationMs: expect.any(Number) },
+				{ id: "call/2", name: "slow", arguments: {}, status: "unfinished" },
+			],
+			complete: false,
+		});
+		// The caller runs on in the background: a call that times out, then the run ends, then a page render.
+		const timedOut = await runner.execute("call", "fails", {});
+		runner.clear();
+		const render = await runner.execute("call", "echo", {});
+		finishSlow();
+		const late = await pending;
+
+		expect([late.toolCall.id, timedOut.toolCall.id, render.toolCall.id]).toEqual(["call/2", "call/3", "call/4"]);
+		expect(timedOut.isError).toBe(true);
+		// Every call that started ends exactly once, under its own id, with its real outcome.
+		const ends = events.filter((event) => event.type === "tool_execution_end");
+		expect(ends.map((event) => [event.toolCallId, event.isError])).toEqual([
+			["call/1", false],
+			["call/3", true],
+			["call/4", false],
+			["call/2", false],
+		]);
+		const starts = events.filter((event) => event.type === "tool_execution_start").map((event) => event.toolCallId);
+		expect(new Set(starts).size).toBe(starts.length);
+		expect(starts.toSorted()).toEqual(ends.map((event) => event.toolCallId).toSorted());
+		// Calls after the record was taken start a new record, which a later take returns.
+		expect(runner.takeRecord("call")?.calls?.calls.map((call) => [call.id, call.status])).toEqual([["call/4", "ok"]]);
+	});
+
+	it("a nested caller that calls again after it ended gets new ids too", async () => {
+		const leaf: AgentTool = {
+			name: "leaf",
+			label: "Leaf",
+			description: "Leaf",
+			parameters: Type.Object({}),
+			async execute() {
+				return { content: [], details: {} };
+			},
+		};
+		const tools: AgentTool[] = [leaf];
+		const { runner, events } = createRunner(tools);
+		let middleId = "";
+		tools.push({
+			name: "middle",
+			label: "Middle",
+			description: "Calls leaf",
+			parameters: Type.Object({}),
+			async execute(toolCallId) {
+				middleId = toolCallId;
+				await runner.execute(toolCallId, "leaf", {});
+				return { content: [], details: {} };
+			},
+		});
+
+		await runner.execute("call", "middle", {});
+		// Fire-and-forget work of the nested tool, after it returned.
+		await runner.execute(middleId, "leaf", {});
+
+		expect(events.filter((event) => event.type === "tool_execution_start").map((event) => event.toolCallId)).toEqual([
+			"call/1",
+			"call/1/1",
+			"call/1/2",
+		]);
+	});
+
 	it("records calls of nested tools on the model-issued call", async () => {
 		const leaf: AgentTool = {
 			name: "leaf",

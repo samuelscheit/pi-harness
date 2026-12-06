@@ -211,6 +211,7 @@ const ALL = [
 	"secret-outlives-turn",
 	"secret-outlives-turn-answer",
 	"secret-outlives-turn-note",
+	"tool-calls-outlive-turns",
 ];
 
 describe("patchBundle", () => {
@@ -1444,6 +1445,40 @@ describe("patchBundle", () => {
 		for (const toolName of ["mcp__t3-code__t3_worktree_status", "mcp__t3-code__t3_worktree_handoff_v2", "bash", undefined]) {
 			assert.equal(piHandoffEndsTurn({ ...handoff, toolName }), false, String(toolName));
 		}
+		// Tool call events outside their turn, run as bundled: each goes to the turn its call started in.
+		const piToolCallTurn = new Function(`${fnSource("piToolCallTurn")}\nreturn piToolCallTurn;`)();
+		const runningCalls = new Map<string, unknown>();
+		const [first, second] = [{ turn: 1 }, { turn: 2 }];
+		const toolEvent = (phase: "start" | "update" | "end", toolCallId: string) => ({
+			type: `tool_execution_${phase}`,
+			toolCallId,
+			...(toolCallId.includes("/") ? { parentToolCallId: toolCallId.split("/")[0] } : {}),
+		});
+		const ownerOf = (turn: unknown, lastTurn: unknown, phase: "start" | "update" | "end", toolCallId: string) => piToolCallTurn(runningCalls, turn, lastTurn, toolEvent(phase, toolCallId));
+		// Turn 1: a workflow starts its page render and a 45-second wait, then moves to the background.
+		assert.equal(ownerOf(first, first, "start", "w"), first);
+		assert.equal(ownerOf(first, first, "start", "w/1"), first);
+		assert.equal(ownerOf(first, first, "start", "w/2"), first);
+		assert.equal(ownerOf(first, first, "end", "w"), first);
+		// Turn 1 ended: the render ends, the wait times out, the next wait slice starts.
+		assert.equal(ownerOf(null, first, "end", "w/1"), first, "a call that ends after its turn ends in it");
+		assert.equal(ownerOf(null, first, "update", "w/2"), first);
+		assert.equal(ownerOf(null, first, "end", "w/2"), first);
+		assert.equal(ownerOf(null, first, "start", "w/3"), first, "a call that starts between turns goes to the last turn");
+		// Turn 2 (the wake): the slice from between turns ends in turn 1, the end page renders in turn 2.
+		assert.equal(ownerOf(second, second, "start", "w/4"), second);
+		assert.equal(ownerOf(second, second, "update", "w/3"), first);
+		assert.equal(ownerOf(second, second, "end", "w/3"), first, "a call keeps the turn it started in");
+		// Turn 2 ended before the render did.
+		assert.equal(ownerOf(null, second, "end", "w/4"), second);
+		assert.equal(runningCalls.size, 0, "an ended call is forgotten");
+		// No turn ever ran: nowhere to show it, and nothing kept. An event without an id keeps the active turn.
+		assert.equal(ownerOf(null, undefined, "start", "x"), null);
+		assert.equal(runningCalls.size, 0);
+		assert.equal(piToolCallTurn(runningCalls, second, second, { type: "tool_execution_start" }), second);
+		// The adapter sends every phase through it, and drops none for lack of an active turn.
+		for (const phase of ["start", "update", "end"]) assert.ok(text.includes(`yield* emitOwnedToolItem(state, turn, event, "${phase}");`), phase);
+		assert.ok(!/if \(turn !== null\)(?: \{\s*turn\.sawAgentActivity = true;)?\s*yield\* emitToolItem\(/.test(text));
 		const piConnectionFailure = new Function(`${fnSource("piConnectionFailure")}\nreturn piConnectionFailure;`)();
 		// The final errors of Pi turns that failed in November 2026, as t3 stored them.
 		for (const lost of [

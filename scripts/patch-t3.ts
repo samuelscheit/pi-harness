@@ -327,6 +327,15 @@
 //   An answer is taken only while the call that asked still waits (the MCP service and
 //   SecretRequests share a registry of waiting cards), so a card left open by a restart refuses one
 //   instead of storing a secret nobody reads.
+// - tool-calls-outlive-turns (a tool call's item ends even when its turn did): the adapter dropped
+//   every `tool_execution_*` event that came while no turn was active. Calls a tool makes through
+//   `ctx.executeTool` outlive their turn: a workflow that moved to the background waits on its
+//   children in 45-second `t3_thread_wait` slices, and renders its end page in the run its result
+//   wakes. Their ends came after the turn and were dropped, so their items stayed "running", and
+//   t3 listed each one as pending background work of the thread for good (2026-12-06, thread
+//   f4714d9a: three waits and an html_render). A call's events now go to the turn it started in
+//   (`piToolCallTurn`), and a call that starts between turns to the thread's last turn
+//   (`state.lastTurn`, between-turns-ordinal); t3 projects an item's late update as it is.
 //
 // Usage: node scripts/patch-t3.ts [path/to/T3 Code.app]   (default: T3 Code (Nightly))
 // Idempotent per patch: one already applied (its marker present) is skipped. The original archive
@@ -2459,6 +2468,68 @@ export const PATCHES: Patch[] = [
 			[
 				'cancelled: "The card closed with the run. Ask again',
 				'cancelled: "The run that asked was stopped, so the card closed. Ask again',
+			],
+		],
+	},
+	{
+		name: "tool-calls-outlive-turns",
+		marker: "piToolCallTurn",
+		edits: [
+			[
+				'const PI_INHERIT_MODEL_SLUG = "default";',
+				[
+					'const PI_INHERIT_MODEL_SLUG = "default";',
+					"/**",
+					" * The turn a tool call's event belongs to, or null: the turn the call started in (`calls`, by tool",
+					" * call id, while it runs), else the active turn, else the thread's last one. A call a tool made",
+					" * (ctx.executeTool) can start and end after its turn did; dropping those events left its item running.",
+					" */",
+					"function piToolCallTurn(calls, turn, lastTurn, event) {",
+					'\tconst toolCallId = event["toolCallId"];',
+					'\tif (typeof toolCallId !== "string") return turn;',
+					"\tconst owner = calls.get(toolCallId) ?? turn ?? lastTurn ?? null;",
+					'\tif (event["type"] === "tool_execution_end") calls.delete(toolCallId);',
+					"\telse if (owner !== null) calls.set(toolCallId, owner);",
+					"\treturn owner;",
+					"}",
+				].join("\n"),
+			],
+			[
+				"const emitToolItem = fnUntraced(function* (turn, event, phase) {",
+				[
+					"const piToolCallTurns = /* @__PURE__ */ new Map();",
+					"\t\t\tconst emitOwnedToolItem = fnUntraced(function* (state, turn, event, phase) {",
+					"\t\t\t\tconst owner = piToolCallTurn(piToolCallTurns, turn, state?.lastTurn, event);",
+					"\t\t\t\tif (owner !== null) yield* emitToolItem(owner, event, phase);",
+					"\t\t\t});",
+					"\t\t\tconst emitToolItem = fnUntraced(function* (turn, event, phase) {",
+				].join("\n"),
+			],
+			[
+				[
+					'case "tool_execution_start":',
+					"\t\t\t\t\t\tif (turn !== null) {",
+					"\t\t\t\t\t\t\tturn.sawAgentActivity = true;",
+					'\t\t\t\t\t\t\tyield* emitToolItem(turn, event, "start");',
+					"\t\t\t\t\t\t}",
+					"\t\t\t\t\t\treturn;",
+					'\t\t\t\t\tcase "tool_execution_update":',
+					'\t\t\t\t\t\tif (turn !== null) yield* emitToolItem(turn, event, "update");',
+					"\t\t\t\t\t\treturn;",
+					'\t\t\t\t\tcase "tool_execution_end":',
+					'\t\t\t\t\t\tif (turn !== null) yield* emitToolItem(turn, event, "end");',
+				].join("\n"),
+				[
+					'case "tool_execution_start":',
+					"\t\t\t\t\t\tif (turn !== null) turn.sawAgentActivity = true;",
+					'\t\t\t\t\t\tyield* emitOwnedToolItem(state, turn, event, "start");',
+					"\t\t\t\t\t\treturn;",
+					'\t\t\t\t\tcase "tool_execution_update":',
+					'\t\t\t\t\t\tyield* emitOwnedToolItem(state, turn, event, "update");',
+					"\t\t\t\t\t\treturn;",
+					'\t\t\t\t\tcase "tool_execution_end":',
+					'\t\t\t\t\t\tyield* emitOwnedToolItem(state, turn, event, "end");',
+				].join("\n"),
 			],
 		],
 	},
