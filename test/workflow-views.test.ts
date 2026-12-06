@@ -88,7 +88,7 @@ async function newSession(options: { t3?: boolean; refuseRenders?: number } = {}
 				async execute(_id, params) {
 					calls.push({ name, args: params as Record<string, unknown>, active: session?.isStreaming ?? false, load });
 					// As t3 answers before it adopted a woken run.
-					if (name === "html_render" && String((params as { title?: unknown }).title).endsWith("ended") && refusals-- > 0) {
+					if (name === "html_render" && !String((params as { title?: unknown }).title).endsWith("started") && refusals-- > 0) {
 						throw new Error('{"_tag":"OrchestratorMcpFailure","code":"parent_not_active","message":"The calling provider no longer owns an active thread run."}');
 					}
 					return { content: [{ type: "text" as const, text: '{"htmlRender":{"attachmentId":"a"}}' }], details: undefined };
@@ -150,7 +150,7 @@ describe("the run's page in the thread", () => {
 		await until("the end page", () => renders().length === 2);
 		const end = renders()[1]!;
 		assert.equal(end.active, true, "rendered in the run the result woke, not while idle");
-		assert.match(String(end.args.title), /· ended$/);
+		assert.match(String(end.args.title), new RegExp(`^workflow ${id} · completed$`), "the title says how the run ended");
 		const journal = readJournal(join(dir, "agent", "workflows", id!, "journal.jsonl"));
 		assert.equal(end.args.html, renderWorkflow(journal), "the final page: the journal's");
 		assert.match(String(end.args.html), /completed/);
@@ -197,19 +197,30 @@ describe("the run's page in the thread", () => {
 		assert.match(result, /\n\nread: "x\\n"$/, "the tool call after the reload ran");
 		assert.doesNotMatch(result, /Show this run's page/, "no fallback: the harness renders the end page");
 		await until("the end page", () => renders().length === 2);
-		assert.deepEqual(renders().map((c) => [String(c.args.title).replace(/^workflow \S+ · /, ""), c.load, c.active]), [["started", 1], ["ended", 2]].map(([when, load]) => [when, load, true]), "the end page by the reloaded extensions, in a run");
+		assert.deepEqual(renders().map((c) => [String(c.args.title).replace(/^workflow \S+ · /, ""), c.load, c.active]), [["started", 1], ["completed", 2]].map(([when, load]) => [when, load, true]), "the end page by the reloaded extensions, in a run");
+	});
+
+	test("a failed run's end page says failed in its title", async () => {
+		const told = model("await shell('echo hi');\nthrow new Error('nope');");
+		const session = await newSession();
+		await session.prompt("go");
+		await until("the result", () => told.some((t) => t.includes("Workflow failed")));
+		await until("the end page", () => renders().length === 2);
+		assert.match(String(renders()[1]!.args.title), /^workflow \S+ · failed$/);
+		assert.match(String(renders()[1]!.args.html), /failed/);
 	});
 
 	test("an end page t3 refuses before it adopted the woken run is tried again at the next message", async () => {
 		const told = model("return 'done';", (text) => (text.includes("Workflow completed") ? call("read", { path: "README.md" }) : undefined));
 		const session = await newSession({ refuseRenders: 1 });
 		await session.prompt("go");
-		await until("the second try", () => renders().filter((c) => String(c.args.title).endsWith("ended")).length === 2);
-		const ends = renders().filter((c) => String(c.args.title).endsWith("ended"));
+		const ended = () => renders().filter((c) => String(c.args.title).endsWith("· completed"));
+		await until("the second try", () => ended().length === 2);
+		const ends = ended();
 		assert.equal(ends[1]!.args.html, ends[0]!.args.html);
 		assert.ok(ends.every((c) => c.active));
 		await new Promise((r) => setTimeout(r, 300));
-		assert.equal(renders().filter((c) => String(c.args.title).endsWith("ended")).length, 2, "not again once shown");
+		assert.equal(ended().length, 2, "not again once shown");
 		assert.ok(told.length > 0);
 	});
 

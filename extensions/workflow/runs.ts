@@ -135,7 +135,7 @@ export function startViews({ agentDir, id, toolNames, execute, dashboardUrl }: V
  */
 export function renderEnd(target: Omit<ViewTarget, "dashboardUrl"> & { sessionId: string; live: () => boolean; text: string }): string {
 	const { agentDir, id, toolNames, execute, sessionId, text } = target;
-	let page: { path: string; height: number };
+	let page: ReturnType<typeof writePage>;
 	try {
 		page = writePage(agentDir, id);
 	} catch {
@@ -144,11 +144,11 @@ export function renderEnd(target: Omit<ViewTarget, "dashboardUrl"> & { sessionId
 	if (!toolNames.includes(HTML_RENDER)) return text;
 	if (target.live()) {
 		const queue = endRenders().get(sessionId) ?? [];
-		queue.push({ render: () => renderPage(agentDir, id, execute, titleOf(agentDir, id, "ended")), attempts: 0 });
+		queue.push({ render: () => renderPage(agentDir, id, execute, titleOf(agentDir, id, page.status)), attempts: 0 });
 		endRenders().set(sessionId, queue);
 		return text;
 	}
-	return `${text}\n\nShow this run's page in the thread before you reply: call ${HTML_RENDER} with path "${page.path}", height ${page.height} and title "${titleOf(agentDir, id, "ended")}".`;
+	return `${text}\n\nShow this run's page in the thread before you reply: call ${HTML_RENDER} with path "${page.path}", height ${page.height} and title "${titleOf(agentDir, id, page.status)}".`;
 }
 
 /** Show the end pages waiting for an active run of the session; one t3 refused for lack of an active run waits for the next message. */
