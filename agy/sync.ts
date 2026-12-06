@@ -10,12 +10,11 @@
 //   node agy/sync.ts --working-tree  (point directly at the repo checkout for live uncommitted iteration)
 //   node agy/sync.ts --from-hook     (invoked by .git/hooks/post-commit: deploy commit then refresh agy)
 
-import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { currentLink, deploy } from "../extensions/lib/release.ts";
+import { currentLink, deploy, sourceBranch, withoutCheckoutEnv } from "../extensions/lib/release.ts";
 import { HARNESS_ROOT, SOURCE_ROOT } from "../extensions/lib/repository.ts";
 import {
 	AGY_PLUGINS_DIRNAME,
@@ -27,6 +26,9 @@ import {
 } from "./build.ts";
 
 async function main(): Promise<void> {
+	// Run from the post-commit hook, git's GIT_DIR names the committing checkout (any linked worktree):
+	// every git command below must read the source checkout instead.
+	process.env = withoutCheckoutEnv(process.env);
 	const { values } = parseArgs({
 		options: {
 			"working-tree": { type: "boolean", default: false },
@@ -46,12 +48,7 @@ async function main(): Promise<void> {
 	let harnessRoot = source;
 
 	if (!workingTree) {
-		let branch = "";
-		try {
-			branch = execFileSync("git", ["-C", source, "branch", "--show-current"], { encoding: "utf8" }).trim();
-		} catch {
-			branch = "";
-		}
+		const branch = sourceBranch(source);
 		if (branch) {
 			try {
 				const res = await deploy({ source, branch, agentDir });

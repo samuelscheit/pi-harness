@@ -116,6 +116,25 @@ export function currentRelease(agentDir: string): (ReleaseMarker & { root: strin
 const git = async (source: string, ...args: string[]) => (await exec("git", ["-C", source, ...args], { maxBuffer: 512 * 1024 * 1024, encoding: "buffer" })).stdout;
 
 /** The commit a branch of the source points at. */
+/** What git sets for a hook: it binds every git command to the checkout that runs the hook, whatever `-C` names. */
+const CHECKOUT_ENV = new Set(["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"]);
+
+/** `env` without the variables that bind git to the checkout running a hook. */
+export const withoutCheckoutEnv = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => Object.fromEntries(Object.entries(env).filter(([name]) => !CHECKOUT_ENV.has(name)));
+
+/**
+ * The branch checked out in `source` itself. The post-commit hook runs for commits in every linked
+ * worktree with that worktree's GIT_DIR: read through it, a worktree's feature branch became the
+ * release every Pi process followed (2026-12-06, feat/land-system), and main stopped deploying.
+ */
+export function sourceBranch(source: string, env: NodeJS.ProcessEnv = process.env): string {
+	try {
+		return execFileSync("git", ["-C", source, "branch", "--show-current"], { encoding: "utf8", env: withoutCheckoutEnv(env), stdio: ["ignore", "pipe", "ignore"] }).trim();
+	} catch {
+		return "";
+	}
+}
+
 export const branchCommit = async (source: string, branch: string) => (await git(source, "rev-parse", "--verify", `refs/heads/${branch}^{commit}`)).toString("utf8").trim();
 
 /**

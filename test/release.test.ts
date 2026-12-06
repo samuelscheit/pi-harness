@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { linkModules, piBuildOf, piBuildsDir, piLink } from "../extensions/lib/pi-build.ts";
-import { builtPi, commitToSource, currentLink, currentRelease, type DeployResult, deploy, harnessDir, holdRelease, holds, piTree, refFingerprint, switchTo } from "../extensions/lib/release.ts";
+import { builtPi, commitToSource, currentLink, currentRelease, type DeployResult, deploy, harnessDir, holdRelease, holds, piTree, refFingerprint, sourceBranch, switchTo } from "../extensions/lib/release.ts";
 import { inSource, type ReleaseMarker } from "../extensions/lib/repository.ts";
 import release from "../extensions/release/index.ts";
 
@@ -807,5 +807,27 @@ describe("release extension", () => {
 		const handlers: string[] = [];
 		release({ on: (name: string) => handlers.push(name), requestReload: () => handlers.push("reload") } as never, { agentDir });
 		assert.deepEqual(handlers, []);
+	});
+});
+
+describe("sourceBranch", () => {
+	test("reads the source checkout's branch, not the linked worktree whose post-commit hook runs", () => {
+		const root = mkdtempSync(join(tmpdir(), "source-branch-"));
+		try {
+			const source = join(root, "source");
+			const env = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t", GIT_CONFIG_GLOBAL: "/dev/null" };
+			const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", env }).trim();
+			mkdirSync(source);
+			git(source, "init", "-q", "-b", "main");
+			git(source, "commit", "-q", "--allow-empty", "-m", "init");
+			git(source, "worktree", "add", "-q", "-b", "feature", join(root, "wt"));
+			// What git exports to a hook of a commit in the worktree.
+			const hook = { ...env, GIT_DIR: git(join(root, "wt"), "rev-parse", "--absolute-git-dir"), GIT_INDEX_FILE: join(root, "wt-index") };
+			assert.equal(execFileSync("git", ["-C", source, "branch", "--show-current"], { encoding: "utf8", env: hook }).trim(), "feature", "the hazard: -C does not win over GIT_DIR");
+			assert.equal(sourceBranch(source, hook), "main");
+			assert.equal(sourceBranch(join(root, "missing"), hook), "");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 });
