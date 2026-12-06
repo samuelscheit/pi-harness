@@ -289,7 +289,6 @@ export class Verifier {
 				if (still.some((s) => s.id === red.id)) {
 					red.lastSeen = tip;
 					red.output = outputTail;
-					if (!red.signature.length) red.signature = stable; // a red of the first format adopts its lines
 				}
 		});
 		const known = still.flatMap((red) => (red.signature.length ? red.signature : stable));

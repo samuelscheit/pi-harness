@@ -9,7 +9,6 @@
 //   opening a red and queueing its request cannot lose the request (review 06.12.2026, P2).
 
 import { appendFileSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { withLock } from "./git.ts";
 
@@ -151,9 +150,7 @@ export function landingOf(commonDir: string, sha: string): Landing | undefined {
 
 export const readReds = (commonDir: string): RedFile => {
 	const file = readJson<Partial<RedFile>>(redPath(commonDir), {});
-	// Reds of the first format (keyed by command, no signature, no dispatch state).
-	const upgrade = (red: Red): Red => ({ ...red, id: red.id ?? randomUUID(), key: red.key ?? red.command, signature: red.signature ?? [], dispatch: red.dispatch ?? { state: "sent", attempts: 0, nextAt: 0 } });
-	return { open: (file.open ?? []).map(upgrade), closed: (file.closed ?? []).map(upgrade) };
+	return { open: file.open ?? [], closed: file.closed ?? [] };
 };
 
 function writeReds(commonDir: string, file: RedFile): void {
@@ -175,6 +172,6 @@ export function knownRed(file: RedFile, keys: readonly string[], lines: readonly
 	const own = file.open.filter((red) => keys.includes(red.key));
 	if (!own.length) return false;
 	const known = new Set(own.flatMap((red) => red.signature));
-	// A red of the first format has no signature: it covers whatever the command prints.
+	// A red of a command that fails without saying why has no signature: it covers whatever it prints.
 	return own.some((red) => !red.signature.length) || lines.every((line) => known.has(line));
 }
