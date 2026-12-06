@@ -1,13 +1,15 @@
 // `test_changed`: run the repository's affected commands (affected.ts) for what this worktree changed
 // since its merge base with the target, committed or not. Advisory, not a gate: a failure that is
 // already open on the target (land-red.json, the verifier's) is named as known, so the agent does
-// not chase someone else's red.
+// not chase someone else's red. Known means: every failure line (signature.ts) is an open red's of
+// the same command or item; a new line is this change's own breakage.
 
-import { affectedCommands } from "./affected.ts";
+import { runShell } from "../lib/process.ts";
+import { affectedCommands, onDisk } from "./affected.ts";
 import { type LandConfig, loadConfig } from "./config.ts";
 import { checkout, git, lines, out, revParse } from "./git.ts";
-import { readReds } from "./ledger.ts";
-import { runShell } from "../lib/process.ts";
+import { knownRed, readReds } from "./ledger.ts";
+import { signature } from "./signature.ts";
 
 export interface CommandResult {
 	command: string;
@@ -41,9 +43,9 @@ export const tail = (text: string, count = 40) => {
 /** The target's ref a checkout compares with: the local branch, or the remote's as last fetched. */
 export const targetRef = (config: LandConfig) => (config.mode === "local" ? `refs/heads/${config.target}` : `refs/remotes/${config.remote}/${config.target}`);
 
-/** A command with the configuration's environment, prefixed so the shell exports it. */
-export const withEnv = (config: LandConfig, command: string) => {
-	const exports = Object.entries(config.env).map(([name, value]) => `export ${name}=${JSON.stringify(value)}; `);
+/** A command with the configuration's environment and who runs it (LAND_RUNNER), prefixed so the shell exports them. */
+export const withEnv = (config: LandConfig, command: string, runner: "test_changed" | "verifier") => {
+	const exports = Object.entries({ ...config.env, LAND_RUNNER: runner }).map(([name, value]) => `export ${name}=${JSON.stringify(value)}; `);
 	return `${exports.join("")}${command}`;
 };
 
@@ -57,17 +59,18 @@ export async function testChanged(options: { cwd: string; dryRun?: boolean; sign
 	const changed = lines(await out(top, ["diff", "--name-only", "--no-renames", base]));
 	const added = lines((await git(top, ["ls-files", "--others", "--exclude-standard"])).stdout);
 	const paths = [...new Set([...changed, ...added])].sort();
-	const { commands, unmatched, everything } = affectedCommands(config, paths);
+	const { planned, unmatched, everything } = await affectedCommands(config, paths, onDisk(top));
+	const commands = planned.map((p) => p.command);
 	const result: TestChanged = { top, base, target: config.target, paths, unmatched, everything, results: [], commands };
 	if (options.dryRun) return result;
-	const reds = new Set(readReds(commonDir).open.map((red) => red.command));
-	for (const [i, command] of commands.entries()) {
+	for (const [i, { command, units }] of planned.entries()) {
 		if (options.signal?.aborted) break;
 		options.onCommand?.(command, i, commands.length);
 		const started = Date.now();
-		const run = await runShell(withEnv(config, command), { cwd: top, signal: options.signal, timeoutMs: config.timeoutMinutes * 60_000 });
+		const run = await runShell(withEnv(config, command, "test_changed"), { cwd: top, signal: options.signal, timeoutMs: config.timeoutMinutes * 60_000 });
 		const ok = run.exitCode === 0;
-		result.results.push({ command, ok, exitCode: run.exitCode, timedOut: run.timedOut, ms: Date.now() - started, knownRed: !ok && reds.has(command), ...(ok ? {} : { tail: tail(run.output) }) });
+		const known = !ok && knownRed(readReds(commonDir), units.map((unit) => unit.key), signature(run.output));
+		result.results.push({ command, ok, exitCode: run.exitCode, timedOut: run.timedOut, ms: Date.now() - started, knownRed: known, ...(ok ? {} : { tail: tail(run.output) }) });
 	}
 	return result;
 }

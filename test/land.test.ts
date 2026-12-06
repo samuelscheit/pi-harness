@@ -2,13 +2,16 @@
 // test_changed (test-changed.ts), on real git repositories (test/fixtures/land-repo.ts).
 
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test } from "node:test";
-import { affectedCommands } from "../extensions/land/affected.ts";
+import { affectedCommands, type Checkout } from "../extensions/land/affected.ts";
 import { parseConfig } from "../extensions/land/config.ts";
 import { describeLanding, land } from "../extensions/land/land.ts";
-import { readLandings, redPath } from "../extensions/land/ledger.ts";
+import { holderAlive, holdForLife, processStart, withLock } from "../extensions/land/git.ts";
+import { landingOf, readLandings, redPath } from "../extensions/land/ledger.ts";
 import { describeTestChanged, testChanged } from "../extensions/land/test-changed.ts";
 import { clone, commit, type Fixture, git, landRepo, write } from "./fixtures/land-repo.ts";
 
@@ -30,37 +33,73 @@ describe("affected commands", () => {
 			everything: { match: ["Cargo.lock", "rust-toolchain.toml"], run: ["cargo test --workspace"] },
 		}),
 	);
+	const all: Checkout = { top: "/", exists: () => true };
+	const affected = async (paths: string[], checkout = all) => {
+		const result = await affectedCommands(config, paths, checkout);
+		return { ...result, commands: result.planned.map((p) => p.command) };
+	};
 
-	test("captures one command per distinct crate, in rule order, deduplicated", () => {
-		const { commands, unmatched } = affectedCommands(config, ["rust/crates/a/src/x.rs", "rust/crates/b/lib.rs", "rust/crates/a/Cargo.toml", "src/K.lean", "deep/x/Y.olean", "lakefile.toml"]);
+	test("captures one command per distinct crate, in rule order, deduplicated", async () => {
+		const { commands, unmatched } = await affected(["rust/crates/a/src/x.rs", "rust/crates/b/lib.rs", "rust/crates/a/Cargo.toml", "src/K.lean", "deep/x/Y.olean", "lakefile.toml"]);
 		assert.deepEqual(commands, ["cargo test -p a", "cargo test -p b", "lake build"]);
 		assert.deepEqual(unmatched, []);
 	});
 
-	test("{files} is the matched files, each shell-quoted; exclude wins over match", () => {
-		const { commands, unmatched } = affectedCommands(config, ["site/a.test.ts", "site/it's.ts", "site/README.md"]);
+	test("{files} is the matched files, each shell-quoted, one unit per file; exclude wins over match", async () => {
+		const { commands, unmatched, planned } = await affected(["site/a.test.ts", "site/it's.ts", "site/README.md"]);
 		assert.deepEqual(commands, [`cd site && bun test 'site/a.test.ts' 'site/it'\\''s.ts'`]);
 		assert.deepEqual(unmatched, ["site/README.md"]);
+		assert.deepEqual(planned[0]!.units, [
+			{ key: "cd site && bun test {files} @ site/a.test.ts", command: "cd site && bun test 'site/a.test.ts'", path: "site/a.test.ts" },
+			{ key: "cd site && bun test {files} @ site/it's.ts", command: `cd site && bun test 'site/it'\\''s.ts'`, path: "site/it's.ts" },
+		]);
 	});
 
-	test("* stays in one segment, ? is one character, globs are anchored at the root", () => {
-		assert.deepEqual(affectedCommands(config, ["docs/a.txt"]).commands, ["check-docs"]);
-		assert.deepEqual(affectedCommands(config, ["docs/ab.txt", "x/docs/a.txt", "rust/crates/a"]).commands, []);
+	test("* stays in one segment, ? is one character, globs are anchored at the root", async () => {
+		assert.deepEqual((await affected(["docs/a.txt"])).commands, ["check-docs"]);
+		assert.deepEqual((await affected(["docs/ab.txt", "x/docs/a.txt", "rust/crates/a"])).commands, []);
 	});
 
-	test("a path matching `everything` adds its commands to the rules'", () => {
-		const affected = affectedCommands(config, ["rust/crates/a/x.rs", "Cargo.lock"]);
-		assert.deepEqual(affected.commands, ["cargo test -p a", "cargo test --workspace"]);
-		assert.equal(affected.everything, "Cargo.lock");
-		assert.deepEqual(affected.unmatched, []);
-		const nested = affectedCommands(config, ["sub/Cargo.lock"]);
+	test("a path matching `everything` adds its commands to the rules'", async () => {
+		const result = await affected(["rust/crates/a/x.rs", "Cargo.lock"]);
+		assert.deepEqual(result.commands, ["cargo test -p a", "cargo test --workspace"]);
+		assert.equal(result.everything, "Cargo.lock");
+		assert.deepEqual(result.unmatched, []);
+		const nested = await affected(["sub/Cargo.lock"]);
 		assert.equal(nested.everything, undefined);
 		assert.deepEqual(nested.unmatched, ["sub/Cargo.lock"]);
 	});
 
-	test("{dirs} is the matched files' folders, each once", () => {
-		const { commands } = affectedCommands(config, ["src/Law/BGB/A/x.lf", "src/Law/BGB/A/y.lf", "src/Law/HGB/z.lf"]);
+	test("{dirs} is the matched paths' folders, each once", async () => {
+		const { commands } = await affected(["src/Law/BGB/A/x.lf", "src/Law/BGB/A/y.lf", "src/Law/HGB/z.lf"]);
 		assert.deepEqual(commands, ["kernel test 'src/Law/BGB/A' 'src/Law/HGB'"]);
+	});
+
+	test("deleted files are no items, their existing folders are; a command without items does not run", async () => {
+		const gone = new Set(["site/old.ts", "src/Law/Gone/x.lf", "src/Law/Gone"]);
+		const checkout = { top: "/", exists: (path: string) => !gone.has(path) };
+		const { commands } = await affected(["site/old.ts", "src/Law/BGB/A/removed.lf", "src/Law/Gone/x.lf"], checkout);
+		assert.deepEqual(commands, ["kernel test 'src/Law/BGB/A'"]);
+	});
+
+	test("{crates}: the crates owning the paths and every crate depending on them, one unit per crate", async () => {
+		const f = setup({});
+		write(f.main, {
+			"rust/Cargo.toml": '[workspace]\nmembers = ["base", "mid", "top", "other"]\nresolver = "2"\n',
+			"rust/base/Cargo.toml": '[package]\nname = "base"\nversion = "0.1.0"\nedition = "2021"\n',
+			"rust/mid/Cargo.toml": '[package]\nname = "mid"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nbase = { path = "../base" }\n',
+			"rust/top/Cargo.toml": '[package]\nname = "top"\nversion = "0.1.0"\nedition = "2021"\n[dev-dependencies]\nmid = { path = "../mid" }\n',
+			"rust/other/Cargo.toml": '[package]\nname = "other"\nversion = "0.1.0"\nedition = "2021"\n',
+			...Object.fromEntries(["base", "mid", "top", "other"].map((c) => [`rust/${c}/src/lib.rs`, ""])),
+		});
+		const cargo = parseConfig(JSON.stringify({ rules: [{ match: ["rust/**"], cargo: "rust", run: "cd rust && cargo test {crates}" }] }));
+		const result = await affectedCommands(cargo, ["rust/base/src/lib.rs"], { top: f.main, exists: () => true });
+		assert.deepEqual(
+			result.planned.map((p) => [p.command, p.units.map((u) => u.command)]),
+			[["cd rust && cargo test -p base -p mid -p top", ["cd rust && cargo test -p base", "cd rust && cargo test -p mid", "cd rust && cargo test -p top"]]],
+		);
+		assert.deepEqual((await affectedCommands(cargo, ["rust/other/src/lib.rs"], { top: f.main, exists: () => true })).planned.map((p) => p.command), ["cd rust && cargo test -p other"]);
+		assert.throws(() => parseConfig(JSON.stringify({ rules: [{ match: ["a/**"], run: "x {crates}" }] })), /cargo/);
 	});
 
 	test("invalid configurations name their field", () => {
@@ -176,13 +215,17 @@ describe("land, local mode", () => {
 			},
 		});
 		assert.equal(result.status, "landed", describeLanding(result));
-		assert.equal(result.status === "landed" && result.landing.attempts, 2);
+		assert.equal(result.status === "landed" && result.landing.attempt, 2);
 		assert.match(describeLanding(result), /after 1 lost race/);
 		assert.deepEqual(git(f.main, "log", "--format=%s", "main").split("\n"), ["change a.txt", "change b.txt", "initial"]);
 		assert.equal(git(f.main, "status", "--porcelain"), "");
 		assert.deepEqual(
-			readLandings(common(f)).map((l) => l.paths),
-			[["b.txt"], ["a.txt"]],
+			readLandings(common(f)).map((l) => [l.paths, l.outcome]),
+			[
+				[["b.txt"], "landed"],
+				[["a.txt"], "raced"],
+				[["a.txt"], "landed"],
+			],
 		);
 	});
 
@@ -220,7 +263,7 @@ describe("land, local mode", () => {
 		assert.equal(git(f.main, "rev-list", "--merges", "--count", "main"), "0");
 		assert.equal(git(f.main, "status", "--porcelain"), "");
 		for (let i = 0; i < 6; i++) assert.equal(readFileSync(join(f.main, `p${i}.txt`), "utf8"), `${i}\n`);
-		assert.equal(readLandings(common(f)).length, 6);
+		assert.equal(readLandings(common(f)).filter((l) => l.outcome === "landed").length, 6);
 	});
 
 	test("nothing to land, on main itself, in the middle of a rebase, detached HEAD", async () => {
@@ -276,7 +319,7 @@ describe("land, push mode", () => {
 			},
 		});
 		assert.equal(result.status, "landed", describeLanding(result));
-		assert.equal(result.status === "landed" && result.landing.attempts, 2);
+		assert.equal(result.status === "landed" && result.landing.attempt, 2);
 		const remoteTip = git(f.remote!, "rev-parse", "main");
 		assert.deepEqual(git(f.remote!, "log", "--format=%s", "main").split("\n"), ["change a.txt", "pushed elsewhere", "initial"]);
 		assert.equal(git(f.main, "rev-parse", "main"), remoteTip, "the local main fast-forwards");
@@ -349,7 +392,7 @@ describe("test_changed", () => {
 		const f = setup({ env: { GREETING: "hi there" }, rules: [{ match: ["a/**"], run: ["test \"$GREETING\" = 'hi there'", "false"] }] });
 		const wt = f.worktree("feature");
 		write(wt, { "a/x": "1" });
-		writeFileSync(redPath(common(f)), JSON.stringify({ open: [{ command: "false" }], closed: [] }));
+		writeFileSync(redPath(common(f)), JSON.stringify({ open: [{ key: "false", command: "false", signature: [], dispatch: { state: "sent", attempts: 0, nextAt: 0 } }], closed: [] }));
 		const result = await testChanged({ cwd: wt });
 		assert.deepEqual(
 			result.results.map((r) => [r.ok, r.knownRed]),
@@ -365,5 +408,77 @@ describe("test_changed", () => {
 		const f = setup({ rules: [{ match: ["a/**"], run: "true" }] });
 		const result = await testChanged({ cwd: f.worktree("feature") });
 		assert.match(describeTestChanged(result), /No affected command/);
+	});
+});
+
+describe("records and locks (review 06.12.2026)", () => {
+	test("the landing is recorded before the move: a push the client saw fail is still found by its commits", async () => {
+		const f = setup({ mode: "push" }, { push: true });
+		const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+		const dir = mkdtempSync(join(tmpdir(), "land-push-"));
+		// The push reaches the server, then the connection drops before the client hears back.
+		writeFileSync(join(dir, "git"), `#!/bin/sh\n"${real}" "$@"; code=$?\ncase "$*" in *" push "*) echo "fatal: the remote end hung up unexpectedly" >&2; exit 128 ;; esac\nexit $code\n`, { mode: 0o755 });
+		const path = process.env.PATH;
+		process.env.PATH = `${dir}:${path}`;
+		try {
+			const wt = f.worktree("feature");
+			const sha = commit(wt, { "a.txt": "a\n" });
+			const result = await land({ cwd: wt, identity: { thread: "T-lost" } });
+			assert.equal(result.status, "refused");
+			assert.equal(git(f.remote!, "rev-parse", "main"), sha, "the server has it");
+			assert.equal(landingOf(common(f), sha)?.thread, "T-lost");
+			assert.equal(landingOf(common(f), sha)?.outcome, "refused");
+		} finally {
+			process.env.PATH = path;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a pid file whose pid now names another process (or none) is taken over; a live holder's is not", () => {
+		const dir = mkdtempSync(join(tmpdir(), "land-pid-"));
+		try {
+			const file = join(dir, "pid");
+			const sleeper = spawn("sleep", ["30"], { stdio: "ignore" });
+			writeFileSync(file, `${sleeper.pid}\t${processStart(sleeper.pid!)}\tother\n`);
+			assert.throws(() => holdForLife(file), /already runs/);
+			// The same pid, but a start time of an earlier process: the pid was reused.
+			writeFileSync(file, `${sleeper.pid}\tMon Jan  1 00:00:00 2024\tother\n`);
+			holdForLife(file);
+			assert.equal(readFileSync(file, "utf8").split("\t")[0], String(process.pid));
+			sleeper.kill();
+			assert.equal(holderAlive(`999999\t\tx`), false);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("withLock never removes a lock another process took over from it", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "land-lock-"));
+		try {
+			const file = join(dir, "lock");
+			let release!: () => void;
+			const first = withLock(file, () => new Promise<void>((r) => (release = r)));
+			// The first holder looks stale (its process appears gone): a second takes the lock over.
+			writeFileSync(file, `999999\t\tstale\n`);
+			let inside = false;
+			const second = withLock(file, async () => {
+				inside = true;
+				release();
+				await first;
+				assert.ok(existsSync(file), "the first holder's release removed the second's lock");
+			});
+			await second;
+			assert.ok(inside);
+			assert.equal(existsSync(file), false);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("commands know who runs them (LAND_RUNNER)", async () => {
+		const f = setup({ rules: [{ match: ["a/**"], run: 'test "$LAND_RUNNER" = test_changed' }] });
+		const wt = f.worktree("feature");
+		write(wt, { "a/x": "1" });
+		assert.deepEqual((await testChanged({ cwd: wt })).results.map((r) => r.ok), [true]);
 	});
 });

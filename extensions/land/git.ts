@@ -1,8 +1,10 @@
 // Git for the landing system: an async runner that never throws on a non-zero exit unless asked,
 // the facts of a checkout, and the one short lock around moving a branch (land.ts, `moveBranch`).
 
-import { spawn } from "node:child_process";
-import { closeSync, linkSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { closeSync, linkSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 export interface Run {
@@ -65,11 +67,41 @@ export async function checkout(cwd: string): Promise<Checkout> {
 }
 
 /** The checkout that has `refs/heads/<branch>` checked out, if one has. */
-export async function checkedOutAt(cwd: string, branch: string): Promise<string | undefined> {
+export interface CheckedOut {
+	path: string;
+	/** Its own git dir (the common dir for the main checkout). */
+	gitDir: string;
+	/** It is in the middle of rebasing the branch (git lists it as detached then). */
+	rebasing: boolean;
+}
+
+/** The checkout that has `refs/heads/<branch>` checked out, or is rebasing it, if one has. */
+export async function checkedOutAt(cwd: string, commonDir: string, branch: string): Promise<CheckedOut | undefined> {
+	const ref = `refs/heads/${branch}`;
+	const read = (file: string) => {
+		try {
+			return readFileSync(file, "utf8").trim();
+		} catch {
+			return undefined;
+		}
+	};
+	const pathOf = (gitDir: string) => (gitDir === commonDir ? dirname(commonDir) : dirname(read(join(gitDir, "gitdir")) ?? gitDir));
+	const gitDirs = [commonDir, ...(() => {
+		try {
+			return readdirSync(join(commonDir, "worktrees")).map((name) => join(commonDir, "worktrees", name));
+		} catch {
+			return [];
+		}
+	})()];
+	for (const gitDir of gitDirs)
+		if (read(join(gitDir, "rebase-merge", "head-name")) === ref || read(join(gitDir, "rebase-apply", "head-name")) === ref) return { path: pathOf(gitDir), gitDir, rebasing: true };
 	let path: string | undefined;
 	for (const line of lines(await out(cwd, ["worktree", "list", "--porcelain"]))) {
 		if (line.startsWith("worktree ")) path = line.slice(9);
-		else if (line === `branch refs/heads/${branch}`) return path;
+		else if (line === `branch ${ref}`) {
+			const gitDir = (await out(path!, ["rev-parse", "--path-format=absolute", "--git-dir"])).trim();
+			return { path: path!, gitDir, rebasing: false };
+		}
 	}
 	return undefined;
 }
@@ -91,35 +123,64 @@ export function operationInProgress(gitDir: string): string | undefined {
 	return undefined;
 }
 
-const alive = (pid: number) => {
+/** When process `pid` started (`ps`), to tell it from a later process that got the same pid. */
+export function processStart(pid: number): string | undefined {
 	try {
-		process.kill(pid, 0);
+		return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+let ownStart: string | undefined;
+/** The holder line of this process: pid, start time, and a token of this hold. */
+const holderLine = (token: string) => `${process.pid}\t${(ownStart ??= processStart(process.pid) ?? "")}\t${token}\n`;
+
+/** Whether the process a holder line names still runs (the same process: its start time matches). */
+export function holderAlive(line: string): boolean {
+	const [pid, start] = line.split("\t");
+	const n = Number.parseInt(pid ?? "", 10);
+	if (!Number.isFinite(n)) return false;
+	const now = processStart(n);
+	return now !== undefined && (!start || now === start);
+}
+
+/** Create `path` exclusively with this process's holder line; false when it exists. */
+export function tryHold(path: string, token: string): boolean {
+	try {
+		const fd = openSync(path, "wx");
+		writeSync(fd, holderLine(token));
+		closeSync(fd);
 		return true;
 	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "EPERM";
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+		throw error;
 	}
-};
+}
+
+/** Remove `path` only while it is still this hold's (a waiter may have taken over a stale lock). */
+export function release(path: string, token: string): void {
+	try {
+		if (readFileSync(path, "utf8").split("\t")[2]?.trim() === token) unlinkSync(path);
+	} catch {}
+}
 
 /**
- * Run `fn` holding the lock file `path` (created exclusively, holding the pid). A lock whose process
- * is gone, or older than `staleMs`, is taken over; waits at most `waitMs` for a live one.
+ * Run `fn` holding the lock file `path` (created exclusively: pid, start time, token). A lock whose
+ * process is gone (or is another process with a reused pid), or older than `staleMs`, is taken over;
+ * waits at most `waitMs` for a live one.
  */
 export async function withLock<T>(path: string, fn: () => Promise<T>, { staleMs = 10 * 60_000, waitMs = 120_000 } = {}): Promise<T> {
 	const deadline = Date.now() + waitMs;
+	const token = randomUUID();
 	for (;;) {
-		try {
-			const fd = openSync(path, "wx");
-			writeSync(fd, `${process.pid}\n`);
-			closeSync(fd);
-			break;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		if (tryHold(path, token)) break;
+		{
 			let holder: string;
 			let stale = false;
 			try {
 				holder = readFileSync(path, "utf8");
-				const pid = Number.parseInt(holder, 10);
-				stale = (Number.isFinite(pid) && !alive(pid)) || Date.now() - statSync(path).mtimeMs > staleMs;
+				stale = !holderAlive(holder) || Date.now() - statSync(path).mtimeMs > staleMs;
 			} catch {
 				continue; // Released between the open and the read.
 			}
@@ -141,8 +202,53 @@ export async function withLock<T>(path: string, fn: () => Promise<T>, { staleMs 
 	try {
 		return await fn();
 	} finally {
+		release(path, token);
+	}
+}
+
+/**
+ * Hold `path` for this process's lifetime (the verifier's pid file); throws while another live
+ * process holds it. A holder that is gone, or whose pid now names a later process, is replaced.
+ */
+export function holdForLife(path: string): void {
+	const token = randomUUID();
+	for (let tries = 0; !tryHold(path, token); tries++) {
+		let holder = "";
 		try {
-			unlinkSync(path);
+			holder = readFileSync(path, "utf8");
+		} catch {
+			continue;
+		}
+		if (holderAlive(holder)) throw new Error(`a verifier already runs for this repository (${holder.split("\t")[0]}, ${path})`);
+		if (tries > 5) throw new Error(`cannot take ${path} over`);
+		const aside = `${path}.stale-${process.pid}`;
+		try {
+			renameSync(path, aside);
+			if (readFileSync(aside, "utf8") !== holder) linkSync(aside, path);
+			unlinkSync(aside);
 		} catch {}
+	}
+	process.on("exit", () => release(path, token));
+}
+
+/**
+ * Hold a lock file of git's (`index.lock`) the way git does: created exclusively, never taken over
+ * (git removes its own). Waits up to `waitMs` while another git holds it; undefined when it stays held.
+ */
+export async function holdGitLock(path: string, waitMs = 10_000): Promise<(() => void) | undefined> {
+	const deadline = Date.now() + waitMs;
+	for (;;) {
+		try {
+			closeSync(openSync(path, "wx"));
+			return () => {
+				try {
+					unlinkSync(path);
+				} catch {}
+			};
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			if (Date.now() > deadline) return undefined;
+			await sleep(20);
+		}
 	}
 }

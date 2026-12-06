@@ -11,26 +11,34 @@
 //     "timeoutMinutes": 20,             // one affected command, at most
 //     "rules": [                        // changed path globs → commands (affected.ts)
 //       { "match": ["rust/crates/{crate}/**"], "run": ["cargo test -p {crate}"] },
-//       { "match": ["site/**"], "exclude": ["site/**/*.md"], "run": ["cd site && bun test {files}"] }
+//       { "match": ["site/**"], "exclude": ["site/**/*.md"], "run": ["cd site && bun test {files}"] },
+//       { "match": ["rust/**"], "cargo": "rust", "run": "cd rust && cargo test {crates}" }
 //     ],
 //     "everything": { "match": ["Cargo.lock", "rust-toolchain.toml"], "run": ["cargo test --workspace --no-run"] },
 //     "full": ["cargo test --workspace", "lake build"],   // the whole suite: verifier only
 //     "fullTimeoutMinutes": 180,
 //     "verifier": { "pollSeconds": 15, "idleLoad": 0.25, "idleMinutes": 20, "fullEveryHours": 24,
-//                   "nightlyHour": 3, "notifyThread": "<T3 thread id of the orchestrator>",
-//                   "worktree": "<path of the verifier's own checkout>",
+//                   "nightlyHour": 3, "worktree": "<path of the verifier's own checkout>",
 //                   "setup": "scripts/worktree-setup.sh",      // once, when its checkout is made
-//                   "prepare": "cargo xtask codegen abi" }     // at each commit it checks out
+//                   "prepare": "cargo xtask codegen abi",      // at each commit it checks out
+//                   "fix": { "provider": "pi", "model": "anthropic/claude-opus-5-5", "maxAttempts": 12 } }
 //   }
 //
 // Globs are anchored at the repository root: `*` matches within one path segment, `**` any number of
 // segments, `?` one character, `{a,b}` either, and `{name}` one whole or partial segment captured as
-// `name` for the commands. In a command, `{files}` is the matched files and `{dirs}` their folders,
-// each quoted. A path matching `everything` adds its commands to the rules' (a lockfile change).
+// `name` for the commands. In a command, `{files}` is the matched files that exist, `{dirs}` the
+// existing folders of the matched paths, each quoted, and `{crates}` (a rule with `cargo`: the Cargo
+// workspace's folder) `-p <crate>` for every crate owning a matched path and every crate depending on
+// one. These are the command's items: the verifier keeps a red per item (affected.ts). A path matching
+// `everything` adds its commands to the rules' (a lockfile change).
+//
+// Commands run with LAND_RUNNER=test_changed (an agent's worktree) or LAND_RUNNER=verifier, so a
+// repository's script can do less for an agent (a lockfile change: build, not the whole suite).
 
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import { git } from "./git.ts";
 
 export const CONFIG_PATH = ".pi/land.json";
 
@@ -38,6 +46,16 @@ export interface Rule {
 	match: string[];
 	exclude: string[];
 	run: string[];
+	/** The Cargo workspace folder `{crates}` is computed in. */
+	cargo?: string;
+}
+
+export interface FixConfig {
+	/** The T3 provider instance and model of a new fix thread. */
+	provider: string;
+	model: string;
+	/** Delivery attempts of a fix request before the verifier gives up on it (backing off in between). */
+	maxAttempts: number;
 }
 
 export interface VerifierConfig {
@@ -50,8 +68,8 @@ export interface VerifierConfig {
 	fullEveryHours: number;
 	/** The local hour (0-23) from which the whole suite may run without the machine being idle. */
 	nightlyHour: number;
-	/** A T3 thread told about new and closed reds (the orchestrator's). */
-	notifyThread?: string;
+	/** Where fix requests go when the landing's thread cannot take them, or there is none. */
+	fix: FixConfig;
 	/** The verifier's own checkout; default ~/.pi/agent/land/<repo>/worktree. */
 	worktree?: string;
 	/** Run once in the verifier's checkout when it is made (seed caches, install dependencies). */
@@ -105,12 +123,16 @@ export function parseConfig(text: string): LandConfig {
 		const run = strings(rule?.run, `rules[${i}].run`);
 		if (!match.length || !run.length) throw new Error(`${CONFIG_PATH}: rules[${i}] needs match and run`);
 		for (const glob of match) globRegex(glob);
-		return { match, exclude: strings(rule.exclude, `rules[${i}].exclude`), run };
+		const cargo = strings(rule.cargo, `rules[${i}].cargo`)[0];
+		if (run.some((command) => command.includes("{crates}")) !== Boolean(cargo)) throw new Error(`${CONFIG_PATH}: rules[${i}] uses {crates} if and only if it names its Cargo workspace (cargo)`);
+		return { match, exclude: strings(rule.exclude, `rules[${i}].exclude`), run, ...(cargo ? { cargo } : {}) };
 	});
 	const everything = raw.everything === undefined ? undefined : { match: strings(raw.everything.match, "everything.match"), run: strings(raw.everything.run, "everything.run") };
 	const env = raw.env ?? {};
 	if (typeof env !== "object" || Array.isArray(env) || Object.values(env).some((v) => typeof v !== "string")) throw new Error(`${CONFIG_PATH}: env must map names to strings`);
 	const v = raw.verifier ?? {};
+	if ("notifyThread" in v) throw new Error(`${CONFIG_PATH}: verifier.notifyThread is gone: fix requests go to the landing's thread`);
+	const fix = v.fix ?? {};
 	return {
 		target,
 		mode,
@@ -127,7 +149,11 @@ export function parseConfig(text: string): LandConfig {
 			idleMinutes: number(v.idleMinutes, 20, "verifier.idleMinutes"),
 			fullEveryHours: number(v.fullEveryHours, 24, "verifier.fullEveryHours"),
 			nightlyHour: number(v.nightlyHour, 3, "verifier.nightlyHour"),
-			notifyThread: typeof v.notifyThread === "string" && v.notifyThread ? v.notifyThread : undefined,
+			fix: {
+				provider: strings(fix.provider, "verifier.fix.provider")[0] ?? "pi",
+				model: strings(fix.model, "verifier.fix.model")[0] ?? "anthropic/claude-opus-5-5",
+				maxAttempts: number(fix.maxAttempts, 12, "verifier.fix.maxAttempts", 1),
+			},
 			worktree: typeof v.worktree === "string" && v.worktree ? v.worktree : undefined,
 			setup: strings(v.setup, "verifier.setup")[0],
 			prepare: strings(v.prepare, "verifier.prepare")[0],
@@ -144,6 +170,12 @@ export function loadConfig(top: string): LandConfig {
 		throw new Error(`${top} has no ${CONFIG_PATH}: this repository does not land with the harness's land tool`);
 	}
 	return parseConfig(text);
+}
+
+/** The configuration committed at `rev`, or undefined where it has none; throws where it is invalid. */
+export async function configAt(cwd: string, rev: string): Promise<LandConfig | undefined> {
+	const shown = await git(cwd, ["show", `${rev}:${CONFIG_PATH}`], { check: false });
+	return shown.code === 0 ? parseConfig(shown.stdout) : undefined;
 }
 
 /** The verifier's checkout of the repository whose main checkout is `mainCheckout`. */
@@ -177,7 +209,7 @@ export function globRegex(glob: string): Glob {
 			if (end < 0) throw new Error(`${CONFIG_PATH}: unclosed { in glob ${glob}`);
 			const body = glob.slice(i + 1, end);
 			if (/^[A-Za-z_]\w*$/.test(body)) {
-				if (body === "files" || body === "dirs") throw new Error(`${CONFIG_PATH}: {${body}} is reserved, not a capture (glob ${glob})`);
+				if (ITEMS.includes(body)) throw new Error(`${CONFIG_PATH}: {${body}} is reserved, not a capture (glob ${glob})`);
 				names.push(body);
 				source += "([^/]+)";
 			} else source += `(?:${body.split(",").map(escape).join("|")})`;
@@ -190,5 +222,8 @@ export function globRegex(glob: string): Glob {
 }
 
 const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** The placeholders that expand to a command's items. */
+export const ITEMS = ["files", "dirs", "crates"];
 
 export const matches = (globs: readonly string[], path: string) => globs.some((glob) => globRegex(glob).regex.test(path));

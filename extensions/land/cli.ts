@@ -11,14 +11,14 @@
 // between steps when the harness's `current` release changed, and launchd starts it again on the new one.
 
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { cpus, homedir, loadavg } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { runShell, shellQuote } from "../lib/process.ts";
 import { loadConfig } from "./config.ts";
 import { t3Cli, t3Dispatcher } from "./dispatch.ts";
-import { checkout } from "./git.ts";
+import { checkout, holdForLife } from "./git.ts";
 import { describeLanding, land } from "./land.ts";
 import { readReds, updateReds } from "./ledger.ts";
 import { describeTestChanged, testChanged, withEnv } from "./test-changed.ts";
@@ -38,7 +38,12 @@ const option = (name: string) => {
 	return value;
 };
 
-const stamp = () => new Date().toISOString().slice(0, 19).replace("T", " ");
+/** Local time, as `nightlyHour` is. */
+const stamp = () => {
+	const d = new Date();
+	const p = (n: number) => String(n).padStart(2, "0");
+	return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+};
 const log = (line: string) => process.stdout.write(`${stamp()} ${line}\n`);
 
 /** The launchd label of a repository's verifier. */
@@ -103,25 +108,6 @@ const launchctl = (...args: string[]) => {
 };
 const domain = () => `gui/${process.getuid!()}`;
 
-/** Hold `path` as this process's pid file for its lifetime; throws when a live process holds it. */
-function holdPidFile(path: string): void {
-	try {
-		const pid = Number.parseInt(readFileSync(path, "utf8"), 10);
-		if (pid && pid !== process.pid) {
-			process.kill(pid, 0);
-			throw new Error(`a verifier already runs for this repository (pid ${pid}, ${path})`);
-		}
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ESRCH" && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-	}
-	writeFileSync(path, `${process.pid}\n`);
-	process.on("exit", () => {
-		try {
-			if (Number.parseInt(readFileSync(path, "utf8"), 10) === process.pid) unlinkSync(path);
-		} catch {}
-	});
-}
-
 async function runVerifier(repo: string, once: boolean): Promise<void> {
 	const stop = new AbortController();
 	for (const signal of ["SIGTERM", "SIGINT"] as const)
@@ -132,7 +118,7 @@ async function runVerifier(repo: string, once: boolean): Promise<void> {
 		});
 	const verifier = new Verifier(repo, {
 		run: (command, cwd, { timeoutMs, background }) => {
-			const wrapped = withEnv(verifier.config, command);
+			const wrapped = withEnv(verifier.config, command, "verifier");
 			const prioritized = background ? `exec /usr/sbin/taskpolicy -b /usr/bin/nice -n 15 bash -c ${shellQuote(wrapped)}` : wrapped;
 			return runShell(process.platform === "darwin" ? prioritized : wrapped, { cwd, timeoutMs, signal: stop.signal });
 		},
@@ -142,7 +128,8 @@ async function runVerifier(repo: string, once: boolean): Promise<void> {
 		log,
 	});
 	await verifier.init();
-	if (!once) holdPidFile(join(verifier.commonDir, "land-verifier.pid"));
+	// `--once` too: two verifiers in one checkout would check out over each other and write one state.
+	holdForLife(join(verifier.commonDir, "land-verifier.pid"));
 	const release = () => {
 		try {
 			return realpathSync(process.argv[1]!);
@@ -183,9 +170,13 @@ function status(repo: string): string {
 	return [
 		`verifier ${label(repo)}: ${running}; log ${logPath(repo)}`,
 		`verified ${state.verified?.slice(0, 10) ?? "nothing yet"}${state.round ? `; round to ${state.round.target.slice(0, 10)} since ${state.round.startedAt}` : ""}`,
-		`whole suite: ${state.full ? `${state.full.ok ? "green" : "red"} at ${state.full.sha.slice(0, 10)}, ${new Date(state.full.at).toISOString()}` : "not run yet"}; outbox ${state.outbox.length}; flakes ${state.flakes.length}`,
+		`whole suite: ${state.full ? `${state.full.ok ? "green" : "red"} at ${state.full.sha.slice(0, 10)}, ${new Date(state.full.at).toISOString()}` : "not run yet"}${state.fullCycle ? `; running: ${state.fullCycle.done.length} done` : ""}; flakes ${state.flakes.length}`,
 		`open reds: ${reds.open.length}`,
-		...reds.open.map((r) => `- ${r.command} (${r.kind}) since ${r.culprit?.sha.slice(0, 10) ?? "?"} ${r.culprit?.subject ?? ""}; ${r.dispatched ? `fix sent to ${r.dispatched.thread}` : "fix request pending"}`),
+		...reds.open.map((r) => {
+			const d = r.dispatch;
+			const where = d.state === "sent" ? `fix sent to ${d.thread} (${d.via})` : d.state === "gave-up" ? `fix request given up after ${d.attempts} attempts` : `fix request pending${d.attempts ? ` (${d.attempts} failed, next ${new Date(d.nextAt).toISOString()})` : ""}`;
+			return `- ${r.command} (${r.kind}) since ${r.culprit?.sha.slice(0, 10) ?? "?"} ${r.culprit?.subject ?? ""}${r.culprit?.unlanded ? ` [${r.culprit.unlanded}]` : ""}; ${where}`;
+		}),
 		...reds.closed.slice(-5).map((r) => `closed ${r.closed?.at}: ${r.command}`),
 	].join("\n");
 }

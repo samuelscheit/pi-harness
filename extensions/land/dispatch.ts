@@ -7,12 +7,13 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { FixConfig } from "./config.ts";
 
 export interface Dispatcher {
 	/** Queue a message to a thread (a busy thread gets it as its next turn); false when T3 refused it or is unreachable. */
 	send(thread: string, message: string): Promise<boolean>;
-	/** Start a thread in the project at `project` on a new worktree from `base`; its id, or undefined when T3 could not. */
-	start(project: string, message: string, title: string, base: string): Promise<string | undefined>;
+	/** Start a thread in the project at `project` on a new worktree from `base`, on the fix model; its id, or undefined when T3 could not. */
+	start(project: string, message: string, title: string, base: string, fix: FixConfig): Promise<string | undefined>;
 	/** A short note to the user (best effort). */
 	notify(title: string, text: string): Promise<void>;
 }
@@ -51,8 +52,10 @@ export function t3Dispatcher(cli = t3Cli(), log: (line: string) => void = () => 
 			if (result.code !== 0) log(`t3 thread send ${thread} failed (${result.code}): ${(result.stderr || result.stdout).trim().slice(0, 300)}`);
 			return result.code === 0;
 		},
-		async start(project, message, title, base) {
-			const result = await run(cli, ["thread", "start", project, "-", "--title", title, "--worktree", base, "--json"], message);
+		async start(project, message, title, base, fix) {
+			// The provider and model are explicit: a project's default can be a provider disabled for it
+			// (law-formalization, 06.12.2026: "Provider instance antigravity is disabled").
+			const result = await run(cli, ["thread", "start", project, "-", "--title", title, "--worktree", base, "--provider", fix.provider, "--model", fix.model, "--json"], message);
 			if (result.code !== 0) {
 				log(`t3 thread start in ${project} failed (${result.code}): ${(result.stderr || result.stdout).trim().slice(0, 300)}`);
 				return undefined;

@@ -1,10 +1,10 @@
 // The land verifier (extensions/land/verifier.ts) on real git repositories, landing with the real
 // land tool: coalescing, flake reruns, bisect attribution to the landing's thread, dispatch with its
-// fallback and outbox, closing reds, restart resume, the whole suite when idle or at night, push
+// fallback, backoff and cap, closing reds, restart resume, the whole suite when idle or at night, push
 // mode and the sparse checkout. Commands run for real (small shell scripts); T3 is a fake.
 
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test } from "node:test";
 import type { Dispatcher } from "../extensions/land/dispatch.ts";
@@ -23,10 +23,12 @@ interface Harness {
 	f: Fixture;
 	calls: { command: string; sha: string; background: boolean }[];
 	sends: { thread: string; message: string }[];
-	starts: { project: string; message: string; title: string; base: string }[];
+	starts: { project: string; message: string; title: string; base: string; model: string }[];
 	t3: { sendOk: boolean; startId: string | undefined; sendThrows?: boolean };
 	clock: { now: number; load: number };
 	failNextRun: { value: boolean };
+	/** Runs before each command (a landing in the middle of a run, a flaky result). */
+	onRun: { fn?: (command: string, sha: string) => Promise<void> | void };
 	verifier(): Promise<Verifier>;
 	/** Commit `files` in a fresh worktree and land it as `thread`; the landed commit. */
 	landAs(thread: string, files: Record<string, string>): Promise<string>;
@@ -39,6 +41,7 @@ function harness(extra: Record<string, unknown> = {}, options: { push?: boolean;
 	const t3: Harness["t3"] = { sendOk: true, startId: "new-thread-1" };
 	const clock = { now: new Date(2026, 11, 6, 14, 0).getTime(), load: 0.9 };
 	const failNextRun = { value: false };
+	const onRun: Harness["onRun"] = {};
 	const config = {
 		rules: [
 			{ match: ["a/**"], run: "sh check.sh a" },
@@ -46,7 +49,7 @@ function harness(extra: Record<string, unknown> = {}, options: { push?: boolean;
 			{ match: ["flaky/**"], run: "sh flaky.sh" },
 		],
 		full: ["sh check.sh full"],
-		verifier: { idleLoad: 0.5, idleMinutes: 10, fullEveryHours: 24, nightlyHour: 3, notifyThread: "orchestrator" },
+		verifier: { idleLoad: 0.5, idleMinutes: 10, fullEveryHours: 24, nightlyHour: 3, fix: { provider: "pi", model: "anthropic/claude-opus-5-5", maxAttempts: 3 } },
 		...extra,
 	};
 	const f = landRepo(config, { push: options.push, files: { "check.sh": CHECK, "flaky.sh": "test -f flaked-marker && exit 0; touch flaked-marker; exit 1\n", ...options.files } });
@@ -62,9 +65,9 @@ function harness(extra: Record<string, unknown> = {}, options: { push?: boolean;
 			sends.push({ thread, message });
 			return true;
 		},
-		start: async (project, message, title, base) => {
+		start: async (project, message, title, base, fix) => {
 			if (!t3.startId) return undefined;
-			starts.push({ project, message, title, base });
+			starts.push({ project, message, title, base, model: `${fix.provider} ${fix.model}` });
 			return t3.startId;
 		},
 		notify: async () => {},
@@ -75,7 +78,9 @@ function harness(extra: Record<string, unknown> = {}, options: { push?: boolean;
 				failNextRun.value = false;
 				throw new Error("killed: the process died");
 			}
-			calls.push({ command, sha: git(cwd, "rev-parse", "HEAD"), background });
+			const sha = git(cwd, "rev-parse", "HEAD");
+			calls.push({ command, sha, background });
+			await onRun.fn?.(command, sha);
 			return runShell(command, { cwd, timeoutMs });
 		},
 		dispatch,
@@ -92,6 +97,7 @@ function harness(extra: Record<string, unknown> = {}, options: { push?: boolean;
 		t3,
 		clock,
 		failNextRun,
+		onRun,
 		async verifier() {
 			const v = new Verifier(f.main, deps);
 			await v.init();
@@ -143,10 +149,9 @@ describe("verifier", () => {
 		const c3 = await h.landAs("T3", { "a/2.txt": "fine" });
 		await v.tick();
 		const runsOfA = h.calls.filter((c) => c.command === "sh check.sh a").map((c) => c.sha);
-		// Twice at the tip (the rerun), the baseline (not known to pass), then the bisection: c2, c1 pass/fail.
-		assert.equal(runsOfA.slice(0, 2).join(), [c3, c3].join());
-		assert.equal(runsOfA.length, 5);
-		assert.ok(runsOfA.includes(c2) && runsOfA.includes(c1));
+		// Twice at the tip (the rerun), the baseline (not known to pass), the bisection (c1 passes,
+		// c2 fails), then the confirmation (c2 fails again, c1 passes again).
+		assert.deepEqual(runsOfA, [c3, c3, git(h.f.main, "rev-parse", `${c1}~1`), c1, c2, c2, c1]);
 		const [red] = readReds(common(h)).open;
 		assert.equal(red!.command, "sh check.sh a");
 		assert.equal(red!.culprit!.sha, c2);
@@ -154,13 +159,17 @@ describe("verifier", () => {
 		assert.equal(red!.culprit!.landing!.session, "session-T2");
 		assert.equal(red!.lastGood, c1);
 		assert.match(red!.output, /a is bad/);
-		assert.deepEqual(red!.dispatched && [red!.dispatched.thread, red!.dispatched.via], ["T2", "landing-thread"]);
+		assert.deepEqual([red!.dispatch.state, red!.dispatch.thread, red!.dispatch.via], ["sent", "T2", "landing-thread"]);
 		const fix = h.sends.find((s) => s.thread === "T2")!;
-		assert.match(fix.message, /`sh check\.sh a` fails at .* since .*which your landing brought/);
+		assert.match(fix.message, /found main red since .*which your landing brought.*: `sh check\.sh a` fails at /);
 		assert.match(fix.message, /never revert/);
 		assert.match(fix.message, /a is bad/);
 		assert.match(fix.message, /\+\+\+ b\/a\/state/);
-		assert.ok(h.sends.some((s) => s.thread === "orchestrator" && /RED: `sh check\.sh a`/.test(s.message)));
+		assert.deepEqual(
+			h.sends.map((s) => s.thread),
+			["T2"],
+			"only the landing's thread hears of it (no orchestrator thread)",
+		);
 		assert.equal(git(v.worktree, "rev-parse", "HEAD"), c3, "the checkout is back at the tip after bisecting");
 
 		// Another landing elsewhere: the open red runs again, stays open, is not sent twice.
@@ -175,7 +184,7 @@ describe("verifier", () => {
 		assert.deepEqual(readReds(common(h)).open, []);
 		const closed = readReds(common(h)).closed.at(-1)!;
 		assert.equal(closed.closed!.sha, fixed);
-		assert.ok(h.sends.some((s) => s.thread === "orchestrator" && /GREEN again: `sh check\.sh a`/.test(s.message)));
+		assert.equal(h.sends.length, 1);
 		assert.equal(readState(common(h)).passedAt["sh check.sh a"], fixed);
 	});
 
@@ -191,7 +200,7 @@ describe("verifier", () => {
 		assert.equal(h.sends.length, 0);
 	});
 
-	test("a landing thread that cannot receive gets a new thread in the project instead", async () => {
+	test("a landing thread that cannot receive gets a new thread in the project instead, on the configured fix model", async () => {
 		const h = harness();
 		h.t3.sendOk = false;
 		const v = await h.verifier();
@@ -203,13 +212,18 @@ describe("verifier", () => {
 		assert.equal(h.starts[0]!.base, "main");
 		assert.match(h.starts[0]!.message, /gone-thread, could not take this request/);
 		assert.match(h.starts[0]!.title, /^Fix red main: sh check\.sh a/);
-		assert.deepEqual(readReds(common(h)).open[0]!.dispatched?.via, "new-thread");
-		assert.equal(readReds(common(h)).open[0]!.dispatched?.thread, "new-thread-1");
-		// The note to the orchestrator waits in the outbox while T3 refuses it.
-		assert.ok(readState(common(h)).outbox.some((o) => o.kind === "note"));
+		assert.equal(h.starts[0]!.model, "pi anthropic/claude-opus-5-5");
+		assert.deepEqual(
+			[readReds(common(h)).open[0]!.dispatch.via, readReds(common(h)).open[0]!.dispatch.thread],
+			["new-thread", "new-thread-1"],
+		);
+		// Later rounds never start another thread for the same red.
+		await h.landAs("T5", { "a/x": "1" });
+		await v.tick();
+		assert.equal(h.starts.length, 1);
 	});
 
-	test("while T3 is unreachable the fix request waits in the outbox and goes out on a later tick", async () => {
+	test("while T3 refuses, the fix request backs off, goes out once T3 takes it, and is given up after maxAttempts", async () => {
 		const h = harness();
 		h.t3.sendOk = false;
 		h.t3.startId = undefined;
@@ -217,16 +231,29 @@ describe("verifier", () => {
 		await v.tick();
 		await h.landAs("T1", { "a/state": "bad" });
 		await v.tick();
-		assert.equal(readReds(common(h)).open[0]!.dispatched, undefined);
-		assert.deepEqual(
-			readState(common(h)).outbox.map((o) => o.kind),
-			["fix", "note"],
-		);
+		const dispatch = () => readReds(common(h)).open[0]!.dispatch;
+		assert.deepEqual([dispatch().state, dispatch().attempts, dispatch().nextAt - h.clock.now], ["pending", 1, 30_000]);
+		await v.tick(); // within the backoff: not tried again
+		assert.equal(dispatch().attempts, 1);
+		h.clock.now += 31_000;
+		await v.tick();
+		assert.deepEqual([dispatch().attempts, dispatch().nextAt - h.clock.now], [2, 60_000]);
 		h.t3.sendOk = true;
+		h.clock.now += 61_000;
 		assert.equal(await v.tick(), "idle");
-		assert.deepEqual(readState(common(h)).outbox, []);
-		assert.equal(readReds(common(h)).open[0]!.dispatched?.thread, "T1");
+		assert.deepEqual([dispatch().state, dispatch().thread], ["sent", "T1"]);
 		assert.equal(h.sends.filter((s) => s.thread === "T1").length, 1);
+
+		// Another red that T3 never takes: given up after maxAttempts (3), never retried after.
+		h.t3.sendOk = false;
+		await h.landAs("T2", { "b/state": "bad" });
+		await v.tick();
+		for (let i = 0; i < 5; i++) {
+			h.clock.now += 3_600_000;
+			await v.tick();
+		}
+		const red = readReds(common(h)).open.find((r) => r.command === "sh check.sh b")!;
+		assert.deepEqual([red.dispatch.state, red.dispatch.attempts], ["gave-up", 3]);
 	});
 
 	test("a fix request for a red closed before it could be sent is dropped", async () => {
@@ -240,9 +267,10 @@ describe("verifier", () => {
 		await h.landAs("T1", { "a/state": "ok" });
 		await v.tick();
 		h.t3.sendOk = true;
+		h.clock.now += 3_600_000;
 		await v.tick();
 		assert.equal(h.sends.filter((s) => s.thread === "T1").length, 0);
-		assert.deepEqual(readState(common(h)).outbox, []);
+		assert.deepEqual(readReds(common(h)).open, []);
 	});
 
 	test("restart: a round killed midway runs again in a new process, and a red is opened and sent once", async () => {
@@ -282,7 +310,7 @@ describe("verifier", () => {
 		assert.equal(red!.lastGood, null);
 		assert.equal(h.sends.filter((s) => s.thread === "T1").length, 0, "the innocent landing is not blamed");
 		assert.equal(h.starts.length, 1);
-		assert.match(h.starts[0]!.message, /since before the verified range/);
+		assert.match(h.starts[0]!.message, /with no culprit: it already failed before the commits the verifier checked/);
 	});
 
 	test("the whole suite runs in the background once the machine has been idle long enough, then not again for a day", async () => {
@@ -389,5 +417,104 @@ describe("verifier", () => {
 		assert.ok(existsSync(join(v.worktree, "a", "x")));
 		assert.equal(existsSync(join(v.worktree, "b", "x")), false);
 		assert.equal(readFileSync(join(v.worktree, "a", "y"), "utf8"), "1");
+	});
+});
+
+describe("verifier: hardening (review 06.12.2026)", () => {
+	test("an open red that fails the same way runs once per round, not twice", async () => {
+		const h = harness();
+		const v = await h.verifier();
+		await v.tick();
+		await h.landAs("T1", { "a/state": "bad" });
+		await v.tick();
+		const c2 = await h.landAs("T2", { "b/x": "1" });
+		await v.tick();
+		assert.equal(h.calls.filter((c) => c.command === "sh check.sh a" && c.sha === c2).length, 1);
+	});
+
+	test("a bisection that does not reproduce (a flaky step) blames nobody and says so", async () => {
+		const h = harness();
+		const v = await h.verifier();
+		await v.tick();
+		const c1 = await h.landAs("T1", { "a/1.txt": "fine" });
+		await h.landAs("T2", { "a/state": "bad" });
+		let flaked = false;
+		h.onRun.fn = (command, sha) => {
+			// One spurious failure at c1: the untracked file is gone after the next checkout (git clean).
+			if (command === "sh check.sh a" && sha === c1 && !flaked) {
+				flaked = true;
+				writeFileSync(join(v.worktree, "a", "state"), "flaky");
+			}
+		};
+		await v.tick();
+		const [red] = readReds(common(h)).open;
+		assert.equal(red!.culprit, null);
+		assert.match(red!.note!, /did not reproduce/);
+		assert.equal(h.sends.filter((s) => s.thread === "T1").length, 0, "T1 is not blamed for a flake");
+		assert.equal(h.starts.length, 1);
+		assert.match(h.starts[0]!.message, /did not reproduce/);
+	});
+
+	test("the whole suite yields to a round when the target moves, then finishes the remaining commands", async () => {
+		const h = harness({ full: ["sh check.sh full", "sh check.sh full2"] });
+		const v = await h.verifier();
+		await v.tick();
+		let landed = false;
+		h.onRun.fn = async (command) => {
+			if (command === "sh check.sh full" && !landed) {
+				landed = true;
+				await h.landAs("T7", { "a/x": "1" });
+			}
+		};
+		h.clock.now = new Date(2026, 11, 7, 3, 30).getTime(); // night
+		assert.equal(await v.tick(), "full");
+		assert.deepEqual(readState(common(h)).fullCycle?.done, ["sh check.sh full"]);
+		assert.equal(h.calls.filter((c) => c.command === "sh check.sh full2").length, 0, "yielded before the next command");
+		assert.equal(await v.tick(), "round");
+		assert.equal(await v.tick(), "full");
+		assert.deepEqual(
+			["sh check.sh full", "sh check.sh full2"].map((command) => h.calls.filter((c) => c.command === command).length),
+			[1, 1],
+		);
+		assert.equal(readState(common(h)).fullCycle, undefined);
+		assert.equal(readState(common(h)).full?.sha, tip(h));
+	});
+
+	test("a culprit committed to main without land is named as such and gets one fix thread", async () => {
+		const h = harness();
+		const v = await h.verifier();
+		await v.tick();
+		commit(h.f.main, { "a/state": "bad" }, "a direct commit on main");
+		await v.tick();
+		const [red] = readReds(common(h)).open;
+		assert.match(red!.culprit!.unlanded!, /main moved without `land`: "commit: a direct commit on main"/);
+		assert.equal(h.sends.length, 0);
+		assert.equal(h.starts.length, 1);
+		assert.match(h.starts[0]!.message, /without `land`/);
+		await h.landAs("T2", { "a/y": "1" });
+		await v.tick();
+		assert.equal(h.starts.length, 1, "one thread per red, not one per landing");
+	});
+
+	test("an invalid .pi/land.json on the target is a red of its own; the verifier keeps the last valid one", async () => {
+		const h = harness();
+		const v = await h.verifier();
+		await v.tick();
+		await h.landAs("T1", { ".pi/land.json": "{ not json" });
+		await v.tick();
+		const config = readReds(common(h)).open.find((red) => red.key === ".pi/land.json")!;
+		assert.equal(config.culprit!.landing!.thread, "T1");
+		assert.match(h.sends.find((s) => s.thread === "T1")!.message, /not JSON/);
+		// The rules still apply.
+		await h.landAs("T2", { "a/state": "bad" });
+		await v.tick();
+		assert.ok(readReds(common(h)).open.some((red) => red.command === "sh check.sh a"));
+		// Restoring it closes that red.
+		await h.landAs("T1", { ".pi/land.json": git(h.f.main, "show", "main~2:.pi/land.json") });
+		await v.tick();
+		assert.equal(
+			readReds(common(h)).open.some((red) => red.key === ".pi/land.json"),
+			false,
+		);
 	});
 });
