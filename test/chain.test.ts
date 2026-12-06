@@ -10,20 +10,20 @@ import { backgroundedChains, chainRefusal, chainRewrite } from "../extensions/ba
 
 describe("rewritten: the setup of a backgrounded chain runs in the foreground, in a subshell", () => {
 	for (const [command, rewritten] of [
-		["cd /repo && (long job > log 2>&1; echo EXIT $? >> log) & echo started", " ( cd /repo && { (long job > log 2>&1; echo EXIT $? >> log) & } ); echo started"],
-		["cd x && make > log 2>&1 &\nsed -n 1,5p a.txt", " ( cd x && { make > log 2>&1 & } );\nsed -n 1,5p a.txt"],
-		["a && b || c &", " ( a && b || { c & } );"],
-		["a && b &\nc && d & # both", " ( a && { b & } );\n ( c && { d & } ); # both"],
+		["cd /repo && (long job > log 2>&1; echo EXIT $? >> log) & echo started", " ( cd /repo && { (long job > log 2>&1; echo EXIT $? >> log) & }; { __pi_jobs; } 2>/dev/null || : ) || :; echo started"],
+		["cd x && make > log 2>&1 &\nsed -n 1,5p a.txt", " ( cd x && { make > log 2>&1 & }; { __pi_jobs; } 2>/dev/null || : ) || :;\nsed -n 1,5p a.txt"],
+		["a && b || c &", " ( a && b || { c & }; { __pi_jobs; } 2>/dev/null || : ) || :;"],
+		["a && b &\nc && d & # both", " ( a && { b & }; { __pi_jobs; } 2>/dev/null || : ) || :;\n ( c && { d & }; { __pi_jobs; } 2>/dev/null || : ) || :; # both"],
 		// A heredoc of the chain stays below its line; the edit runs in the foreground.
-		["cd x && tool edit - <<'EOF' && (./run > log 2>&1) &\na.ts\nEOF\nls", " ( cd x && tool edit - <<'EOF' && { (./run > log 2>&1) & } );\na.ts\nEOF\nls"],
+		["cd x && tool edit - <<'EOF' && (./run > log 2>&1) &\na.ts\nEOF\nls", " ( cd x && tool edit - <<'EOF' && { (./run > log 2>&1) & }; { __pi_jobs; } 2>/dev/null || : ) || :;\na.ts\nEOF\nls"],
 		// `$(` and `(` before it stay a substitution and a subshell, not `$((`/`((`.
-		["out=$(cd x && make &)", "out=$( ( cd x && { make & } );)"],
-		["( cd x && make & )", "(  ( cd x && { make & } ); )"],
-		["{ cd x && make & }", "{  ( cd x && { make & } ); }"],
-		["if true; then cd x && make & fi", "if true; then  ( cd x && { make & } ); fi"],
+		["out=$(cd x && make &)", "out=$( ( cd x && { make & }; { __pi_jobs; } 2>/dev/null || : ) || :;)"],
+		["( cd x && make & )", "(  ( cd x && { make & }; { __pi_jobs; } 2>/dev/null || : ) || :; )"],
+		["{ cd x && make & }", "{  ( cd x && { make & }; { __pi_jobs; } 2>/dev/null || : ) || :; }"],
+		["if true; then cd x && make & fi", "if true; then  ( cd x && { make & }; { __pi_jobs; } 2>/dev/null || : ) || :; fi"],
 		// Parallel jobs in other directories: each `cd` stays in its own subshell.
-		["cd a && make & cd b && make &", " ( cd a && { make & } );  ( cd b && { make & } );"],
-		["for d in a b; do cd $d && make & done", "for d in a b; do  ( cd $d && { make & } ); done"],
+		["cd a && make & cd b && make &", " ( cd a && { make & }; { __pi_jobs; } 2>/dev/null || : ) || :;  ( cd b && { make & }; { __pi_jobs; } 2>/dev/null || : ) || :;"],
+		["for d in a b; do cd $d && make & done", "for d in a b; do  ( cd $d && { make & }; { __pi_jobs; } 2>/dev/null || : ) || :; done"],
 	] as const) {
 		test(JSON.stringify(command), () => {
 			const out = chainRewrite(command)!;
@@ -31,7 +31,7 @@ describe("rewritten: the setup of a backgrounded chain runs in the foreground, i
 			assert.equal(chainRefusal(out.command), undefined);
 			const syntax = spawnSync("bash", ["-n", "-c", out.command], { encoding: "utf8" });
 			assert.equal(syntax.status, 0, `bash parses it: ${syntax.stderr}`);
-			assert.match(out.note, /^Rewritten before it ran: `.*` → `\( .* \);`: a trailing `&` puts the whole `&&` chain in the background, so only its last command went there; .* in a subshell, so a `cd` there did not move the rest/s);
+			assert.match(out.note, /^Rewritten before it ran: `.*` → `\( .* \) \|\| :`: a trailing `&` puts the whole `&&` chain in the background, so only its last command went there; .* in a subshell, so a `cd` there did not move the rest/s);
 		});
 	}
 
@@ -39,6 +39,7 @@ describe("rewritten: the setup of a backgrounded chain runs in the foreground, i
 		// The job table: a subshell's job is not the shell's (review of 81fe1b6ef5).
 		"cd web && sleep 0 > /dev/null 2>&1 & pwd > fg.txt; wait",
 		"cd x && server & PID=$!; curl localhost",
+		"cd . && sleep 0 & PID=${!}; echo $PID",
 		"cd x && make & jobs",
 		"cd x && make & kill %1",
 		// A setup that waits or runs a check would delay what follows.
@@ -46,6 +47,8 @@ describe("rewritten: the setup of a backgrounded chain runs in the foreground, i
 		"sleep 2 && kill 123 & echo work",
 		"cd x && cargo build && ./server & echo started",
 		"while true; do sleep 1; done && x &",
+		// In a loop the setup ran in parallel per iteration: only a quick one (cd, mkdir, export) runs in the foreground.
+		"for d in a b c; do cd . && ./install && ./build & done",
 		// A script of another shell keeps its own positions.
 		"bash -c 'cd x && make &'",
 		"eval 'cd x && make &'",

@@ -21,6 +21,9 @@
 import { spawnSync } from "node:child_process";
 import { clip } from "../background/jobs.ts";
 
+/** The shell function the bash tool's record line defines to write the shell's job table (bash/index.ts `recordLine`); a rewrite that starts jobs in a subshell calls it there. */
+export const RECORD_JOBS = "__pi_jobs";
+
 /** A replacement of the text `[pos, end)` of a command. */
 export interface Edit {
 	pos: number;

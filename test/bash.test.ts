@@ -491,9 +491,9 @@ describe("a trailing & on an && chain", () => {
 		const [ran, kept] = results.map((r) => textOf(r.content));
 		assert.ok(!results[0]!.isError);
 		assert.match(ran!, new RegExp(`^${realpathSync(join(dir, "repo"))}\\n`), "the `cd` moved only the chain, as before");
-		assert.match(ran!, /\n\nRewritten before it ran: `cd sub && sleep 0\.3 > \/dev\/null 2>&1 &` → `\( cd sub && \{ sleep 0\.3 > \/dev\/null 2>&1 & \} \);`: a trailing `&` puts the whole `&&` chain in the background/);
+		assert.match(ran!, /\n\nRewritten before it ran: `cd sub && sleep 0\.3 > \/dev\/null 2>&1 &` → `\( cd sub && \{ sleep 0\.3 > \/dev\/null 2>&1 & \} \) \|\| :`: a trailing `&` puts the whole `&&` chain in the background/);
 		assert.match(ran!, /Still running in the background, left by this command \(1 process\):\n- pid \d+: `sleep 0\.3`/);
-		assert.equal(seen[0], " ( cd sub && { sleep 0.3 > /dev/null 2>&1 & } ); pwd", "handlers loaded after bash see the command that runs");
+		assert.equal(seen[0], " ( cd sub && { sleep 0.3 > /dev/null 2>&1 & }; { __pi_jobs; } 2>/dev/null || : ) || :; pwd", "handlers loaded after bash see the command that runs");
 		assert.ok(results[1]!.isError);
 		assert.match(kept!, /^Not run: this command ends an `&&`\/`\|\|` chain with `&`/);
 		assert.ok(!existsSync(refused), "nothing of the refused command ran");
@@ -545,6 +545,14 @@ describe("jobs that leave the command's process group", () => {
 		assert.match(toolTexts(s)[0]!, /^started\n\n\nStill running in the background, left by this command \(1 process\):\n- pid \d+: `timeout 30 sleep 0\.6`/);
 		await until("the job's end wakes the session", settled(s, "It ended."));
 		assert.match(jobMessages(s)[0]!, /^Background process pid \d+ `timeout 30 sleep 0\.6` ended/);
+	});
+
+	test("review 47526358c9: the same job behind a rewritten `cd . && … &` chain is tracked too", { skip: spawnSync("sh", ["-c", "timeout 1 true"]).status !== 0 && "no timeout(1)" }, async () => {
+		const s = await newSession(FOREGROUND_MS);
+		respond(bash("cd . && timeout 30 sleep 0.6 > /dev/null 2>&1 & echo started"), fauxAssistantMessage("Started."), fauxAssistantMessage("It ended."));
+		await s.prompt("go");
+		assert.match(toolTexts(s)[0]!, /Still running in the background, left by this command \(1 process\):\n- pid \d+: `timeout 30 sleep 0\.6`/, toolTexts(s)[0]);
+		await until("the job's end wakes the session", settled(s, "It ended."));
 	});
 });
 
@@ -1006,6 +1014,9 @@ describe("long commands move to the background", () => {
 		assert.equal(killAfterSeconds(120, false), 1200);
 		assert.equal(killAfterSeconds(30, true), 30);
 		for (const timeout of [undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY, "60"]) assert.equal(killAfterSeconds(timeout, false), undefined, String(timeout));
+		// Past 2^31-1 ms setTimeout fires at once: the kill is capped there.
+		assert.equal(killAfterSeconds(250_000, false), 2_147_483);
+		assert.equal(killAfterSeconds(3e6, true), 2_147_483);
 	});
 
 	test("the tool's `timeout` parameter says it moves the call, and a script's call (not moved) is still killed at its timeout", async () => {

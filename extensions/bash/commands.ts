@@ -127,10 +127,12 @@ export function unwrap(command: Command, text: string, { assignments = false }: 
 	const stdin = command.redirects
 		.flatMap((r) => (r.type === "Redirect" && r.operator === "<" && (r.descriptor === undefined || (r.descriptor.type === "FileDescriptor" && r.descriptor.value === 0)) && r.target ? [r.target.value] : []))
 		.at(-1);
-	const outputs = command.redirects.flatMap((r) => (r.type === "Redirect" && OUTPUTS.has(r.operator) && r.target ? [r.target] : []));
+	// `>& f` writes f; `>&2`, `>&-` duplicate or close a descriptor.
+	const outputs = command.redirects.flatMap((r) => (r.type === "Redirect" && r.target && (OUTPUTS.has(r.operator) || (r.operator === ">&" && !/^(?:\d+|-)$/.test(r.target.value))) ? [r.target] : []));
 	const input = command.redirects.flatMap((r) => (r.type === "HereDoc" ? [r.body.text] : r.type === "HereString" && r.target ? [r.target.value] : [])).at(-1);
 	const found: RunCommand[] = [];
-	if (nodes.length === 0) return assignments && sets.length > 0 ? [{ name: "", args: [], words: [], sets, text, env, ...(outputs.length ? { outputs } : {}) }] : [];
+	// No command: assignments (`X=1`) or a bare redirect (`> f` empties f), listed as a command named "".
+	if (nodes.length === 0) return assignments && (sets.length > 0 || outputs.length > 0) ? [{ name: "", args: [], words: [], sets, text, env, ...(outputs.length ? { outputs } : {}) }] : [];
 	let i = 0;
 	while (i < words.length) {
 		const slash = words[i]!.lastIndexOf("/");

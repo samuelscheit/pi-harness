@@ -23,7 +23,7 @@ import { type AndOr, forEachChild, type Statement, type SyntaxNode } from "../..
 import { clip } from "../background/jobs.ts";
 import { isCheck } from "./checks.ts";
 import { commandsIn, parseBash, refusalText, scriptOf, unwrap } from "./commands.ts";
-import { applyEdits, type Rewritten, rewriteNote } from "./rewrite.ts";
+import { applyEdits, RECORD_JOBS, type Rewritten, rewriteNote } from "./rewrite.ts";
 
 /** A backgrounded chain: the statement as written, and the same with only its last command in the background. */
 export interface BackgroundedChain {
@@ -56,13 +56,13 @@ function chainOf(source: string, pos: number, chain: AndOr): BackgroundedChain {
 }
 
 /** The statements of `source`'s own text (not of a script it runs) that background a whole chain. */
-function ownChains(source: string): (Statement & { command: AndOr })[] {
-	const found: (Statement & { command: AndOr })[] = [];
-	const visit = (node: SyntaxNode) => {
-		if (node.type === "Statement" && node.background && node.command.type === "AndOr") found.push(node as Statement & { command: AndOr });
-		forEachChild(node, visit);
+function ownChains(source: string): { statement: Statement & { command: AndOr }; looped: boolean }[] {
+	const found: { statement: Statement & { command: AndOr }; looped: boolean }[] = [];
+	const visit = (node: SyntaxNode, looped: boolean) => {
+		if (node.type === "Statement" && node.background && node.command.type === "AndOr") found.push({ statement: node as Statement & { command: AndOr }, looped });
+		forEachChild(node, (child) => visit(child, looped || LOOPS.has(node.type)));
 	};
-	visit(parseBash(source));
+	visit(parseBash(source), false);
 	return found;
 }
 
@@ -70,6 +70,10 @@ function ownChains(source: string): (Statement & { command: AndOr })[] {
 const JOB_CONTROL = new Set(["wait", "jobs", "fg", "bg", "disown"]);
 /** Commands that make a chain's setup take long or wait: run in the foreground, they would delay what follows. */
 const WAITS = new Set(["sleep", "wait", "read", "timeout", "gtimeout", "until", "while"]);
+/** In a loop, a setup of these only (quick, nothing to run in parallel) keeps the iterations parallel enough to rewrite. */
+const QUICK_SETUP = new Set(["cd", "pushd", "mkdir", "export", "", "true", ":"]);
+/** `$!` or `${!}`: the last background job's pid, which a job in a subshell does not set. */
+const LAST_JOB = /\$(?:!|\{!\})/;
 const LOOPS = new Set(["While", "For", "ArithmeticFor", "Select"]);
 
 /**
@@ -82,26 +86,35 @@ const LOOPS = new Set(["While", "For", "ArithmeticFor", "Select"]);
 export function chainRewrite(source: string): Rewritten | undefined {
 	const chains = ownChains(source);
 	if (chains.length === 0) return undefined;
-	if (source.includes("$!") || commandsIn(source).some((c) => JOB_CONTROL.has(c.name) || (c.name === "kill" && c.args.some((a) => a.startsWith("%"))))) return undefined;
-	for (const s of chains) {
+	if (LAST_JOB.test(source) || commandsIn(source).some((c) => JOB_CONTROL.has(c.name) || (c.name === "kill" && c.args.some((a) => a.startsWith("%"))))) return undefined;
+	for (const { statement: s, looped } of chains) {
 		const head = s.command.commands.slice(0, -1);
 		if (head.some((node) => LOOPS.has(node.type) || hasLoop(node))) return undefined;
-		const runs = commandsIn(source.slice(s.pos, s.command.commands.at(-1)!.pos));
+		const runs = commandsIn(source.slice(s.pos, s.command.commands.at(-1)!.pos), {}, { assignments: true });
 		if (runs.some((c) => WAITS.has(c.name) || isCheck(c))) return undefined;
+		// In a loop a setup that takes time ran in parallel per iteration; in the foreground it would not.
+		if (looped && runs.some((c) => !QUICK_SETUP.has(c.name))) return undefined;
 	}
-	const edits = chains.map((s) => {
+	const edits = chains.map(({ statement: s }) => {
 		const last = s.command.commands.at(-1)!;
-		// Spaces keep `$(`/`(` before it from reading `((` as arithmetic; `;` ends it as the `&` ended the chain.
-		return { pos: s.pos, end: s.end, text: ` ( ${source.slice(s.pos, last.pos).trimEnd()} { ${source.slice(last.pos, last.end)} & } );` };
+		// Spaces keep `$(`/`(` before it from reading `((` as arithmetic. The subshell writes its own job
+		// table (`${RECORD_JOBS}`, the bash tool's record line), where the tool finds a job that left its
+		// process group (GNU `timeout`); `|| :` keeps a failed setup from ending the command under
+		// `set -e`, and `;` ends it as the `&` ended the chain.
+		return {
+			pos: s.pos,
+			end: s.end,
+			text: ` ( ${source.slice(s.pos, last.pos).trimEnd()} { ${source.slice(last.pos, last.end)} & }; { ${RECORD_JOBS}; } 2>/dev/null || : ) || :;`,
+		};
 	});
 	const command = applyEdits(source, edits);
 	if (chainRefusal(command) !== undefined) return undefined;
-	const first = chains[0]!;
+	const first = chains[0]!.statement;
 	return {
 		command,
 		note: rewriteNote(
 			source.slice(first.pos, first.end),
-			edits[0]!.text.trim(),
+			` ( ${source.slice(first.pos, first.command.commands.at(-1)!.pos).trimEnd()} { ${source.slice(first.command.commands.at(-1)!.pos, first.command.commands.at(-1)!.end)} & } ) || :`.trim(),
 			"a trailing `&` puts the whole `&&` chain in the background, so only its last command went there; the commands before it ran in the foreground (their errors show here), in a subshell, so a `cd` there did not move the rest of the command.",
 		),
 	};

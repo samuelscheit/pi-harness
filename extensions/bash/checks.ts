@@ -340,7 +340,8 @@ export function ungatedRewrite(source: string): Rewritten | undefined {
 	const runs = statements.map((s) => commandsIn(source.slice(s.pos, s.end)));
 	const lastPublish = runs.findLastIndex((r) => r.some((c) => publishes(c) !== undefined));
 	// An exit would skip what follows the publish: a cleanup of what the command started (`kill $PID`).
-	const starts = statements.some((s) => s.background) || startsSubshellJobs(source) || runs.flat().some((c) => c.name === "trap");
+	// Jobs anywhere count: a `{ … & }`, a loop body, a function the command calls.
+	const starts = commandsIn(source).some((c) => c.background || c.name === "trap") || startsSubshellJobs(source);
 	if (lastPublish < statements.length - 1 && starts) return undefined;
 	const edits: Edit[] = [];
 	statements.slice(0, lastPublish).forEach((s, i) => {

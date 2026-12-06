@@ -46,7 +46,8 @@ import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { assignedValue, commandsIn, commandsWithDirs, type GitCommand, gitCommand, gitOptions, type RunCommand, refusalText } from "./commands.ts";
+import { assignedValue, commandsIn, type GitCommand, gitCommand, gitOptions, refusalText } from "./commands.ts";
+import { writtenPaths } from "./writes.ts";
 import { withGitConfig } from "./git-env.ts";
 
 /** The variable that runs a refused commit after its changes were checked. */
@@ -371,72 +372,8 @@ function ended(files: SessionFiles, pending: Pending, last: string | null): void
 	setRecord(files, pending.path, { last, ...(foreign ? { foreign } : {}), changes: (record?.changes ?? 0) + 1 });
 }
 
-/** At most this many files a command writes are read before it runs. */
-const WRITTEN_LIMIT = 64;
 /** Files larger than this are not read before a command runs. */
 const WRITTEN_MAX_BYTES = 16 * 1024 * 1024;
-/** Commands that change the files they are given (options aside). */
-const CHANGES_ARGS = new Set(["rm", "touch", "truncate", "unlink", "shred"]);
-/** Commands whose last argument is where they write (a file, or a directory the sources go into). */
-const COPIES = new Set(["cp", "mv", "install", "ln", "rsync", "ditto"]);
-/** Interpreters whose inline code (`-c`/`-e`, or a heredoc on stdin) writes the files it names in string literals. */
-const INTERPRETERS = /^(?:python[0-9.]*|node|nodejs|bun|deno|tsx|ruby|perl|php)$/;
-/** A path-like string literal in inline code: `'a.ts'`, `"src/x.rs"` (no spaces, a `/` or an extension). */
-const PATH_LITERAL = /(["'])((?:[\w@%+~.-]+\/)*[\w@%+~-]+\.[A-Za-z0-9]+|(?:[\w@%+~.-]+\/)+[\w@%+~.-]+)\1/g;
-
-/** Options of those commands that take the next word as their value. */
-const VALUED: Record<string, ReadonlySet<string>> = {
-	truncate: new Set(["-s", "-r"]),
-	touch: new Set(["-t", "-d", "-r", "-A"]),
-	install: new Set(["-m", "-o", "-g", "-t", "-B", "-f"]),
-	cp: new Set(["-t"]),
-	mv: new Set(["-t"]),
-	ln: new Set(["-t"]),
-	tee: new Set(["--output-error"]),
-};
-
-/** `args` without options and their values (`--` ends the options). */
-const options = (args: readonly string[], valued: ReadonlySet<string> = new Set()) => {
-	const end = args.indexOf("--");
-	return args.filter((arg, i) => (end >= 0 && i > end) || (!arg.startsWith("-") && i !== end && !(i > 0 && valued.has(args[i - 1]!) && (end < 0 || i < end))));
-};
-
-/** The paths (as written, relative to where the command runs) `command` writes. */
-function writes(command: RunCommand): string[] {
-	const { name, args } = command;
-	const out: string[] = [];
-	const plain = options(args, VALUED[name]);
-	if (name === "tee") out.push(...plain);
-	else if (CHANGES_ARGS.has(name)) out.push(...plain);
-	else if (COPIES.has(name) && plain.length >= 2) {
-		const dest = plain.at(-1)!;
-		out.push(dest, ...plain.slice(0, -1).map((source) => `${dest}/${basename(source)}`));
-		if (name === "mv") out.push(...plain.slice(0, -1));
-	} else if (name === "dd") out.push(...args.flatMap((arg) => (arg.startsWith("of=") ? [arg.slice(3)] : [])));
-	else if ((name === "sed" || name === "gsed") && args.some((arg) => /^-[a-zA-Z]*i|^--in-place/.test(arg))) {
-		// The script is the first plain word unless one comes with -e/-f.
-		const scripted = args.some((arg) => /^-[a-zA-Z]*[ef]$|^--(?:expression|file)/.test(arg));
-		const values = new Set(args.flatMap((arg, i) => (/^-[a-zA-Z]*[ef]$/.test(arg) ? [i + 1] : [])));
-		const files = args.filter((arg, i) => !arg.startsWith("-") && !values.has(i));
-		out.push(...(scripted ? files : files.slice(1)));
-	} else if (name === "perl" && args.some((arg) => /^-[a-zA-Z]*i/.test(arg))) {
-		const values = new Set(args.flatMap((arg, i) => (/^-[a-zA-Z]*[eE]$/.test(arg) ? [i + 1] : [])));
-		out.push(...args.filter((arg, i) => !arg.startsWith("-") && !values.has(i)));
-	} else if (INTERPRETERS.test(name)) {
-		const flag = args.findIndex((arg) => /^-[a-zA-Z]*[ceE]$/.test(arg));
-		const code = flag >= 0 ? args[flag + 1] : args.includes("-") || !plain.length ? command.input : undefined;
-		for (const match of (code ?? "").matchAll(PATH_LITERAL)) out.push(match[2]!);
-	} else {
-		const git = gitCommand(command);
-		if (git && ["checkout", "restore", "rm", "mv"].includes(git.subcommand)) {
-			const end = git.args.indexOf("--");
-			const paths = end >= 0 ? git.args.slice(end + 1) : options(git.args).slice(git.subcommand === "checkout" ? 1 : 0);
-			out.push(...paths);
-		}
-	}
-	for (const word of command.outputs ?? []) out.push(word.value);
-	return out;
-}
 
 /** A file a command writes, before it runs: its content (null: it does not exist yet), and how many changes the session's record of it counted. */
 export interface WrittenFile {
@@ -446,31 +383,19 @@ export interface WrittenFile {
 
 /**
  * The files `command`, run in `cwd` with `vars`, writes, each as it is before the command runs
- * (`files`: the session's records). Only where a command writes counts: a redirect's target, `tee`,
- * `sed -i`/`perl -i`, `cp`/`mv`/`install`/`ln` destinations, `rm`/`touch`, `git checkout|restore|rm|mv`
- * paths, `dd of=`, and path literals in an interpreter's inline code. A file a command only reads
- * (`cat a.ts`, `git diff a.ts`, a test run) is not its change: another agent may edit it meanwhile.
+ * (`files`: the session's records): the files {@link writtenPaths} finds where it writes. A file a
+ * command only reads (`cat a.ts`, `git diff a.ts`, a test run) is not its change: another agent may
+ * edit it meanwhile.
  */
 export function writtenFiles(command: string, cwd: string, vars: Readonly<Record<string, string | undefined>> = {}, files?: SessionFiles): Map<string, WrittenFile> {
 	const found = new Map<string, WrittenFile>();
-	for (const { command: run, dir, vars: shell } of commandsWithDirs(command, cwd, vars)) {
-		for (const written of writes(run)) {
-			if (found.size >= WRITTEN_LIMIT) return found;
-			const text = expandHome(written.replace(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g, (all, a, b) => shell[a ?? b] ?? all));
-			if (!text || text.includes("$") || /[*?[]/.test(text) || text.includes("://") || (!isAbsolute(text) && dir === undefined)) continue;
-			const path = canonical(resolve(dir ?? "/", text));
-			if (found.has(path) || path.startsWith("/dev/")) continue;
-			try {
-				const stat = statSync(path);
-				if (stat.isFile() && stat.size <= WRITTEN_MAX_BYTES) found.set(path, { blob: fileBlob(path), changes: files?.files.get(path)?.changes });
-			} catch {
-				// A file the command may create: its directory exists.
-				try {
-					if (statSync(dirname(path)).isDirectory()) found.set(path, { blob: null, changes: files?.files.get(path)?.changes });
-				} catch {
-					// Neither: no path.
-				}
-			}
+	for (const path of writtenPaths(command, cwd, vars)) {
+		try {
+			const stat = statSync(path);
+			if (stat.isFile() && stat.size <= WRITTEN_MAX_BYTES) found.set(path, { blob: fileBlob(path), changes: files?.files.get(path)?.changes });
+		} catch {
+			// A file the command creates (writes.ts checked its directory exists).
+			found.set(path, { blob: null, changes: files?.files.get(path)?.changes });
 		}
 	}
 	return found;

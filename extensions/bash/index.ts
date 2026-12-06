@@ -71,7 +71,7 @@ import { scratchDir } from "./scratch.ts";
 import { targetDirRefusal } from "./target-dir.ts";
 import { toolHeredocRefusal, toolHeredocRewrite, toolQuotedArgumentRefusal } from "./heredoc.ts";
 import { messageFileRefusal } from "./message.ts";
-import { rewriteCommand, rewritesText } from "./rewrite.ts";
+import { RECORD_JOBS, rewriteCommand, rewritesText } from "./rewrite.ts";
 import { waitRefusal } from "./wait.ts";
 import { defaultPs, type Ps } from "../lib/ps.ts";
 import { adoptLeftovers, leftText, type Untracked, untrackedText } from "./leftovers.ts";
@@ -88,10 +88,10 @@ export const jobsFile = (file: string) => `${file}.jobs`;
 export const recordLine = (file: string) =>
 	[
 		`printf '%s' "$$" > ${quote(file)} 2>/dev/null`,
-		`__pi_jobs() { jobs -l >> ${quote(jobsFile(file))} 2>/dev/null; }`,
+		`${RECORD_JOBS}() { jobs -l >> ${quote(jobsFile(file))} 2>/dev/null; }`,
 		'__pi_status() { return "$1"; }',
 		"__pi_exit_trap=",
-		'__pi_exit() { local status=$?; __pi_jobs; __pi_status "$status" && :; eval "$__pi_exit_trap"; }',
+		`__pi_exit() { local status=$?; ${RECORD_JOBS}; __pi_status "$status" && :; eval "$__pi_exit_trap"; }`,
 		"builtin trap __pi_exit EXIT",
 		"trap() {",
 		"\tcase \"${1-}\" in -l | -p | '') builtin trap \"$@\"; return ;; --) shift ;; esac",
@@ -101,7 +101,7 @@ export const recordLine = (file: string) =>
 		'\tfor signal; do case "$signal" in EXIT | exit | 0 | SIGEXIT) if [ "$action" = - ]; then __pi_exit_trap=; else __pi_exit_trap=$action; fi ;; *) builtin trap -- "$action" "$signal" || status=$? ;; esac; done',
 		'\treturn "$status"',
 		"}",
-		'disown() { __pi_jobs; builtin disown "$@"; }',
+		`disown() { ${RECORD_JOBS}; builtin disown "$@"; }`,
 		"",
 	].join("\n");
 
@@ -163,11 +163,14 @@ function refusals(command: string, cwd: string, files: ReturnType<typeof session
 /** A model's `timeout` kills its call only after this many times it, and not before KILL_FLOOR_S. */
 const KILL_FACTOR = 10;
 const KILL_FLOOR_S = 600;
+/** The longest timer Node keeps: 2^31-1 ms. */
+const MAX_TIMER_S = Math.floor((2 ** 31 - 1) / 1000);
 
 /** When a call with `timeout` is killed, in seconds: a call a tool makes (`nested`) at its timeout, a model's later (it moved to the background at its timeout). */
 export function killAfterSeconds(timeout: unknown, nested: boolean): number | undefined {
 	if (typeof timeout !== "number" || !(timeout > 0) || !Number.isFinite(timeout)) return undefined;
-	return nested ? timeout : Math.max(timeout * KILL_FACTOR, KILL_FLOOR_S);
+	// setTimeout fires at once past 2^31-1 ms.
+	return Math.min(nested ? timeout : Math.max(timeout * KILL_FACTOR, KILL_FLOOR_S), MAX_TIMER_S);
 }
 
 /** A bash call's changes to the files it writes are the session's only when it ends within this long, in the foreground (commit.ts). */

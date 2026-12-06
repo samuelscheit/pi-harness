@@ -139,7 +139,22 @@ describe("a bash command's changes to files it writes are the session's own", ()
 			["git rm -q a.ts; git mv b.ts c2.ts", ["a.ts", "b.ts", "c2.ts"]],
 			["dd if=a.ts of=b.ts", ["b.ts"]],
 			["node -e \"require('fs').writeFileSync('out.json', '{}')\"", ["out.json"]],
-			["python3 - <<'PY'\nopen('sub/c.ts').read()\nPY", ["sub/c.ts"]],
+			// Inline code: only the paths of its write calls (review of 47526358c9: reads claimed files).
+			["python3 - <<'PY'\nopen('sub/c.ts').read()\nPY", []],
+			["python3 - <<'PY'\np = 'sub/c.ts'\nwith open(p, 'w') as f: f.write(open('a.ts').read())\nPY", ["sub/c.ts"]],
+			["python3 -c \"from pathlib import Path; Path('b.ts').write_text('x')\"", ["b.ts"]],
+			["node -e \"const fs=require('fs'); fs.writeFileSync('new.json', JSON.stringify(require('./a.ts')))\"", ["new.json"]],
+			["perl -e 'open(my $f, \">\", \"out.txt\"); open(G, \">>log.txt\")'", ["out.txt", "log.txt"]],
+			["ruby -e \"File.write('r.txt', File.read('a.ts'))\"", ["r.txt"]],
+			// Formatters and fixers, also behind a runner; their checks write nothing.
+			["npx prettier --write a.ts b.ts; prettier --check sub/c.ts", ["a.ts", "b.ts"]],
+			["npx @biomejs/biome check --write a.ts; biome check b.ts", ["a.ts"]],
+			["biome format --write a.ts; eslint --fix b.ts; eslint sub/c.ts", ["a.ts", "b.ts"]],
+			["uv run ruff format a.ts; ruff check --fix b.ts; ruff check sub/c.ts; ruff format --check new.py", ["a.ts", "b.ts"]],
+			["gofmt -l -w a.ts; rustfmt --edition 2021 b.ts; black --check sub/c.ts", ["a.ts", "b.ts"]],
+			["sort -o a.ts a.ts; curl -sSLo b.ts https://x.invalid; wget -O new.md https://x.invalid; curl -o - https://x.invalid", ["a.ts", "b.ts", "new.md"]],
+			["> a.ts; echo x >& b.ts; cmd >&2; cmd >&-", ["a.ts", "b.ts"]],
+			["cp -t sub a.ts b.ts", ["sub/a.ts", "sub/b.ts"]],
 			// Reads: nothing.
 			["cat a.ts; git diff a.ts; head b.ts | wc -l; npx vitest run a.ts; less a.ts", []],
 			// Unknown or unwritable: nothing.
