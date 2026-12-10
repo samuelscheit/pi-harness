@@ -160,7 +160,7 @@ describe("pi.wrapToolExecution", () => {
 		await harness.session.bindExtensions({});
 		const events: Array<Record<string, unknown>> = [];
 		harness.session.subscribe((event) => {
-			if (event.type === "tool_execution_end" || event.type === "tool_execution_background_end") events.push(event);
+			if (event.type === "tool_execution_end" || event.type === "tool_execution_background_end") events.push({ ...event });
 			if (event.type === "agent_end") events.push({ type: "agent_end" });
 		});
 		harness.setResponses([
