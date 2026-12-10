@@ -760,8 +760,16 @@ describe("SettingsManager", () => {
 			});
 			expect(set.getCacheRetention()).toBe("long");
 			expect(set.getCacheWarmingIdleMs()).toBe(60 * 60_000);
-			expect(set.getEconomicCompaction()).toEqual({ minSaving: 0.1, warm: false, model: { provider: "anthropic", id: "claude-haiku-5-5" } });
-			expect(SettingsManager.inMemory({ compaction: { economic: { model: "a/b", warm: true } } }).getEconomicCompaction()).toEqual({
+			expect(set.getEconomicCompaction()).toEqual({
+				minSaving: 0.1,
+				warm: false,
+				model: { provider: "anthropic", id: "claude-haiku-5-5" },
+			});
+			expect(
+				SettingsManager.inMemory({
+					compaction: { economic: { model: "a/b", warm: true } },
+				}).getEconomicCompaction(),
+			).toEqual({
 				minSaving: 0,
 				warm: true,
 				model: { provider: "a", id: "b" },
@@ -777,7 +785,11 @@ describe("SettingsManager", () => {
 			expect(invalid.getCacheRetention()).toBeUndefined();
 			expect(invalid.getCacheWarmingIdleMs()).toBe(30 * 60_000);
 			expect(invalid.getEconomicCompaction()).toBeUndefined();
-			expect(SettingsManager.inMemory({ compaction: { economic: { model: "a/b", minSaving: -1 } } }).getEconomicCompaction()).toBeUndefined();
+			expect(
+				SettingsManager.inMemory({
+					compaction: { economic: { model: "a/b", minSaving: -1 } },
+				}).getEconomicCompaction(),
+			).toBeUndefined();
 			const disabled = SettingsManager.inMemory({ compaction: { enabled: false, economic: { model: "a/b" } } });
 			expect(disabled.getEconomicCompaction()).toBeUndefined();
 		});

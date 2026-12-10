@@ -1,8 +1,8 @@
 import {
 	type Api,
 	type AssistantMessage,
-	evaluateCacheWarming,
 	type AssistantMessageEventStream,
+	evaluateCacheWarming,
 	getCacheWarmingDelayMs,
 	getPromptCacheTtlMs,
 	isCacheWarmingReplayable,
@@ -485,7 +485,10 @@ describe("cache warming hold", () => {
 			[true, "warm"],
 			[false, "stop"],
 		]);
-		expect(unprofitable.warmer.status).toMatchObject({ state: "inactive", reason: "expected savings below threshold" });
+		expect(unprofitable.warmer.status).toMatchObject({
+			state: "inactive",
+			reason: "expected savings below threshold",
+		});
 
 		const unknown = fakeRuntime({ branch: branchWithPrompt(0) });
 		unknown.warmer.setHold(Date.now() + minutes(10));
@@ -630,7 +633,13 @@ describe("isPromptCacheCold", () => {
 		model: "m",
 		usage: warmUsage,
 	});
-	const user: SessionEntry = { type: "message", id: "u", parentId: null, timestamp: at(0), message: { role: "user", content: "hi", timestamp: 0 } };
+	const user: SessionEntry = {
+		type: "message",
+		id: "u",
+		parentId: null,
+		timestamp: at(0),
+		message: { role: "user", content: "hi", timestamp: 0 },
+	};
 
 	it("measures from the last request or warm refresh", () => {
 		expect(isPromptCacheCold([assistant("a", 0)], 300_000, 300_000)).toBe(false);
@@ -643,7 +652,15 @@ describe("isPromptCacheCold", () => {
 	it("is never cold without a lifetime, a request, or after a compaction", () => {
 		expect(isPromptCacheCold([assistant("a", 0)], undefined, 10_000_000)).toBe(false);
 		expect(isPromptCacheCold([user], 300_000, 10_000_000)).toBe(false);
-		const compaction: SessionEntry = { type: "compaction", id: "c", parentId: null, timestamp: at(0), summary: "s", firstKeptEntryId: "a", tokensBefore: 1 };
+		const compaction: SessionEntry = {
+			type: "compaction",
+			id: "c",
+			parentId: null,
+			timestamp: at(0),
+			summary: "s",
+			firstKeptEntryId: "a",
+			tokensBefore: 1,
+		};
 		expect(isPromptCacheCold([assistant("a", 0), compaction], 300_000, 10_000_000)).toBe(false);
 	});
 });

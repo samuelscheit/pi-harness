@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { type AnthropicOptions, stream } from "../src/api/anthropic-messages.ts";
-import type { AssistantMessage, Message, Model, SystemMessage, Tool, ToolCall, ToolResultMessage } from "../src/types.ts";
+import type {
+	AssistantMessage,
+	Message,
+	Model,
+	SystemMessage,
+	Tool,
+	ToolCall,
+	ToolResultMessage,
+} from "../src/types.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
 
 interface WireBlock {
@@ -30,7 +38,11 @@ const model: Model<"anthropic-messages"> = {
 	compat: { supportsMidConvoSystemMessages: true, supportsMidConvoToolChanges: true },
 };
 
-const tool = (name: string): Tool => ({ name, description: `${name} tool`, parameters: { type: "object", properties: {} } as Tool["parameters"] });
+const tool = (name: string): Tool => ({
+	name,
+	description: `${name} tool`,
+	parameters: { type: "object", properties: {} } as Tool["parameters"],
+});
 
 const usage = {
 	input: 0,
@@ -42,8 +54,22 @@ const usage = {
 };
 
 function reply(calls: number, prefix: string): AssistantMessage {
-	const content: ToolCall[] = Array.from({ length: calls }, (_, i) => ({ type: "toolCall", id: `${prefix}${i}`, name: "bash", arguments: {} }));
-	return { role: "assistant", content, api: "anthropic-messages", provider: "anthropic", model: model.id, usage, stopReason: "toolUse", timestamp: 1 };
+	const content: ToolCall[] = Array.from({ length: calls }, (_, i) => ({
+		type: "toolCall",
+		id: `${prefix}${i}`,
+		name: "bash",
+		arguments: {},
+	}));
+	return {
+		role: "assistant",
+		content,
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: model.id,
+		usage,
+		stopReason: "toolUse",
+		timestamp: 1,
+	};
 }
 
 const result = (id: string): ToolResultMessage => ({
@@ -59,21 +85,27 @@ const results = (calls: number, prefix: string) => Array.from({ length: calls },
 
 async function payloadFor(messages: Message[], options: Partial<AnthropicOptions> = {}): Promise<WirePayload> {
 	let payload: WirePayload | undefined;
-	const response = stream(model, normalizeContext({ systemPrompt: "You are a test.", tools: [tool("bash")], messages }), {
-		apiKey: "test-key",
-		...options,
-		onPayload: (value) => {
-			payload = value as WirePayload;
-			throw new Error("payload captured");
+	const response = stream(
+		model,
+		normalizeContext({ systemPrompt: "You are a test.", tools: [tool("bash")], messages }),
+		{
+			apiKey: "test-key",
+			...options,
+			onPayload: (value) => {
+				payload = value as WirePayload;
+				throw new Error("payload captured");
+			},
 		},
-	});
+	);
 	await response.result();
 	if (!payload) throw new Error("Expected payload capture");
 	return payload;
 }
 
 const blocks = (payload: WirePayload) =>
-	payload.messages.flatMap((message) => (typeof message.content === "string" ? [] : message.content.map((block) => ({ role: message.role, block }))));
+	payload.messages.flatMap((message) =>
+		typeof message.content === "string" ? [] : message.content.map((block) => ({ role: message.role, block })),
+	);
 
 const markers = (payload: WirePayload) => blocks(payload).filter(({ block }) => block.cache_control);
 
@@ -118,19 +150,30 @@ describe("Anthropic cache lookback", () => {
 	});
 
 	it("bridges across earlier turns: only the newest reply counts", async () => {
-		const payload = await payloadFor([user, reply(1, "a"), ...results(1, "a"), reply(1, "b"), ...results(1, "b"), toolSearch(30)]);
+		const payload = await payloadFor([
+			user,
+			reply(1, "a"),
+			...results(1, "a"),
+			reply(1, "b"),
+			...results(1, "b"),
+			toolSearch(30),
+		]);
 		expect(markers(payload)[0]!.block).toMatchObject({ type: "tool_result", tool_use_id: "b0" });
 	});
 
 	it("never exceeds the four breakpoints Anthropic allows", async () => {
 		// OAuth requests already mark the identity block, the system prompt, the tools and the newest message.
-		const payload = await payloadFor([user, reply(1, "a"), ...results(1, "a"), toolSearch(25)], { apiKey: "sk-ant-oat-test" });
+		const payload = await payloadFor([user, reply(1, "a"), ...results(1, "a"), toolSearch(25)], {
+			apiKey: "sk-ant-oat-test",
+		});
 		expect(breakpoints(payload)).toBe(4);
 		expect(markers(payload)).toHaveLength(1);
 	});
 
 	it("adds nothing when caching is off", async () => {
-		const payload = await payloadFor([user, reply(1, "a"), ...results(1, "a"), toolSearch(25)], { cacheRetention: "none" });
+		const payload = await payloadFor([user, reply(1, "a"), ...results(1, "a"), toolSearch(25)], {
+			cacheRetention: "none",
+		});
 		expect(markers(payload)).toHaveLength(0);
 	});
 });

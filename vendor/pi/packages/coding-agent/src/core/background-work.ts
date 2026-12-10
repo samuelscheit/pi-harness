@@ -10,7 +10,8 @@ const nonEmpty = (value: unknown): value is string => typeof value === "string" 
 
 /** `items` checked and copied with their known fields only; throws `Invalid background work: …`. */
 export function validBackgroundWork(items: readonly BackgroundWorkItem[]): BackgroundWorkItem[] {
-	if (!Array.isArray(items)) throw new Error(`Invalid background work: expected an array of items, got ${JSON.stringify(items)}`);
+	if (!Array.isArray(items))
+		throw new Error(`Invalid background work: expected an array of items, got ${JSON.stringify(items)}`);
 	const ids = new Set<string>();
 	return items.map((item, index) => {
 		const problem = (what: string) => new Error(`Invalid background work: item ${index} ${what}`);

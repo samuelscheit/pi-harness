@@ -1,0 +1,2893 @@
+[
+ {
+  "f": ".dockerignore",
+  "lines": 22,
+  "kind": "generic",
+  "purpose": "Docker build context exclusion list that keeps VCS state, secrets, node_modules, caches, and build artifacts out of the image build.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": ".github/workflows/ci.yml",
+  "lines": 40,
+  "kind": "mixed",
+  "purpose": "GitHub Actions CI pipeline that installs deps, runs type/lint checks, Postgres-backed tests, a raw CDP browser integration test, deployment validation, a Python worker test suite, and SQL validation for the Browser Fabric repo.",
+  "specific_to": [
+   "TikTok worker"
+  ],
+  "specific_parts": "The step running pytest on workers/playwright-tiktok/tests and the pip install of workers/playwright-tiktok/requirements.lock, plus its comment about the TikTok worker's crypto; the scripts/validate-deployment.ts step is generic-looking but refers to the owner's deployment validation script.",
+  "depends_on_specific": "The workflow references the private TikTok Playwright worker directory and its requirements lock. It also calls scripts/validate-deployment.ts, which may check the owner's deployment setup. The rest (Bun, Postgres service, CDP integration test, SQL validation) is generic and would run unchanged without the TikTok worker step."
+ },
+ {
+  "f": ".gitignore",
+  "lines": 14,
+  "kind": "generic",
+  "purpose": "Standard git ignore rules for dependencies, build output, env files, logs, OS files, Python caches, and test/tool artifacts.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "PLAN.md",
+  "lines": 549,
+  "kind": "mixed",
+  "purpose": "Design and migration plan for a managed browser-lease platform (control plane, scheduler, CDP gateway, profiles, egress policies, recipes) together with the owner's cutover plan from their private respond5/Dokploy deployment and project-specific workloads.",
+  "specific_to": [
+   "respond5 server",
+   "Dokploy deployment",
+   "Phishing Support",
+   "holistische",
+   "myrodex",
+   "pfp-changer",
+   "OWUI",
+   "eSIM automation",
+   "Kinoger",
+   "TikTok automation",
+   "Skyvern integration",
+   "Tor egress for phishing"
+  ],
+  "specific_parts": "Section 2 (current-state facts about respond5 and live deployments), Section 3.2 locked defaults (respond5 capacity of six leases, Dokploy), Section 5 topology naming the Dokploy project and Cloudflare Tunnel, Section 10.2 and 10.3 egress policies and challenge handlers (esim-direct-assets, kinoger-proxy-affinity, tor-egress, Phishing Support/holistische/Kinoger/OWUI/pfp/eSIM handlers), Section 11 Skyvern adapter for pfp-changer, Section 13 migration matrix for every named project, Section 14 Phase C/D/E cutover steps on respond5, Section 15 data model is generic, Section 16 acceptance criteria naming the seven workload adapters and the respond5 soak test.",
+  "depends_on_specific": "The generic architecture (managed CDP sessions, recipes, leases, profile volumes, policy enforcement, artifact retention) is reusable, but the concrete recipe families, egress policies, challenge handler sets, migration inventory, capacity numbers, and cutover steps all reference the owner's private projects and infrastructure and would need to be rewritten or removed before publishing."
+ },
+ {
+  "f": "PROGRESS.md",
+  "lines": 151,
+  "kind": "mixed",
+  "purpose": "Internal implementation/status report for the Browser Fabric repo, tracking completed work, validation results, and remaining staging and cutover gates for the owner's own deployment.",
+  "specific_to": [
+   "respond5 server",
+   "Dokploy deployment",
+   "Kinoger",
+   "TikTok scraping",
+   "Skyvern integration",
+   "Jellyfin",
+   "fsst.online / incvideo1.online exceptions",
+   "Open WebUI (OWUI)",
+   "other named private projects"
+  ],
+  "specific_parts": "Header paths (/Users/user/Developer/...), the Kinoger adapter and its repo path, the fsst.online/incvideo1.online direct-egress exceptions, the respond5/Dokploy/Swarm cutover and staging gates, the seven-workload parity list (Kinoger, Jellyfin, Skyvern/pfp, TikTok validation), and the legacy Browserless/desktop/CDP-proxy removal plan. The generic platform mechanisms (scheduler, leases, PAC egress, artifact verification, encrypted secret envelopes, Turnstile guardian) are described in general terms but are not separable from this deployment-status narrative.",
+  "depends_on_specific": "The document is a status log for the owner's own migration: it names private workloads (Kinoger, Skyvern/pfp, TikTok, Jellyfin), the respond5 host and Dokploy/Swarm deployment, the owner's local paths, and cutover steps from legacy infrastructure. It would be meaningless to an outside user without that context, so it should be excluded or rewritten as a generic changelog before open sourcing."
+ },
+ {
+  "f": "apps/api/Dockerfile",
+  "lines": 14,
+  "kind": "generic",
+  "purpose": "Builds a container image for the API service using Bun, installing locked dependencies, creating a non-root user, and running the API server entrypoint.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/api/package.json",
+  "lines": 10,
+  "kind": "generic",
+  "purpose": "Declares the package manifest for the API app, its ESM setting, and its workspace and Postgres driver dependencies.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/api/src/index.ts",
+  "lines": 361,
+  "kind": "generic",
+  "purpose": "Implements the Browser Fabric HTTP API router (sessions, jobs, artifacts, profiles, workers, encrypted input envelopes, SSE events) on top of the contracts and control-plane modules, plus a local dev entry point.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/api/src/server.ts",
+  "lines": 69,
+  "kind": "generic",
+  "purpose": "Bootstraps the production Browser Fabric API server by reading env-configured secrets, mTLS settings, and optional broker/media-playback components, then starts a Bun HTTP server wired to the Postgres scheduler and artifact services.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/cdp-client-relay/Dockerfile",
+  "lines": 17,
+  "kind": "generic",
+  "purpose": "Builds a container image for the cdp-client-relay app using Bun, installs locked dependencies, runs as a non-root user, and starts the relay server.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/cdp-client-relay/src/index.test.ts",
+  "lines": 106,
+  "kind": "mixed",
+  "purpose": "Unit tests for the CDP client relay: route parsing for browser-session CDP paths and lifecycle routes, upstream auth header forwarding with capability stripping, env config validation, and internal readiness polling.",
+  "specific_to": [
+   "phishing capture"
+  ],
+  "specific_parts": "Test fixtures using the project name \"project_phishing_support\", the username \"principal_phishing\", and the idempotency key \"phishing-test\" in the HTTP lifecycle relay test and the config-refusal test. The fabric.internal.example and fabric.example hostnames are placeholders, not owner-specific. The rest of the tests are generic.",
+  "depends_on_specific": "Imports only the generic ./index module of the relay (createCdpClientRelayServer, parseCdpSessionRoute, parseClientApiRoute, relayConfigFromEnvironment, resolveFabricCdpEndpoint, fabricSessionUrl). No direct dependency on private infrastructure; the coupling is only through the phishing-named fixture values."
+ },
+ {
+  "f": "apps/cdp-client-relay/src/index.ts",
+  "lines": 370,
+  "kind": "generic",
+  "purpose": "Local relay server that exposes an opaque CDP WebSocket route and a small browser-session lifecycle HTTP API to applications, forwarding them to the Fabric control plane and CDP gateway while keeping the Fabric capability and credentials in relay memory.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/cdp-client-relay/src/server.ts",
+  "lines": 15,
+  "kind": "generic",
+  "purpose": "Entry point for a CDP client relay server: reads env config, validates port and bind host, starts the relay listener, and shuts down cleanly on SIGTERM/SIGINT.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/cdp-gateway/Dockerfile",
+  "lines": 12,
+  "kind": "generic",
+  "purpose": "Builds a container image for the CDP gateway service using a pinned Bun base image, installs locked dependencies, runs as a non-root user, and starts the gateway server.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/cdp-gateway/package.json",
+  "lines": 10,
+  "kind": "generic",
+  "purpose": "Package manifest for the cdp-gateway workspace package, declaring its name, ESM type, and workspace and pg dependencies.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none"
+ },
+ {
+  "f": "apps/cdp-gateway/src/index.ts",
+  "lines": 352,
+  "kind": "generic",
+  "purpose": "Implements the browser-level CDP WebSocket gateway: authorizes CDP and worker-relay upgrades, relays frames between external clients and worker upstreams (direct or reverse), and manages listener lifecycle and buffering.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/cdp-gateway/src/reverse-relay.ts",
+  "lines": 90,
+  "kind": "generic",
+  "purpose": "In-memory registry that pairs outbound worker WebSocket connections with waiting external CDP clients, handling replacement, removal, timeouts, and shutdown.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/cdp-gateway/src/server.ts",
+  "lines": 37,
+  "kind": "mixed",
+  "purpose": "Entry point that wires the CDP gateway: loads secrets, creates the Postgres scheduler, configures an auth callback and optional origin mTLS, and starts a Bun server on a port.",
+  "specific_to": [],
+  "specific_parts": "The default gateway URL \"wss://fabric.internal.example\" (placeholder domain used in place of the owner's real domain), and the edge-header/worker-relay auth logic that assumes the owner's Caddy/private worker mTLS boundary (x-fabric-mtls-verified header, comments referencing Caddy's origin certificate and Basic auth).",
+  "depends_on_specific": "Relies on the owner's Caddy edge in front of the gateway and a private worker certificate boundary; the main generic logic delegates to the control-plane and gateway packages, which are themselves generic."
+ },
+ {
+  "f": "apps/cdp-private-bridge/src/index.ts",
+  "lines": 260,
+  "kind": "generic",
+  "purpose": "Runs a fixed-destination proxy that exposes a local Chromium DevTools endpoint (/json/version plus browser-level CDP WebSockets) on a private IPv4 address, with loopback Host rewriting and bounded buffering.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "None. Bind address and peer host are config inputs; the env var names are generic Fabric project names, not owner-specific infrastructure."
+ },
+ {
+  "f": "apps/cdp-private-bridge/src/server.ts",
+  "lines": 26,
+  "kind": "generic",
+  "purpose": "Entry point for a standalone CDP bridge process that reads port/peer-host settings from environment variables, starts the bridge, writes a ready file, and shuts down cleanly on SIGTERM/SIGINT.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/cli/package.json",
+  "lines": 13,
+  "kind": "generic",
+  "purpose": "Package manifest for the local \"fabric\" CLI, declaring its bin entry and workspace dependencies on the client, contracts, and worker-runtime packages.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none"
+ },
+ {
+  "f": "apps/cli/src/actions.ts",
+  "lines": 98,
+  "kind": "generic",
+  "purpose": "Implements CLI page actions (list tabs, pick a tab, goto, screenshot, evaluate) over the fabric endpoint using CDP, with no references to private infrastructure.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/cli/src/backend.ts",
+  "lines": 22,
+  "kind": "generic",
+  "purpose": "Defines the BrowserBackend interface and GuardianScope type that the local CLI endpoint uses to connect to, suspend, close, and describe the browser behind a stable loopback CDP URL.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/cli/src/cli.ts",
+  "lines": 230,
+  "kind": "generic",
+  "purpose": "Entry point for the `fabric` CLI: parses arguments and dispatches subcommands to start, stop, inspect, drive and log in to CDP browsers, local or remote.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/cli/src/commands.ts",
+  "lines": 136,
+  "kind": "generic",
+  "purpose": "Implements the CLI's up/down/describe/mcp commands for managing CDP browser daemons: idempotent start with port selection, state reuse, teardown, and stdio MCP server launching.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/cli/src/config.ts",
+  "lines": 145,
+  "kind": "generic",
+  "purpose": "CLI config module handling Fabric home directory, credentials load/save with env overrides, URL and username normalization, browser request/daemon state persistence, and process liveness checks.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/cli/src/daemon.ts",
+  "lines": 82,
+  "kind": "generic",
+  "purpose": "Daemon entry point behind `fabric up` that starts an endpoint server for a local or remote browser backend, handles state publishing, warm/idle start, port-conflict errors, and graceful shutdown.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/cli/src/endpoint-server.ts",
+  "lines": 355,
+  "kind": "generic",
+  "purpose": "Implements a loopback Chrome-compatible DevTools HTTP/WebSocket endpoint that multiplexes client CDP connections onto a leased upstream browser, with idle suspension, origin/host checks, and /json target listing.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none; it depends only on the shared CdpConnection from worker-runtime and the BrowserBackend interface, with no owner-specific hosts, workloads, or deployment references."
+ },
+ {
+  "f": "apps/cli/src/launched-chrome-backend.ts",
+  "lines": 127,
+  "kind": "generic",
+  "purpose": "Implements a local backend that spawns and manages a fabric-owned Chrome process with an isolated profile, connects over CDP, and shuts it down gracefully.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/cli/src/live-view.html",
+  "lines": 246,
+  "kind": "generic",
+  "purpose": "A self-contained HTML/JS live view that connects over WebSocket to a CDP endpoint, shows screencast frames of the browser, and forwards mouse, keyboard, paste, tab, and navigation input back to the page.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/cli/src/remote-backend.ts",
+  "lines": 159,
+  "kind": "generic",
+  "purpose": "Remote CLI backend that resolves a session's project, recipe, profile, and egress from the Fabric's advertised capabilities, creates and waits for a browser session, and exposes its CDP endpoint.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/egress-sidecar/package.json",
+  "lines": 9,
+  "kind": "generic",
+  "purpose": "Package manifest for the egress-sidecar app, declaring its module type and workspace dependencies on the contracts and policy packages.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/egress-sidecar/src/config.ts",
+  "lines": 238,
+  "kind": "mixed",
+  "purpose": "Parses and validates the egress sidecar's JSON config (listeners, upstream proxy endpoints, PAC-style routing policies) and loads upstream proxy credentials from secret files.",
+  "specific_to": [
+   "Kinoger",
+   "TikTok automation"
+  ],
+  "specific_parts": "The doc comment on preferredAddressFamily references Kinoger's Cloudflare zone blocking IPv4; the upstreamIndex comment references the TikTok proxy pool; the safeRef pattern and the fixed \"/run/secrets/\" secret path convention reflect the owner's Docker secrets deployment.",
+  "depends_on_specific": "Nothing imported is private; the coupling is only via comments and the Docker secret path convention, which the owner's deployment uses."
+ },
+ {
+  "f": "apps/egress-sidecar/src/proxy.ts",
+  "lines": 525,
+  "kind": "mixed",
+  "purpose": "Implements a fail-closed internal forward proxy listener that tunnels browser traffic (CONNECT and plain HTTP) through configured HTTP/SOCKS upstream egress endpoints, with SSRF/private-target checks, fallback strategies, and sticky upstream selection per client.",
+  "specific_to": [],
+  "specific_parts": "The \"fabric:<random-key>\" proxy-basic-auth affinity selector (fabricAffinityKey, fabric-affinity sticky keys) is tied to Fabric media source provider handshakes; the comment in connectViaListener references the TikTok listener strategy (primary -> secondary -> direct) as the reason for fall-through ordering. The core proxy mechanics are generic.",
+  "depends_on_specific": "The generic proxy code does not import private modules, but its fabricAffinityKey sticky-routing scheme exists to serve the owner's Fabric media-source workload, and the ordering comment names TikTok as the driver."
+ },
+ {
+  "f": "apps/egress-sidecar/src/server.ts",
+  "lines": 167,
+  "kind": "generic",
+  "purpose": "Runs an egress sidecar that generates PAC (proxy auto-config) scripts per egress policy, starts proxy listeners, and serves PAC/health endpoints over HTTP, with fail-closed proxy routing and PAC host/port validation.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/input-broker/Dockerfile",
+  "lines": 11,
+  "kind": "generic",
+  "purpose": "Builds a container image for the input-broker app using Bun, installing locked dependencies, creating a non-root user, and running the broker entrypoint.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/input-broker/package.json",
+  "lines": 6,
+  "kind": "generic",
+  "purpose": "Package manifest for the input-broker workspace package, declaring its ESM type and workspace dependencies on contracts and control-plane.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/input-broker/src/index.ts",
+  "lines": 90,
+  "kind": "generic",
+  "purpose": "Implements the HTTP server for the encrypted input broker, handling storing, worker retrieval, discarding, and expiring ephemeral encrypted input envelopes behind service mTLS and service-identity checks, with a standalone Bun entrypoint that optionally enables TLS.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/local-agent/package.json",
+  "lines": 11,
+  "kind": "generic",
+  "purpose": "Package manifest for the local-agent workspace package, declaring its ESM type and workspace dependencies on the platform's internal packages.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/local-agent/src/agent.ts",
+  "lines": 218,
+  "kind": "generic",
+  "purpose": "Implements the outbound-only worker polling loop (register, heartbeat, claim assignments, manage local browser processes and CDP relays, reconcile leases) plus a heartbeat-only agent for managed workers.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/local-agent/src/cdp-relay.ts",
+  "lines": 135,
+  "kind": "generic",
+  "purpose": "Implements an outbound-only CDP WebSocket relay that bridges a claimed lease's gateway socket to a local browser's CDP endpoint, with env-based TLS/header configuration.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/local-agent/src/executors.ts",
+  "lines": 43,
+  "kind": "generic",
+  "purpose": "Builds a local in-process Chromium supervisor and executor for an interactive worker, wiring optional captcha token solving via env-configured proxy URL and secret files.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/local-agent/src/index.ts",
+  "lines": 31,
+  "kind": "generic",
+  "purpose": "Package entry point for the local worker agent: defines the outbound-only (mTLS) worker transport interface with lease lifecycle and CDP relay hooks, re-exports the agent/executor/transport/relay modules, and aliases FabricWorkerAgent as LocalAgent.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/local-agent/src/server.ts",
+  "lines": 83,
+  "kind": "generic",
+  "purpose": "Entry point for the local/managed Browser Fabric worker agent: loads secrets and worker config from env/files, verifies the mTLS client certificate fingerprint, builds the authenticated transport, and starts either a heartbeat-only managed worker or a local Chromium-executing worker.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/local-agent/src/transport.ts",
+  "lines": 109,
+  "kind": "generic",
+  "purpose": "Implements an outbound-only HTTP transport for the local agent that registers the worker, polls and claims signed assignments (verifying signatures), manages lease heartbeats/failures, and opens a CDP relay.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/media-playback-gateway/package.json",
+  "lines": 9,
+  "kind": "generic",
+  "purpose": "Package manifest for the media-playback-gateway workspace app, declaring its ESM module type and workspace dependencies on the contracts and control-plane packages.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/media-playback-gateway/src/index.ts",
+  "lines": 144,
+  "kind": "generic",
+  "purpose": "Implements a public-facing media playback gateway that verifies opaque capability tokens, resolves the active worker attempt, and proxies allowed HLS/MP4 resource requests to a worker-private relay endpoint without exposing provider URLs.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none; it depends only on generic Browser Fabric contracts and control-plane interfaces (BrowserScheduler, capability signer/verifier), with no references to the owner's servers, domains, or private workloads."
+ },
+ {
+  "f": "apps/media-playback-gateway/src/server.ts",
+  "lines": 47,
+  "kind": "generic",
+  "purpose": "Entrypoint for the media playback gateway service: loads secrets and config from env/files, starts the Postgres-backed scheduler, serves HTTP (optionally origin mTLS in production), and shuts down gracefully.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/scheduler/Dockerfile",
+  "lines": 12,
+  "kind": "generic",
+  "purpose": "Builds a container image for the scheduler app of the browser-lease platform: installs bun dependencies from the lockfile, creates a non-root user, and runs the scheduler entrypoint.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/scheduler/package.json",
+  "lines": 9,
+  "kind": "generic",
+  "purpose": "Declares the package metadata and dependencies (workspace control-plane package and pg) for the browser-fabric scheduler app.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none"
+ },
+ {
+  "f": "apps/scheduler/src/index.ts",
+  "lines": 56,
+  "kind": "generic",
+  "purpose": "Runs the durable scheduler loop that periodically recovers and dispatches browser leases, reading DB and capability secrets from env or files, and handles graceful shutdown.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/skyvern-adapter/Dockerfile",
+  "lines": 12,
+  "kind": "mixed",
+  "purpose": "Builds a Bun-based container image that runs the skyvern-adapter server as a non-root user.",
+  "specific_to": [
+   "Skyvern integration"
+  ],
+  "specific_parts": "The app path apps/skyvern-adapter, the CMD entrypoint apps/skyvern-adapter/src/server.ts, and the user name fabric-skyvern-adapter tie the image to the private Skyvern integration; the COPY of ./deploy also pulls in owner deployment files.",
+  "depends_on_specific": "Runs apps/skyvern-adapter/src/server.ts and copies the deploy directory, both of which depend on the private Skyvern adapter and the owner's deployment setup."
+ },
+ {
+  "f": "apps/skyvern-adapter/package.json",
+  "lines": 1,
+  "kind": "specific",
+  "purpose": "Package manifest for a Skyvern adapter workspace package that depends on the internal contracts and control-plane packages.",
+  "specific_to": [
+   "Skyvern integration"
+  ],
+  "specific_parts": "",
+  "depends_on_specific": "The package name and existence are tied to the Skyvern integration (a private workload); it only exists to bridge Skyvern to the browser lease platform."
+ },
+ {
+  "f": "apps/skyvern-adapter/src/index.ts",
+  "lines": 509,
+  "kind": "mixed",
+  "purpose": "Adapter that runs Skyvern tasks against a Fabric-leased CDP browser: manages run lifecycle, cancellation, artifact capture, avatar upload, identity verification, and an HTTP client for the Skyvern v1 API.",
+  "specific_to": [
+   "Skyvern integration",
+   "avatar update workflow"
+  ],
+  "specific_parts": "The Skyvern v1 protocol surface (/v1/run/tasks, /v1/runs, /v1/artifacts, /v1/upload_file, engine \"skyvern-1.0\", x-api-key header), the \"update_avatar\" operation and avatarArtifactRef handling, the expectedAccount identity-verification guard and its prompt text, the \"fabric-skyvern-adapter\" principal name, and the identity-field regex. The generic parts are the lease/job lifecycle, polling, TTL deadline, cancellation-on-race, bounded output sanitization, artifact collection, and safe-URL checks.",
+  "depends_on_specific": "Hard-wired to the Skyvern service API and its status/artifact formats; the avatar and account-identity logic assumes a specific private profile-update workload; the adapter cannot run without a Skyvern backend."
+ },
+ {
+  "f": "apps/skyvern-adapter/src/manifest.ts",
+  "lines": 121,
+  "kind": "mixed",
+  "purpose": "Parses, validates, and resolves a bounded catalog of reviewed, non-secret Skyvern task manifests (URL, prompt, step limits, expected account) loaded from a Docker secret file, rejecting credential-bearing fields and URLs.",
+  "specific_to": [
+   "Skyvern integration"
+  ],
+  "specific_parts": "The Skyvern naming throughout (SkyvernTaskManifest, SkyvernManifestResolver, SkyvernManifestCatalog, parseSkyvernManifestCatalog, StaticSkyvernManifestResolver, loadSkyvernManifestResolver), the manifest_ ref prefix regex, and the FABRIC_SKYVERN_MANIFESTS_FILE env var name in the error message. The validation/resolution mechanism itself is generic.",
+  "depends_on_specific": "Imports @browser-fabric/contracts (FabricError) for error type; the file itself is tied to the Skyvern adapter, so it only makes sense alongside that integration."
+ },
+ {
+  "f": "apps/skyvern-adapter/src/server.ts",
+  "lines": 44,
+  "kind": "mixed",
+  "purpose": "Entry point that wires a Postgres scheduler, MinIO artifact store, Skyvern HTTP client, and manifest resolver into a SkyvernAdapter and runs a polling loop until shutdown.",
+  "specific_to": [
+   "Skyvern integration"
+  ],
+  "specific_parts": "The Skyvern-specific parts are the FABRIC_SKYVERN_URL, FABRIC_SKYVERN_API_KEY, and FABRIC_SKYVERN_MANIFESTS_FILE env vars, the SkyvernAdapter/HttpSkyvernClient/loadSkyvernManifestResolver wiring, and the FABRIC_SKYVERN_POLL_MS polling loop. The Postgres scheduler, secret loading, artifact collector, and shutdown handling are generic.",
+  "depends_on_specific": "Imports SkyvernAdapter, HttpSkyvernClient, and loadSkyvernManifestResolver from the local Skyvern adapter modules; the rest (ArtifactCollector, createPostgresScheduler, createProductionObjectStore) come from the generic control-plane package."
+ },
+ {
+  "f": "apps/worker-manager/Dockerfile",
+  "lines": 14,
+  "kind": "generic",
+  "purpose": "Builds a container image for the worker-manager service: a Bun base image with docker-cli installed, copies the monorepo, installs deps, and runs the manager server entrypoint.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/worker-manager/package.json",
+  "lines": 12,
+  "kind": "generic",
+  "purpose": "Package manifest for the worker-manager workspace package, declaring its ESM entry point and internal workspace dependencies on contracts, control-plane, policy, and worker-runtime.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none"
+ },
+ {
+  "f": "apps/worker-manager/src/captcha-solver-factory.ts",
+  "lines": 54,
+  "kind": "generic",
+  "purpose": "Builds a per-recipe captcha token solver selector from optional provider credentials read from secret files, routing provider HTTP calls through a configurable proxy URL.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none"
+ },
+ {
+  "f": "apps/worker-manager/src/controller.ts",
+  "lines": 305,
+  "kind": "generic",
+  "purpose": "Controller loop for managed browser/media worker containers: polls the scheduler for assignments, claims and starts them via an executor, heartbeats leases, reaps dead processes, and recovers untracked leases/media tasks after a manager restart.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/worker-manager/src/docker-container-executor.ts",
+  "lines": 771,
+  "kind": "mixed",
+  "purpose": "Trusted controller-side executor that launches, readiness-checks, and tears down bounded Chromium browser containers (and profile-volume helpers) via the Docker CLI for a browser-lease platform.",
+  "specific_to": [
+   "Dokploy deployment",
+   "Caddy/CDP gateway routing"
+  ],
+  "specific_parts": "chromiumSeccompProfile constant (/etc/dokploy/browser-fabric-seccomp/chromium-userns.json); localFabricImage pattern (browser-fabric-*:local) and the allowLocalBuildImages option comment referencing Dokploy-built local images; comments referencing Dokploy and Caddy; default network name \"browser-fabric-workers\" and \"fabric-workers\"/\"fabric-egress\" network names are deployment-chosen defaults",
+  "depends_on_specific": "Imports generic contracts/policy/worker-runtime packages; it depends on specific deployment only through the Dokploy seccomp path and Dokploy local-image conventions, which are passed in as options or constants. Removing or parameterizing those constants makes the file generic."
+ },
+ {
+  "f": "apps/worker-manager/src/index.ts",
+  "lines": 94,
+  "kind": "generic",
+  "purpose": "Defines the worker manager that validates and claims a browser assignment, compiles it into a browser process spec (container, egress manifest, security constraints), and dispatches start to browser or media executors.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/worker-manager/src/leased-browser-provisioner.ts",
+  "lines": 195,
+  "kind": "mixed",
+  "purpose": "Provisions, tracks, stops, and reconciles external managed Chromium browser processes for native worker leases, including startup dedup, CDP endpoint resolution, and orphan recovery after a manager restart.",
+  "specific_to": [
+   "TikTok automation",
+   "Turnstile guardian",
+   "Python application worker"
+  ],
+  "specific_parts": "Default allowedRuntimeFamilies value \"playwright-tiktok\" in the constructor; comments referring to the Turnstile guardian, the Python application worker, and the private-overlay WebSocket endpoint; the failLease reason strings that mention \"Turnstile guardian\". The class, start/stop/stopAll/reconcile/failUntrackedLeases logic is generic.",
+  "depends_on_specific": "Imports only generic Browser Fabric packages (contracts, control-plane, worker-runtime, and the local index/protocol modules). The only specific dependency is the \"playwright-tiktok\" default runtime family and the Turnstile wording; removing or renaming those leaves the code self-contained."
+ },
+ {
+  "f": "apps/worker-manager/src/media-playback.ts",
+  "lines": 57,
+  "kind": "generic",
+  "purpose": "Manager-side boundary that authorizes a media-playback job's worker/attempt, resolves immutable playback routing metadata, requests an application-supplied source handoff from the scheduler, and marks the playback ready.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/worker-manager/src/media-result.ts",
+  "lines": 510,
+  "kind": "generic",
+  "purpose": "Implements the manager-side media result handoff: signs and verifies short-lived capability and receipt tokens, validates bounded uploads and Content-Range metadata, stores the bytes as an immutable artifact, and re-verifies the receipt before a media job completes.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none; it depends only on @browser-fabric/contracts and @browser-fabric/control-plane generic types, with no private hosts, workloads, or deployment names"
+ },
+ {
+  "f": "apps/worker-manager/src/protocol.ts",
+  "lines": 112,
+  "kind": "generic",
+  "purpose": "Validates and normalizes worker registration payloads (capabilities, resource limits, endpoints, RSA input key, enrollment token hash, Docker volume names) and builds a worker principal for the browser-lease control plane.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/worker-manager/src/provision-fabric.ts",
+  "lines": 357,
+  "kind": "generic",
+  "purpose": "Idempotent operator CLI that validates a provisioning manifest (projects, principals, workers, profiles, no raw secrets) and reconciles it against the scheduler to bootstrap a Browser Fabric instance.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "apps/worker-manager/src/server.ts",
+  "lines": 300,
+  "kind": "mixed",
+  "purpose": "Bun HTTP server for the worker-manager that authenticates workers via mTLS and enrollment tokens, exposes lease/job/input routes, and wires up the Docker executors, controller, and listeners at startup.",
+  "specific_to": [
+   "Dokploy deployment",
+   "respond5 server",
+   "TikTok automation",
+   "private media workloads"
+  ],
+  "specific_parts": "Production startup block: the seccomp profile path \"/etc/dokploy/browser-fabric-seccomp/chromium-userns.json\" and the comment about Dokploy building images on respond5; runtimeImageOverrides entry for \"playwright-tiktok\" with its TikTok comment; the \"skyvern\" image variable; captchaTokenSolverFor setup with DeathByCaptcha/Anti-Captcha secret files; the media-playback-source/ready/fail routes and MediaPlaybackControl wiring; the default network names \"browser-fabric-workers\"/\"browser-fabric-egress\" and fabric-worker-manager hostname defaults.",
+  "depends_on_specific": "Imports egressSidecarListeners and captcha-solver-factory; references the Dokploy seccomp path and the TikTok/Skyvern/media image env vars; the media-playback routes assume the private media pipeline; hostnames like fabric-worker-manager and fabric-egress-sidecar assume the owner's compose layout."
+ },
+ {
+  "f": "deploy/dokploy/bootstrap-compose-secrets.sh",
+  "lines": 273,
+  "kind": "specific",
+  "purpose": "Bootstraps the root-owned file-backed secret bundle and mTLS PKI for the owner's Dokploy-hosted Browser Fabric Compose topology, migrating the manifest from the prior Fabric host.",
+  "specific_to": [
+   "Dokploy deployment",
+   "Browser Fabric Compose topology on the Fabric host",
+   "Open WebUI (OWUI) provisioning",
+   "TikTok automation",
+   "Kinoger",
+   "eSIM automation",
+   "Skyvern integration",
+   "phishing support principal",
+   "myrodex",
+   "holistische",
+   "pfp_changer"
+  ],
+  "specific_parts": "Hardcoded /etc/dokploy paths; the preserved provision-manifest from the prior Fabric directory; the owui-provisioning.jq filter; application principal list (fabric_admin, phishing_support, myrodex, owui, holistische, kinoger, pfp_changer, esim_automation); worker identities (worker_playwright_tiktok, worker_skyvern, worker_media_relay, worker_patchright, worker_rebrowser_puppeteer); Skyvern DB/API key/manifest generation; the esim and tiktok proxy credential placeholders; the solver credential placeholders (deathbycaptcha, anticaptcha); the profile_owui/project_owui manifest validation.",
+  "depends_on_specific": "Hard-depends on /etc/dokploy paths, the prior Fabric host's provision-manifest.json, owui-provisioning.jq, install-chromium-seccomp-profile.sh, and the owner's named workers and principals. The generic parts (CA/leaf issuance, random secret writing, atomic directory swap) would only run correctly inside this owner-specific layout."
+ },
+ {
+  "f": "deploy/dokploy/browser-fabric.compose.yml",
+  "lines": 1000,
+  "kind": "specific",
+  "purpose": "Dokploy-managed Docker Compose topology for the owner's production Browser Fabric deployment on respond5, wiring all services, networks, volumes and secrets together with owner-specific workloads.",
+  "specific_to": [
+   "Dokploy deployment",
+   "respond5 server",
+   "Phishing Support",
+   "Open WebUI (OWUI)",
+   "Skyvern",
+   "TikTok automation",
+   "Kinoger",
+   "eSIM automation",
+   "Tailscale exit",
+   "Tor egress for phishing",
+   "Cloudflare Tunnel"
+  ],
+  "specific_parts": "Entire file: hardcoded respond5 hostnames (respond5-capture-exit), /etc/dokploy seccomp path, external OWUI/phishing overlay networks, profile_* volumes (phishing_reporting, kinoger, tiktok, pfp_account, owui), secrets for kinoger/myrodex/holistische/pfp_changer/esim_automation/tiktok/phishing support, tiktok/esim/tor/tailscale mac-exit services, Skyvern allowed hosts, and the aigateway-openwebuiadapter hostname.",
+  "depends_on_specific": "Depends on the owner's respond5/Dokploy host paths, external Docker networks for OWUI and Phishing Support, Skyvern, Tailscale mac exit, and the per-workload secrets and profile volumes; the generic hardening pattern and service layout are reusable only after stripping these."
+ },
+ {
+  "f": "deploy/dokploy/caddy-entrypoint.sh",
+  "lines": 38,
+  "kind": "mixed",
+  "purpose": "Entrypoint for a Caddy edge container that turns every mounted Docker secret named fabric_api_password_<name> into a bcrypt-hashed Basic-auth account (principal_<name>) and then execs Caddy.",
+  "specific_to": [
+   "Dokploy deployment"
+  ],
+  "specific_parts": "The path deploy/dokploy/ and the secret/principal naming convention (fabric_api_password_, principal_) are tied to the owner's Dokploy-based deployment; the generic part is the bcrypt hashing and secret-to-account mechanism for Caddy basic_auth.",
+  "depends_on_specific": "Expects Docker secrets mounted at /run/secrets/fabric_api_password_* and a Caddyfile at /etc/caddy/Caddyfile that references FABRIC_EDGE_BASIC_AUTH_ACCOUNTS; the naming scheme matches the private provisioning manifest."
+ },
+ {
+  "f": "deploy/dokploy/caddy.Dockerfile",
+  "lines": 12,
+  "kind": "mixed",
+  "purpose": "Builds a hardened Caddy edge image that strips the cap_net_bind_service file capability so Caddy can run on unprivileged port 8080 under no-new-privileges, then installs a custom entrypoint.",
+  "specific_to": [
+   "Dokploy deployment"
+  ],
+  "specific_parts": "The deploy/dokploy/ path, the COPY of caddy-entrypoint.sh as fabric-caddy-entrypoint, and the comment referencing the Fabric edge. The setcap/libcap technique and the base image pin are generic.",
+  "depends_on_specific": "Depends on deploy/dokploy/caddy-entrypoint.sh (the Dokploy-specific entrypoint script) and the Compose service's runtime hardening settings in the Dokploy setup."
+ },
+ {
+  "f": "deploy/dokploy/chromium-launch.sh",
+  "lines": 224,
+  "kind": "generic",
+  "purpose": "Starts one managed Chromium lease in a container by validating profile and loopback DevTools arguments, recovering Chromium profile singleton files, launching a private CDP bridge, and running Xvfb (interactive) or headless Chromium with cleanup on exit.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "Only the Fabric-internal peer service name fabric-cdp-gateway and the in-repo path apps/cdp-private-bridge/src/server.ts; no owner server, domain, Dokploy setting, or private workload is referenced. The deploy/dokploy directory location is packaging, not a runtime dependency."
+ },
+ {
+  "f": "deploy/dokploy/chromium-userns-seccomp.json",
+  "lines": 847,
+  "kind": "mixed",
+  "purpose": "A seccomp profile JSON that whitelists syscalls so Chromium's user-namespace sandbox can run inside a managed browser container, with an allowance for clone/unshare/setns/chroot.",
+  "specific_to": [
+   "Browser Fabric",
+   "Dokploy deployment"
+  ],
+  "specific_parts": "The file lives under deploy/dokploy/ and its first clone/unshare rule comment explicitly scopes the userns allowance to \"Fabric-managed browser containers\"; the profile is tuned for the owner's Dokploy deployment of those containers.",
+  "depends_on_specific": "Only the path and the comment reference the owner's Dokploy deployment and Fabric-managed containers; the seccomp rules themselves are the standard Docker default-profile style and would work for any Chromium-in-container user."
+ },
+ {
+  "f": "deploy/dokploy/egress-sidecar.Dockerfile",
+  "lines": 17,
+  "kind": "mixed",
+  "purpose": "Builds a container image for the egress sidecar service (bun-based, non-root user, PAC server on port 8080) that is deployed by digest via an environment variable.",
+  "specific_to": [
+   "Dokploy deployment"
+  ],
+  "specific_parts": "The path deploy/dokploy/, the comment referencing FABRIC_EGRESS_IMAGE deployment by digest, and the hostname default FABRIC_EGRESS_PAC_HOST=fabric-egress-sidecar which is tied to the owner's Dokploy service naming. The generic parts are the Bun base image, non-root user setup, and CMD entrypoint.",
+  "depends_on_specific": "Dokploy deployment layout (deploy/dokploy/ path, FABRIC_EGRESS_IMAGE digest pinning convention, and the fabric-egress-sidecar hostname assumed by the owner's Dokploy stack). The Dockerfile itself builds without them, but its defaults and deployment comments assume that setup."
+ },
+ {
+  "f": "deploy/dokploy/egress-sidecar.json",
+  "lines": 35,
+  "kind": "specific",
+  "purpose": "Declares the egress sidecar listener and policy config mapping ports to direct, proxy, Tor, and residential-exit routes for the owner's Dokploy deployment.",
+  "specific_to": [
+   "Dokploy deployment",
+   "Kinoger",
+   "eSIM automation",
+   "TikTok automation",
+   "Tor egress for phishing",
+   "residential Tailscale exit"
+  ],
+  "specific_parts": "",
+  "depends_on_specific": "Listener and policy entries are named for private workloads and deployment: kinoger-direct/kinoger-ipv6 with fsst.online and incvideo1.online hostnames, esim-proxy with esim_proxy_credential secret, tiktok-fallback with tiktok_proxy_credentials, a fabric-mac-exit upstream (residential Mac exit), and the egress_kinoger-proxy-affinity, egress_tiktok-proxy-fallback and egress_esim-direct-assets policies. The generic listener modes (direct, proxy, socks5h upstreams, allowlists) are reusable, but this file as written is the owner's private configuration."
+ },
+ {
+  "f": "deploy/dokploy/ensure-application-passwords.sh",
+  "lines": 34,
+  "kind": "mixed",
+  "purpose": "Idempotently generates missing per-principal Browser Fabric API password files (32-byte hex via openssl) into a root-owned Dokploy secrets directory, skipping existing non-empty files so no existing Compose secret is rotated.",
+  "specific_to": [
+   "Dokploy deployment",
+   "Open WebUI (OWUI)",
+   "Kinoger",
+   "eSIM automation",
+   "phishing capture",
+   "respond5 server"
+  ],
+  "specific_parts": "The hardcoded path /etc/dokploy/browser-fabric-secrets, the Dokploy-specific comment about Compose upgrades, and the principal list (fabric_admin, phishing_support, myrodex, owui, holistische, kinoger, pfp_changer, esim_automation, agent) which names private workloads.",
+  "depends_on_specific": "Hardcoded Dokploy secrets directory path and the private principal list (owui, kinoger, esim_automation, phishing_support, myrodex, holistische, pfp_changer) that ties the script to the owner's deployed workloads; the generic core (openssl-based generation, skip-if-exists, root ownership checks) would work for any Browser Fabric operator if the path and principal list were parameterized."
+ },
+ {
+  "f": "deploy/dokploy/ensure-owui-provisioning.sh",
+  "lines": 42,
+  "kind": "specific",
+  "purpose": "Root-only deploy hook that rewrites the owner's OWUI provisioning manifests under /etc/dokploy via a jq filter and then runs the Chromium seccomp installer before a Compose rollout.",
+  "specific_to": [
+   "Dokploy deployment",
+   "Open WebUI (OWUI) provisioning",
+   "respond5 server"
+  ],
+  "specific_parts": "Hardcoded /etc/dokploy/browser-fabric-secrets and /etc/dokploy/browser-fabric-pki paths, the OWUI-specific filter owui-provisioning.jq, and the fabric_provision_manifest and provision-manifest.json files all tie it to the owner's Dokploy host and OWUI setup.",
+  "depends_on_specific": "Hardcoded Dokploy paths (/etc/dokploy/browser-fabric-secrets, /etc/dokploy/browser-fabric-pki), owui-provisioning.jq filter, and sibling install-chromium-seccomp-profile.sh; it only runs in the owner's Dokploy-managed deployment."
+ },
+ {
+  "f": "deploy/dokploy/fabric-edge.Caddyfile",
+  "lines": 93,
+  "kind": "mixed",
+  "purpose": "Caddy edge config that terminates Basic auth per principal and reverse-proxies health, media-playback, CDP, and API paths to origin services over mTLS.",
+  "specific_to": [
+   "Dokploy deployment"
+  ],
+  "specific_parts": "The deploy/dokploy location, the Cloudflare TLS termination comment, the secret paths under /run/secrets (fabric_origin_server_ca, fabric_edge_origin_client_cert/key), the caddy-entrypoint.sh generation step, and the Fabric-specific hostnames (fabric-api, fabric-cdp-gateway, fabric-media-playback-gateway) and ports; the error message text references the owner's principal naming (principal_agent).",
+  "depends_on_specific": "Depends on the owner's Dokploy-managed secrets layout, the caddy-entrypoint.sh script that generates bcrypt accounts from Docker secrets, and the Fabric origin services (API, CDP gateway, media-playback gateway) that run in the owner's deployment. The routing and auth mechanism itself is reusable, but the file is wired to this deployment's topology and naming."
+ },
+ {
+  "f": "deploy/dokploy/install-chromium-seccomp-profile.sh",
+  "lines": 38,
+  "kind": "mixed",
+  "purpose": "Installs a reviewed Chromium user-namespace seccomp profile to a fixed host path after verifying its checksum and policy shape, so Docker can apply it to browser containers.",
+  "specific_to": [
+   "Dokploy deployment"
+  ],
+  "specific_parts": "The target path /etc/dokploy/browser-fabric-seccomp, the target filename chromium-userns.json, the hardcoded expected_sha256 of the owner's reviewed profile, and the comment/syscall-name checks tied to Fabric-managed containers; the Dokploy path naming is deployment-specific.",
+  "depends_on_specific": "Hardcodes the Dokploy host path /etc/dokploy/browser-fabric-seccomp and a pinned SHA-256 of the owner's reviewed chromium-userns-seccomp.json; the sibling profile file it reads is the owner's private policy artifact."
+ },
+ {
+  "f": "deploy/dokploy/minio-init.sh",
+  "lines": 13,
+  "kind": "mixed",
+  "purpose": "Init script that waits for a MinIO service, sets an alias with secrets, and creates private buckets with a 30-day lifecycle rule.",
+  "specific_to": [
+   "Dokploy deployment",
+   "Skyvern integration"
+  ],
+  "specific_parts": "The hostname fabric-minio, the /run/secrets/fabric_minio_* secret paths, and the bucket list including skyvern-artifacts, skyvern-screenshots, skyvern-browser-sessions, skyvern-uploads (these are tied to the owner's Dokploy stack and the Skyvern service).",
+  "depends_on_specific": "Hardcoded fabric-minio service host and secret file names from the owner's Dokploy compose setup; the bucket list hardcodes the private Skyvern service's S3 namespaces. The generic MinIO wait-and-create-bucket pattern itself has no private dependency."
+ },
+ {
+  "f": "deploy/dokploy/owui-provisioning.jq",
+  "lines": 64,
+  "kind": "mixed",
+  "purpose": "A jq filter that normalizes a Fabric provisioning manifest by adding a reviewed OWUI managed-browser profile, validating the worker/profile pairing, and migrating the managed worker's CDP relay endpoint from raw port 9222 to the bridge port 9223.",
+  "specific_to": [
+   "Open WebUI (OWUI)",
+   "Dokploy deployment",
+   "TikTok scraping",
+   "Skyvern integration"
+  ],
+  "specific_parts": "The owui_profile and equivalent_owui_profile definitions, all \"profile_owui\"/\"project_owui\"/\"owui\" identifiers, the recipe_owui-browser-controller@1 recipe check, the worker list (worker_skyvern, worker_playwright_tiktok, worker_media_relay, worker_patchright, worker_rebrowser_puppeteer), and the deploy/dokploy path. The generic part is the cdp_bridge_endpoint migration (raw 9222 to bridge 9223) and the pattern of failing on unexpected existing entries.",
+  "depends_on_specific": "The file hard-codes the owner's OWUI profile, project, worker IDs, and recipe, and only runs against the owner's Dokploy-provisioned Fabric manifest; it is a no-op or error on any other deployment."
+ },
+ {
+  "f": "deploy/dokploy/provision-manifest.example.json",
+  "lines": 59,
+  "kind": "specific",
+  "purpose": "Example provisioning manifest seeding a Dokploy-based deployment with a bootstrap admin, a project, a worker, and a profile volume.",
+  "specific_to": [
+   "Dokploy deployment",
+   "phishing capture"
+  ],
+  "specific_parts": "project \"Phishing Support\" (project_phishing_support), worker_rebrowser_puppeteer, recipes recipe_rebrowser-phishing@1 and recipe_phishing-reporting@1, profile_phishing_reporting volume and profile family phishing-reporting, internal worker endpoint",
+  "depends_on_specific": "Entirely built around the owner's phishing-reporting workload and deployment-specific identifiers; the schema is generic but every value here is tied to that private setup."
+ },
+ {
+  "f": "deploy/dokploy/skyvern/skyvern-aws-config",
+  "lines": 4,
+  "kind": "specific",
+  "purpose": "Provides an AWS CLI/boto config file (region us-east-1, path-style S3 addressing) used so the Skyvern service in the owner's Dokploy deployment can talk to S3.",
+  "specific_to": [
+   "Dokploy deployment",
+   "Skyvern integration"
+  ],
+  "specific_parts": "",
+  "depends_on_specific": "Lives under deploy/dokploy/skyvern/, so it is written for the owner's Skyvern service on Dokploy; the settings themselves are generic AWS S3 config."
+ },
+ {
+  "f": "deploy/dokploy/skyvern/skyvern-bootstrap.py",
+  "lines": 138,
+  "kind": "specific",
+  "purpose": "Seeds a dedicated Skyvern organization and its API token into Skyvern's database at startup, so the Fabric adapter's pre-provisioned key is accepted by the Skyvern instance deployed for Fabric.",
+  "specific_to": [
+   "Skyvern integration",
+   "Dokploy deployment"
+  ],
+  "specific_parts": "",
+  "depends_on_specific": "It lives under deploy/dokploy/skyvern and hardcodes the Browser Fabric org name and the browser-fabric.internal domain. It exists only to wire this owner's Skyvern deployment to the Fabric adapter, so it is tied to that private Skyvern integration and deployment."
+ },
+ {
+  "f": "deploy/dokploy/skyvern/skyvern-entrypoint.sh",
+  "lines": 145,
+  "kind": "specific",
+  "purpose": "Entrypoint for the Skyvern container inside the owner's Dokploy-deployed Browser Fabric stack; it maps Docker secret files to Skyvern settings, pins internal hosts (fabric-minio, fabric-skyvern), S3 bucket names, an AI gateway, and runs compatibility hooks against the pinned upstream image.",
+  "specific_to": [
+   "Dokploy deployment",
+   "Skyvern integration",
+   "Browser Fabric"
+  ],
+  "specific_parts": "Hardcoded internal service hosts (fabric-minio:9000, fabric-skyvern:8000), bucket names (skyvern-artifacts, etc.), the Fabric org name, the /run/secrets secret-file contract tied to the owner's Compose stack, SKYVERN_ALLOWED_HOSTS/AI gateway conventions, and the sitecustomize/validator hooks patched against the pinned upstream Skyvern image.",
+  "depends_on_specific": "Hard-depends on the owner's Dokploy Compose stack (fabric-minio, fabric-skyvern service names, secret file env vars), a pinned upstream Skyvern image with specific internal modules (sitecustomize hook, validate_fetch_url, task_v2_service), and the owner's AI gateway configuration."
+ },
+ {
+  "f": "deploy/dokploy/skyvern/skyvern-patch-entrypoint.py",
+  "lines": 23,
+  "kind": "specific",
+  "purpose": "Build-time patch that splices a Fabric JWT bootstrap call into the pinned Skyvern container entrypoint at an exact text anchor, failing the build if the upstream script changes.",
+  "specific_to": [
+   "Skyvern integration",
+   "Dokploy deployment"
+  ],
+  "specific_parts": "",
+  "depends_on_specific": "Patches /app/entrypoint-skyvern.sh of a pinned Skyvern image and calls /usr/local/bin/fabric-skyvern-bootstrap.py; lives under deploy/dokploy/skyvern, tied to the owner's Dokploy-hosted Skyvern deployment."
+ },
+ {
+  "f": "deploy/dokploy/skyvern/skyvern-service.Dockerfile",
+  "lines": 25,
+  "kind": "specific",
+  "purpose": "Builds a Fabric-customized image on top of the pinned upstream Skyvern image, copying in Fabric's entrypoint, bootstrap, patch, and AWS config files and wiring the entrypoint for the Skyvern service.",
+  "specific_to": [
+   "Skyvern integration",
+   "Dokploy deployment"
+  ],
+  "specific_parts": "",
+  "depends_on_specific": "Depends on the Skyvern upstream image pinned by digest and on Fabric-specific helper scripts under deploy/dokploy/skyvern/ (entrypoint, bootstrap, patch, sitecustomize, aws config) that seed a Fabric organization and token; the build is intended for the owner's Dokploy-hosted Skyvern service."
+ },
+ {
+  "f": "deploy/dokploy/skyvern/skyvern-sitecustomize.py",
+  "lines": 141,
+  "kind": "specific",
+  "purpose": "A sitecustomize shim that monkeypatches the pinned upstream Skyvern image at startup to bind S3 to a private MinIO endpoint, relax host validation, raise the task 2.0 iteration budget, and treat blob: pages as selectable tabs.",
+  "specific_to": [
+   "Dokploy deployment",
+   "Skyvern integration",
+   "Fabric MinIO endpoint",
+   "phishing capture"
+  ],
+  "specific_parts": "The entire file: FABRIC_SKYVERN_* env vars, the private MinIO S3 endpoint binding, the Fabric egress-proxy-driven unresolvable-host relaxation, and especially _select_blob_document_pages, whose docstring describes phishing loaders and the provider abuse forms workload.",
+  "depends_on_specific": "Requires the pinned upstream Skyvern image and its internal modules (skyvern.forge.sdk.api.aws, skyvern.utils.url_validators, skyvern.services.task_v2_service, skyvern.webeye.real_browser_state), plus the Fabric-specific FABRIC_SKYVERN_* environment configuration set by the Dokploy deployment."
+ },
+ {
+  "f": "deploy/dokploy/tor.Dockerfile",
+  "lines": 11,
+  "kind": "mixed",
+  "purpose": "Builds a minimal Alpine-based image that installs Tor, creates a non-root user, and runs tor with a bundled torrc; the build notes reference publishing to a FABRIC_TOR_IMAGE variable.",
+  "specific_to": [
+   "Dokploy deployment"
+  ],
+  "specific_parts": "The path deploy/dokploy/ and the comment about publishing as FABRIC_TOR_IMAGE tie it to the owner's Dokploy deployment setup. The generic parts are the Alpine tor install, user creation, and entrypoint.",
+  "depends_on_specific": "COPY deploy/dokploy/torrc depends on the owner's private torrc config file in the Dokploy deploy directory; the FABRIC_TOR_IMAGE variable name is specific to the owner's deployment."
+ },
+ {
+  "f": "deploy/dokploy/torrc",
+  "lines": 8,
+  "kind": "mixed",
+  "purpose": "Tor client configuration that exposes a SOCKS port for an egress container, with ClientOnly, no disk writes, and stderr logging.",
+  "specific_to": [
+   "Dokploy deployment",
+   "Tor egress for phishing"
+  ],
+  "specific_parts": "The path deploy/dokploy and the comment referencing the Fabric-owned client reachable only from fabric-egress reflect the owner's Dokploy deployment and the fabric-egress container name; the Tor client settings themselves are generic.",
+  "depends_on_specific": "Lives under deploy/dokploy and is wired to the fabric-egress service in the owner's Dokploy stack; the Tor SOCKS egress setup is tied to that deployment."
+ },
+ {
+  "f": "deploy/local-agent/README.md",
+  "lines": 46,
+  "kind": "mixed",
+  "purpose": "Operator runbook for starting the outbound-only local interactive Fabric worker on a Mac, including egress sidecar startup order and the env vars needed to run the local agent.",
+  "specific_to": [
+   "Browser Fabric local interactive worker on the owner's Mac",
+   "eSIM/OWUI egress policy endpoints",
+   "fabric.internal.example control plane"
+  ],
+  "specific_parts": "The placeholder control plane host fabric.internal.example, the references to the reviewed eSIM/OWUI policy endpoints, and the operator's local macOS paths (Google Chrome app path, ~/Library/Application Support/BrowserFabric/profiles) are owner-specific. The generic parts are the worker/agent architecture, the egress sidecar startup order, the env var contract, and the PAC-refusal-on-DIRECT behavior.",
+  "depends_on_specific": "References workers/local-interactive/config/worker.json and egress-config.example.json as templates, names the eSIM and OWUI egress policies, and points at the fabric.internal.example host. The commands themselves depend only on the repo's apps/egress-sidecar and apps/local-agent entrypoints."
+ },
+ {
+  "f": "deploy/local-agent/egress-config.example.json",
+  "lines": 26,
+  "kind": "mixed",
+  "purpose": "Example configuration for a local egress proxy agent that defines listeners (direct vs. upstream proxy) and routing policies that send static-asset requests direct while others go through a proxy.",
+  "specific_to": [
+   "eSIM automation"
+  ],
+  "specific_parts": "The policy ref \"egress_esim-direct-assets@1\", the listener id \"esim-proxy\", and the policy name/rules tied to eSIM traffic are specific to the owner's eSIM workload; the listener/policy schema, port layout, and upstreamSecretFile mechanism are generic.",
+  "depends_on_specific": "The file is an example config whose schema is generic, but its identifiers (esim-proxy, egress_esim-direct-assets@1) reference the private eSIM automation workload and would need renaming to be meaningful to other users."
+ },
+ {
+  "f": "deploy/minio/docker-compose.yml",
+  "lines": 10,
+  "kind": "generic",
+  "purpose": "Local development docker-compose file that runs a single MinIO S3-compatible object store bound to localhost with a named volume, using placeholder credentials.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "deploy/observability/Dockerfile",
+  "lines": 7,
+  "kind": "generic",
+  "purpose": "Builds a container image from the upstream OpenTelemetry Collector contrib image, copying in a collector config and setting the standard entrypoint and config flag.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "deploy/observability/dashboards.md",
+  "lines": 9,
+  "kind": "generic",
+  "purpose": "Lists the required dashboards and alert conditions (capacity, lease lifecycle, worker health, egress/challenges, artifacts) for monitoring a browser-lease platform.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "deploy/observability/otel-collector.yml",
+  "lines": 20,
+  "kind": "generic",
+  "purpose": "Standard OpenTelemetry Collector config that receives OTLP over gRPC/HTTP, redacts sensitive attributes (authorization, cookie, proxy.url, otp), batches, and exports traces to debug and metrics to Prometheus.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "deploy/postgres/001_initial.sql",
+  "lines": 329,
+  "kind": "generic",
+  "purpose": "Defines the PostgreSQL control-plane schema for the browser-lease platform (projects, principals, workers, recipes, profiles, leases, sessions, jobs, artifacts, events, audit), with constraints and an updated_at trigger, and explicitly omits secret-value columns.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "deploy/postgres/002_indexes_and_retention.sql",
+  "lines": 16,
+  "kind": "generic",
+  "purpose": "Adds dispatch/expiry indexes on Browser Fabric tables and defines a PL/pgSQL function that deletes expired artifact rows, with a comment that object storage lifecycle remains authoritative for bytes.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "deploy/postgres/003_hardening.sql",
+  "lines": 19,
+  "kind": "generic",
+  "purpose": "Idempotent Postgres migration that adds worker encryption key, enrollment hash, media capacity, queue sequencing, lease heartbeat, and capacity tables to the platform schema for rolling upgrades.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "deploy/postgres/004_retryable_lease_history.sql",
+  "lines": 19,
+  "kind": "generic",
+  "purpose": "A Postgres migration that replaces unconditional unique constraints on session/job leases with partial unique indexes so only one active lease per session or job is enforced while retaining lease history.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "deploy/postgres/005_companion_run_state.sql",
+  "lines": 16,
+  "kind": "mixed",
+  "purpose": "Adds a nullable, shape-checked companion_run_id column (opaque external run id) plus an index to fabric_jobs so Fabric-owned companions can resume after adapter restart.",
+  "specific_to": [
+   "Skyvern"
+  ],
+  "specific_parts": "The comment's reference to Skyvern as the current companion, and the identifier names containing \"companion\" that map to the Skyvern integration; the generic mechanism is the opaque run-id column, its regex check, and its partial index.",
+  "depends_on_specific": "Only the comment text names Skyvern; the SQL itself does not reference any private infrastructure, but the column exists to support the Skyvern companion integration."
+ },
+ {
+  "f": "deploy/postgres/006_media_manifest_artifacts.sql",
+  "lines": 35,
+  "kind": "mixed",
+  "purpose": "Migration that replaces the fabric_artifacts kind CHECK constraint (including the legacy anonymous one) so a new 'media_manifest' artifact kind can be stored.",
+  "specific_to": [
+   "Kinoger"
+  ],
+  "specific_parts": "The 'media_manifest' kind value and the header comments referencing the Kinoger media relay as the reason for the change.",
+  "depends_on_specific": "Only the Kinoger media relay workload needs the new media_manifest kind; the constraint-replacement mechanism itself is generic schema migration logic."
+ },
+ {
+  "f": "deploy/postgres/007_media_artifact_expiry.sql",
+  "lines": 9,
+  "kind": "generic",
+  "purpose": "Adds a nullable media_artifact_expires_at column and partial index to the fabric_jobs table so media relay retries can replay the same S3 object metadata.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "deploy/postgres/008_media_attempt_binding.sql",
+  "lines": 16,
+  "kind": "generic",
+  "purpose": "Adds a nullable media_attempt_id column, shape check, and partial index to fabric_jobs so media result capabilities are bound to the current attempt and stale results from requeued jobs are rejected.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "deploy/postgres/009_project_scoped_media_manifests.sql",
+  "lines": 37,
+  "kind": "generic",
+  "purpose": "Migration that relaxes the fabric_artifacts owner CHECK constraint so a profile-less media_manifest artifact can exist without a session or job, dropping legacy owner constraints first.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "deploy/postgres/010_media_playback_sessions.sql",
+  "lines": 78,
+  "kind": "generic",
+  "purpose": "Schema migration adding media playback session columns, a media_playback_source field type, and assignment/shape constraints to the Browser Fabric Postgres schema.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "deploy/postgres/011_session_external_connection_limits.sql",
+  "lines": 42,
+  "kind": "generic",
+  "purpose": "Postgres migration that adds a per-session max_external_connections column (default 1, bounded 1–8) and a check constraint tying external_connection_count to it, dropping any prior matching check constraints first.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "deploy/postgres/012_browser_lease_capacity.sql",
+  "lines": 29,
+  "kind": "generic",
+  "purpose": "Idempotent Postgres migration that drops any existing check constraint on fabric_capacity.active_browser_leases and re-adds a named check bounding it to 0..8 (MAX_ACTIVE_BROWSER_LEASES).",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "deploy/postgres/README.md",
+  "lines": 6,
+  "kind": "generic",
+  "purpose": "Short README describing the PostgreSQL schema for the browser lease platform: migration order, the no-secrets-in-DB rule, and the scheduler locking strategy with a partial unique index guard.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none"
+ },
+ {
+  "f": "deploy/postgres/docker-compose.yml",
+  "lines": 11,
+  "kind": "generic",
+  "purpose": "Defines an optional local-only Postgres 16 docker-compose fixture for the browser_fabric database, with schema init scripts mounted and a localhost-bound port.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "docs/README.md",
+  "lines": 132,
+  "kind": "mixed",
+  "purpose": "Top-level documentation for the Browser Fabric platform describing its components, CDP/Turnstile/CAPTCHA behavior, capacity limits, principal auth, local development, and security boundary.",
+  "specific_to": [
+   "Dokploy deployment",
+   "Kinoger",
+   "TikTok scraping"
+  ],
+  "specific_parts": "References to deploy/dokploy/ensure-application-passwords.sh and the Dokploy-based Compose secret workflow; the Kinoger flow mentioned as the origin of the Turnstile gesture; the TikTok client mentioned as a manager-owned Chromium consumer; the Skyvern adapter and Skyvern transport; the principal naming convention (principal_<name>) and fabric_api_password_<name> secret names tied to the owner's application set; the dbcapi.me/anti-captcha.com egress allowlist and provider secrets setup.",
+  "depends_on_specific": "The doc's generic platform description is self-contained, but the Turnstile section cites Kinoger, the TikTok client and Skyvern as consumers, and the principal/secret setup and CAPTCHA provider egress describe the owner's specific deployment scripts and Dokploy/Compose layout."
+ },
+ {
+  "f": "docs/adr/0001-managed-cdp-and-typed-recipes.md",
+  "lines": 13,
+  "kind": "mixed",
+  "purpose": "ADR recording the architectural decision to expose a managed browser-level CDP WebSocket plus typed, versioned recipe jobs, with consequences for client compatibility and worker responsibilities.",
+  "specific_to": [
+   "Skyvern",
+   "TikTokApi"
+  ],
+  "specific_parts": "The Consequences section names Skyvern (cdp-connect) and TikTokApi as specific integrations/private workloads. The core decision (managed CDP plus typed recipes, workers choose executable/flags/placement) is generic.",
+  "depends_on_specific": "Only the two bullet references to Skyvern cdp-connect and TikTokApi's private CDP endpoint depend on private workloads; the rest of the ADR stands alone and could be kept with those lines removed or generalized."
+ },
+ {
+  "f": "docs/adr/0002-profile-affinity-and-clones.md",
+  "lines": 3,
+  "kind": "generic",
+  "purpose": "Architecture decision record describing how durable browser profiles are pinned to workers, how exclusive writer leases and disposable read-only clones work, and the explicit relocation procedure.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "docs/agents.md",
+  "lines": 113,
+  "kind": "mixed",
+  "purpose": "User-facing guide for the fabric CLI: starting local or remote CDP browsers, driving them via Playwright/Puppeteer/MCP, live view takeover, lifecycle limits, and security notes.",
+  "specific_to": [
+   "respond5 server",
+   "Dokploy deployment",
+   "samuelscheit.com domain",
+   "OWUI"
+  ],
+  "specific_parts": "Hardcoded remote URL https://browser.samuelscheit.com; the `ssh respond5 cat /etc/dokploy/browser-fabric-secrets/fabric_api_password_agent` setup step; the \"respond5 runs at most three interactive browsers (shared with OWUI)\" capacity note; the `principal_agent` principal ID and `profile_agent` persistent profile naming; the remote-browser description referencing respond5.",
+  "depends_on_specific": "The remote-mode examples and setup assume the owner's respond5 host, Dokploy-managed secrets, the browser.samuelscheit.com domain, and the OWUI capacity sharing; the local-browser, MCP, live-view, lifecycle, and security sections are generic and need no changes beyond parameterizing the remote URL and host."
+ },
+ {
+  "f": "docs/architecture.md",
+  "lines": 150,
+  "kind": "mixed",
+  "purpose": "Architecture document describing the Browser Fabric control plane, allocation transaction, CDP relay, Turnstile guardian, durable/ephemeral data handling, immutable media relay, and persistent media playback design.",
+  "specific_to": [
+   "Kinoger",
+   "Jellyfin",
+   "Skyvern",
+   "Cloudflare Tunnel"
+  ],
+  "specific_parts": "Section \"Persistent signed media playback\" (Kinoger resolver, Kinoger/Jellyfin playback, FSST/IncVideo direct exception, Kinoger egress-affinity selector); \"Profile-update Skyvern jobs\" paragraph and fabric-skyvern/skyvern-adapter/skyvern DB in the diagram; the Cloudflare Tunnel + Basic credentials ingress in the diagram; the owner-specific hostname suffix examples and fabric-api/fabric-control service naming.",
+  "depends_on_specific": "The generic architecture (allocation transaction, CDP relay, Turnstile guardian, PostgreSQL/MinIO data handling, media relay mechanism) is independent of private workloads, but the document embeds references to the Kinoger, Jellyfin, FSST/IncVideo and Skyvern integrations and their deployment-specific wiring, so those sections would need removal or generalization before open sourcing."
+ },
+ {
+  "f": "docs/migration/application-adapters.md",
+  "lines": 116,
+  "kind": "specific",
+  "purpose": "Internal migration record documenting how each of the owner's private applications (phishing, holistische, myrodex, OWUI, eSIM, Kinoger, pfp-changer) was cut over to the Browser Fabric, with rollout rules and host/env configuration.",
+  "specific_to": [
+   "phishing capture",
+   "holistische",
+   "myrodex TikTok automation",
+   "Open WebUI (OWUI)",
+   "eSIM automation",
+   "Kinoger",
+   "pfp-changer",
+   "Skyvern integration"
+  ],
+  "specific_parts": "",
+  "depends_on_specific": "The whole document is a per-workload migration inventory with private repo paths (e.g. /Users/user/Developer/...), private profile refs, staging approval gates, and named private hostnames and allowlists for those applications."
+ },
+ {
+  "f": "docs/migration/cutover-runbook.md",
+  "lines": 12,
+  "kind": "specific",
+  "purpose": "Step-by-step operational runbook for cutting over from the owner's legacy multi-application browser setup to the private Browser Fabric deployment, including freezing intake, draining, snapshotting, Dokploy deployment, import, validation, and legacy teardown.",
+  "specific_to": [
+   "Browser Fabric private deployment",
+   "Dokploy deployment",
+   "legacy Browserless/Chromium Compose stacks",
+   "Skyvern stacks",
+   "seven owner applications"
+  ],
+  "specific_parts": "the entire document: it references the owner's seven private applications, the Dokploy-hosted Fabric Compose service, the legacy Browserless/Skyvern/project launcher stacks being removed, and the migration from his old setup",
+  "depends_on_specific": "Refers to the owner's seven applications, Dokploy, the private Fabric Compose service, and legacy stacks being torn down; none of the steps would apply to a different user without that same migration."
+ },
+ {
+  "f": "docs/migration/inventory-template.md",
+  "lines": 58,
+  "kind": "specific",
+  "purpose": "A migration inventory template and observed-state snapshot tracking the owner's live respond5 workloads (Phishing Support, holistische, myrodex, pfp-changer, OWUI, eSIM, Kinoger) for cutover to Browser Fabric.",
+  "specific_to": [
+   "respond5 server",
+   "Phishing Support",
+   "holistische",
+   "myrodex",
+   "pfp-changer",
+   "OWUI",
+   "eSIM automation",
+   "Kinoger"
+  ],
+  "specific_parts": "",
+  "depends_on_specific": "Entire document is a table of the owner's named private workloads plus a live snapshot of the respond5 Swarm host (image IDs, service names, volumes, ports); the generic column headers are the only portable part."
+ },
+ {
+  "f": "docs/migration/respond5-inventory.md",
+  "lines": 472,
+  "kind": "specific",
+  "purpose": "Read-only metadata snapshot of the owner's local workload repos and the live respond5 server (host uptime, Docker swarm, services, containers, networks, volumes, images) taken to plan migration off the old setup.",
+  "specific_to": [
+   "respond5 server",
+   "Dokploy deployment",
+   "phishing capture",
+   "myrodex",
+   "holistische",
+   "OWUI",
+   "Kinoger",
+   "eSIM automation",
+   "TikTok automation"
+  ],
+  "specific_parts": "",
+  "depends_on_specific": "Entire file is a snapshot of the owner's named repos (phishing_reporter, myrodex, Kinoger, OWUI, eSIM) and the respond5 host's containers, volumes, images, and IPs; it has no generic content."
+ },
+ {
+  "f": "docs/runbooks/operations.md",
+  "lines": 30,
+  "kind": "generic",
+  "purpose": "Operations runbook describing capacity limits, worker failure handling, secret incident response, input broker outage procedure, and artifact retention policy for the browser-lease platform.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "package.json",
+  "lines": 42,
+  "kind": "mixed",
+  "purpose": "Root workspace manifest declaring the monorepo layout, dev/test/typecheck/check scripts, and shared dependencies for the browser-lease platform.",
+  "specific_to": [],
+  "specific_parts": "The \"migration:inventory\" script (references the owner's migration from his old setup) and the \"provision\" script (apps/worker-manager/src/provision-fabric.ts, likely tied to his own deployment). The \"validate:deployment\" and \"validate:docker\" entries are generic in form but check deployment specifics; the \"generate:assignment-keys\" and \"generate:worker-input-key\" scripts are generic key-generation tooling.",
+  "depends_on_specific": "The scripts migration-inventory.ts and provision-fabric.ts (and validate-deployment.ts, if it checks the owner's Dokploy/server setup) would need to be reviewed to confirm whether they reference private infrastructure; the package.json itself does not import them."
+ },
+ {
+  "f": "packages/client-python/browser_fabric_client/__init__.py",
+  "lines": 29,
+  "kind": "mixed",
+  "purpose": "Package entry point that re-exports the generic Browser Fabric Python client classes and helpers together with workload adapter builders.",
+  "specific_to": [
+   "phishing page capture",
+   "TikTok automation"
+  ],
+  "specific_parts": "build_phishing_report_job and build_tiktok_insights_job exports, plus ARTIFACT_POLICY and WORKLOAD_DEFAULTS imported from adapters (they are defined around those private workloads).",
+  "depends_on_specific": "Imports from .adapters pull in the phishing report and TikTok insights job builders, so this file depends on private workload definitions; the .client imports are generic."
+ },
+ {
+  "f": "packages/client-python/browser_fabric_client/adapters.py",
+  "lines": 81,
+  "kind": "mixed",
+  "purpose": "Provides a Python client helper that builds validated workload job payloads for the Browser Fabric API, including a durable-secret rejection check, recipe/profile validation, and convenience builders for specific workloads.",
+  "specific_to": [
+   "TikTok automation",
+   "phishing page capture",
+   "Kinoger",
+   "Open WebUI (OWUI) provisioning",
+   "eSIM automation",
+   "Skyvern integration"
+  ],
+  "specific_parts": "WORKLOAD_DEFAULTS dict (workload names phishing-support, holistische, myrodex, pfp-changer, owui, esim-automation, kinoger with their recipe refs, runtimes, egress policies such as egress_tor-egress@1, egress_tiktok-proxy-fallback@1, egress_kinoger-proxy-affinity@1); the kinoger media-only recipe special-case in build_workload_job; build_tiktok_insights_job and build_phishing_report_job convenience functions",
+  "depends_on_specific": "The generic builder reads WORKLOAD_DEFAULTS, so it cannot run without the owner's workload catalog; the TikTok and phishing builders are wired directly to the myrodex and phishing-support entries."
+ },
+ {
+  "f": "packages/client-python/browser_fabric_client/client.py",
+  "lines": 600,
+  "kind": "generic",
+  "purpose": "Sync and async Python client for the Browser Fabric HTTP API covering browser sessions, jobs, artifacts, encrypted input requests, profiles, and polling/lease helpers.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none"
+ },
+ {
+  "f": "packages/client-python/pyproject.toml",
+  "lines": 9,
+  "kind": "generic",
+  "purpose": "Packaging metadata for the Python typed Browser Fabric client library, declaring its name, version, Python requirement, dependencies (httpx, cryptography), and package discovery.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/client-ts/package.json",
+  "lines": 7,
+  "kind": "generic",
+  "purpose": "Package manifest for the TypeScript client library of the browser-fabric platform, exporting its source entry and depending on the workspace contracts package.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/client-ts/src/adapters.ts",
+  "lines": 181,
+  "kind": "mixed",
+  "purpose": "Client-side adapter that builds validated browser session and job payloads from workload contracts, rejects durable secrets, and creates an authenticated Fabric client from environment variables.",
+  "specific_to": [
+   "Kinoger",
+   "TikTok automation",
+   "phishing page capture"
+  ],
+  "specific_parts": "In buildWorkloadJob, the mediaOnly check hardcodes recipe_kinoger-media@1 and recipe_kinoger-playback@1. The workloadOperations object contains phishingReport, newsFetch, tiktokInsights, profileUpdate, signup, and the kinogerResolve, kinogerMedia, and kinogerPlayback builders, which are tied to private workloads.",
+  "depends_on_specific": "Imports workloadContracts and getWorkloadContract from @browser-fabric/contracts, whose contract entries include the private workload names (kinoger, tiktok, phishing, news, profile, signup) used by the typed operation builders and the mediaOnly recipe check."
+ },
+ {
+  "f": "packages/client-ts/src/index.ts",
+  "lines": 447,
+  "kind": "generic",
+  "purpose": "Transport-independent TypeScript client for the browser-lease platform, providing session/job/input/profile/artifact API wrappers plus polling, lease heartbeats, and release/cancel-on-exit helpers.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/client-ts/src/input.ts",
+  "lines": 47,
+  "kind": "generic",
+  "purpose": "Client-side helper that encrypts a transient input value (hybrid RSA-OAEP key wrap + AES-256-GCM) so only the target worker named in an input request can decrypt it.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/contracts/openapi/browser-fabric.openapi.yaml",
+  "lines": 521,
+  "kind": "mixed",
+  "purpose": "OpenAPI 3.1 contract for the Browser Fabric control plane, covering browser sessions, jobs, profiles, workers, artifacts, input requests, and media playback endpoints.",
+  "specific_to": [
+   "Browser Fabric private control plane",
+   "fabric.internal.example server",
+   "media-playback workload"
+  ],
+  "specific_parts": "Server URL https://fabric.internal.example/v1 and its \"Private Browser Fabric API\" wording; runtime enum values playwright-tiktok, skyvern, and media-relay/media-playback; the media-playback job, master.m3u8/media/resource endpoints and MediaPlaybackEndpoint schema; media_playback_source and mediaAttemptId in InputRequest; the default artifact-policy_standard-30-days@1; and the private worker mediaPlaybackEndpoint field.",
+  "depends_on_specific": "The generic session, job, profile, worker, and artifact operations do not depend on the private items above, but the file as a whole reflects the owner's deployment and includes private workload references (TikTok, Skyvern, media playback), so those parts would need to be stripped or generalized before publishing."
+ },
+ {
+  "f": "packages/contracts/package.json",
+  "lines": 6,
+  "kind": "generic",
+  "purpose": "Package manifest for the shared @browser-fabric/contracts workspace package, exporting its TypeScript entry point.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/contracts/src/canonical.ts",
+  "lines": 20,
+  "kind": "generic",
+  "purpose": "Provides a deterministic JSON serializer (sorted keys, undefined-stripping, bigint/non-finite handling) used for idempotency keys and signatures.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none"
+ },
+ {
+  "f": "packages/contracts/src/errors.ts",
+  "lines": 58,
+  "kind": "generic",
+  "purpose": "Defines the shared error code union, FabricError class, RFC 7807-style problem serialization, and a fail() helper used across the browser-lease platform's contracts package.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/contracts/src/ids.ts",
+  "lines": 30,
+  "kind": "generic",
+  "purpose": "Defines branded opaque ID types for platform entities (sessions, leases, jobs, etc.) plus helpers to create and validate prefixed IDs.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/contracts/src/index.ts",
+  "lines": 7,
+  "kind": "generic",
+  "purpose": "Barrel file that re-exports the shared contracts package modules (errors, ids, model, schema, canonical, workloads, media) for the browser-lease platform.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/contracts/src/media.ts",
+  "lines": 446,
+  "kind": "generic",
+  "purpose": "Defines and validates typed media manifest and ephemeral playback-source contracts (URL/host safety, header allowlists, size limits, operation parsing) for a browser-lease platform's media relay.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/contracts/src/model.ts",
+  "lines": 614,
+  "kind": "mixed",
+  "purpose": "Defines the shared TypeScript domain model and contracts (runtime families, leases, sessions, jobs, workers, egress/artifact policies, input requests, and public response shapes) for the Browser Fabric control plane and workers.",
+  "specific_to": [
+   "Skyvern integration",
+   "TikTok automation",
+   "phishing capture"
+  ],
+  "specific_parts": "Runtime family enum values \"skyvern\", \"playwright-tiktok\", \"media-relay\"/\"media-playback\"; trafficClasses entries like \"media_manifest\", \"media_key\", \"media_segment\", \"provider_handshake\", \"captcha_solver\"; EgressRoute kind \"tor\" with poolRef; ChallengeHandler kinds \"dbc\", \"anticaptcha\", \"tiktok-fallback\"; WorkerCapabilities.supportsSkyvernCompanion; BrowserRecipe allowedCompanionConnections \"skyvern\"/\"file-input-bridge\"; EgressPolicy.directExceptionHostnames and proxyFallbackRefs (TikTokApi); inputFieldTypes \"media_playback_source\" and \"captcha_provider_credential\"",
+  "depends_on_specific": "The file itself is generic in structure, but its enums and type fields hard-code the owner's private workloads (Skyvern, TikTok, media playback, Tor egress, captcha solvers); removing those names would be needed to make it fully generic."
+ },
+ {
+  "f": "packages/contracts/src/schema.ts",
+  "lines": 166,
+  "kind": "generic",
+  "purpose": "Validates and normalizes API request payloads for browser sessions, jobs, profiles, and input field types, including HTTPS callback URL checks and Docker volume name safety.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/contracts/src/workloads.ts",
+  "lines": 164,
+  "kind": "specific",
+  "purpose": "Declares the owner's private workload registry (named workloads with their recipes, egress policies, and business/migration responsibilities) as a single source of truth for the contracts package.",
+  "specific_to": [
+   "phishing support",
+   "holistische",
+   "myrodex TikTok automation",
+   "pfp-changer",
+   "OWUI provisioning",
+   "eSIM automation",
+   "Kinoger"
+  ],
+  "specific_parts": "",
+  "depends_on_specific": "The entire file is the owner's workload list: workloadNames, the workloadContracts array entries (recipe refs, egress policies like egress_tor-egress@1 and egress_kinoger-proxy-affinity@1, business and migration responsibilities, parity checks), and getWorkloadContract. Only the WorkloadContract interface shape and generic helper pattern are reusable."
+ },
+ {
+  "f": "packages/control-plane/package.json",
+  "lines": 12,
+  "kind": "generic",
+  "purpose": "Package manifest for the @browser-fabric/control-plane workspace package, declaring its ESM entry point and internal workspace dependencies (contracts, policy, recipes) plus the pg Postgres driver.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/application-auth.test.ts",
+  "lines": 31,
+  "kind": "mixed",
+  "purpose": "Unit tests for principalFromEdgeHeaders, verifying that the control plane resolves identity only from edge-injected headers and rejects missing, malformed, or ambiguous principals.",
+  "specific_to": [
+   "Open WebUI (OWUI)"
+  ],
+  "specific_parts": "The fixture principal \"principal_owui\" with displayName \"Open WebUI\" and project grant \"project_owui\"; the \"legacy-internal-subject\" certificate fingerprint value.",
+  "depends_on_specific": "The test imports the generic principalFromEdgeHeaders from ./application-auth, which is generic; only the fixture data ties the test to the owner's Open WebUI deployment and would need renaming for open source."
+ },
+ {
+  "f": "packages/control-plane/src/application-auth.ts",
+  "lines": 27,
+  "kind": "generic",
+  "purpose": "Defines the edge-asserted principal header constants and helpers that resolve and validate a principal from trusted edge headers, rejecting forged or duplicate IDs.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/artifact-access.ts",
+  "lines": 46,
+  "kind": "generic",
+  "purpose": "Provides the API-facing artifact download path: checks project/actor authorization via the scheduler, then mints a short-lived signed read URL from the object store without exposing object keys.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/artifact-service.ts",
+  "lines": 64,
+  "kind": "generic",
+  "purpose": "Provides an ArtifactService that authorizes an artifact owner (session or job) via the scheduler, loads the artifact policy, and delegates capture to the ArtifactCollector, including a restricted media_manifest path for project-scoped uploads.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none; the \"media_manifest\" kind is a generic artifact kind name in the contracts, not a private workload reference"
+ },
+ {
+  "f": "packages/control-plane/src/artifacts.ts",
+  "lines": 210,
+  "kind": "mixed",
+  "purpose": "Implements the artifact collector: validates and stores immutable artifact bytes in object storage, attaches artifact records via the scheduler, registers companion-written objects, and reads them back with size and digest checks.",
+  "specific_to": [],
+  "specific_parts": "The \"Skyvern\" mention in the registerStored doc comment is a private companion integration reference. The media_manifest handling (MEDIA_MANIFEST_CONTENT_TYPE, parseMediaManifest, media-manifests owner, projectScoped flag, expectedMediaAttemptId) is tied to a private media-job workflow, though it is expressed through generic contract imports.",
+  "depends_on_specific": "Imports MEDIA_MANIFEST_* and parseMediaManifest from @browser-fabric/contracts, which encode the media-manifest workflow; the Skyvern companion is referenced in a comment only. The core capture/register/read mechanism itself has no dependency on private infrastructure."
+ },
+ {
+  "f": "packages/control-plane/src/assignment.ts",
+  "lines": 111,
+  "kind": "generic",
+  "purpose": "Implements Ed25519-signed, TTL-bounded worker assignment envelopes: a manager-side signer that issues them and a public-key-only verifier that workers use to check addressing, expiry, and signature before accepting an assignment.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/callback.ts",
+  "lines": 117,
+  "kind": "generic",
+  "purpose": "Implements signed, bounded HTTPS webhook delivery for terminal job status events, with retry/backoff, timeout, and in-memory dedupe via a callback queue.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/capability.ts",
+  "lines": 96,
+  "kind": "generic",
+  "purpose": "Issues and verifies HMAC-signed, short-lived CDP capability tokens scoped to a session, project, profile, and worker, and builds the gateway WebSocket endpoint URL.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/clock.ts",
+  "lines": 42,
+  "kind": "generic",
+  "purpose": "Defines a Clock abstraction with a system implementation, a controllable FakeClock for tests, and helpers to format time as ISO strings or epoch seconds.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/ephemeral.ts",
+  "lines": 239,
+  "kind": "generic",
+  "purpose": "Implements end-to-end encrypted ephemeral input delivery for a browser-lease platform: RSA-OAEP wrapped AES-256-GCM envelopes, a one-shot ciphertext inbox, worker-local decrypting vault, and a control-plane router that never sees plaintext.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/identity.test.ts",
+  "lines": 48,
+  "kind": "generic",
+  "purpose": "Unit tests verifying that the control plane derives client certificate identity from Cloudflare's forwarded DER header, using a public-only throwaway fixture certificate.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/identity.ts",
+  "lines": 57,
+  "kind": "mixed",
+  "purpose": "Normalizes and compares client certificate fingerprints and parses client certs forwarded by a reverse proxy (Traefik) or edge (Cloudflare Access) so the control plane can derive identity from the certificate.",
+  "specific_to": [
+   "Cloudflare Access tunnel setup",
+   "Fabric loopback edge"
+  ],
+  "specific_parts": "The header names cf-client-cert-der-base64 and x-fabric-client-cert in forwardedClientCertificate, and the comment describing the Cloudflare Access / loopback-only Fabric edge flow.",
+  "depends_on_specific": "Relies on the owner's Cloudflare Access + Traefik edge topology; the fingerprint parsing and X509 logic themselves are generic and depend on no private infrastructure."
+ },
+ {
+  "f": "packages/control-plane/src/index.ts",
+  "lines": 28,
+  "kind": "generic",
+  "purpose": "Barrel file that re-exports all control-plane modules (object store, artifacts, scheduler, security, postgres, runtime, assignment, profiles, migrations, identity, TLS, media, etc.) as the package's public API.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none"
+ },
+ {
+  "f": "packages/control-plane/src/input-broker.ts",
+  "lines": 121,
+  "kind": "generic",
+  "purpose": "Defines a ciphertext-only, single-use encrypted input broker interface with an in-memory implementation and an HTTP adapter (optional Bun mTLS fetch) for relaying encrypted envelopes between control plane and workers.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/media-manifest.ts",
+  "lines": 79,
+  "kind": "generic",
+  "purpose": "Resolves an opaque media_manifest artifact reference through the artifact boundary, validates its kind, content type, size, and JSON shape, and returns relay or playback manifest descriptors for media jobs.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/media-playback.ts",
+  "lines": 212,
+  "kind": "generic",
+  "purpose": "Issues and verifies Ed25519-signed, time-limited, attempt-scoped capability tokens that grant read access to a media playback relay (HLS/MP4) for a browser-lease job.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/migrations.ts",
+  "lines": 8,
+  "kind": "generic",
+  "purpose": "Loads and concatenates numbered SQL migration files from a deploy/postgres directory in lexical order for the control plane to apply.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/mutex.ts",
+  "lines": 18,
+  "kind": "generic",
+  "purpose": "Provides a tiny in-process async mutex that serializes scheduler state transitions by chaining promises.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/object-store-runtime.ts",
+  "lines": 41,
+  "kind": "generic",
+  "purpose": "Builds a production S3/MinIO object store client from env vars or Docker secret files, enforcing secret-file use in production.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/object-store.ts",
+  "lines": 426,
+  "kind": "generic",
+  "purpose": "Defines an ObjectStore abstraction for browser-lease artifacts with an in-memory implementation, an S3/MinIO adapter, and a dependency-free SigV4 S3 HTTP client with validation and integrity checks.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/postgres-client.ts",
+  "lines": 57,
+  "kind": "generic",
+  "purpose": "Thin PostgreSQL adapter implementing the control plane's SqlClient interface, pinning transactions and advisory-locked operations to a single pooled connection.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/profiles.ts",
+  "lines": 106,
+  "kind": "generic",
+  "purpose": "Implements profile volume management for browser-lease workers: an in-memory volume driver plus import, clone, and relocate workflows that verify checksums before changing profile-to-worker affinity.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/runtime.test.ts",
+  "lines": 30,
+  "kind": "generic",
+  "purpose": "Unit tests verifying that the control plane parses the FABRIC_MAX_ACTIVE_BROWSER_LEASES environment variable with fail-closed validation and that the browser scheduler enforces the same capacity bounds.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none"
+ },
+ {
+  "f": "packages/control-plane/src/runtime.ts",
+  "lines": 59,
+  "kind": "generic",
+  "purpose": "Bootstraps the shared Postgres-backed browser scheduler runtime (pool, migrations, capability signer, active-lease cap from env) for API, gateway, and worker processes.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/scheduler-admin.ts",
+  "lines": 66,
+  "kind": "generic",
+  "purpose": "Admin-side scheduler operations for the control plane: reading/listing profiles and workers with authorization checks, setting worker health, and revoking profiles (blocked while leases are active), each emitting events and audit records.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/scheduler-events.ts",
+  "lines": 58,
+  "kind": "generic",
+  "purpose": "Implements control-plane read paths for browser sessions, jobs, and event streaming (get, list events, and poll-based watch) with project-level authorization via the scheduler kernel.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/scheduler-kernel.ts",
+  "lines": 553,
+  "kind": "mixed",
+  "purpose": "Pure state-transition kernel that validates session/job inputs, selects workers, creates and releases browser leases and attempts, materializes CDP endpoints and capabilities, and performs project/worker/admin authorization checks for the control plane.",
+  "specific_to": [],
+  "specific_parts": "The validateCommonReferences method hard-codes the runtime identifier \"playwright-tiktok\" and requires a persistent profile for it, which ties a generic rule to the owner's private TikTok automation workload. The rest is generic platform logic.",
+  "depends_on_specific": "Only the \"playwright-tiktok\" runtime string in validateCommonReferences references the private TikTok workload; the rest of the file depends only on generic contracts, policy, recipes, capability, and store modules."
+ },
+ {
+  "f": "packages/control-plane/src/scheduler-recovery.ts",
+  "lines": 231,
+  "kind": "generic",
+  "purpose": "Periodic scheduler recovery pass that expires stale workers, leases, sessions, jobs, and input requests, requeueing or failing work according to recipe retry limits and TTLs.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/scheduler.ts",
+  "lines": 2008,
+  "kind": "mixed",
+  "purpose": "Core browser-lease scheduler: manages workers, profiles, sessions, jobs, leases, artifacts, admin/authorization checks, and worker registration/enrollment for the control plane.",
+  "specific_to": [
+   "respond5 server",
+   "Skyvern integration"
+  ],
+  "specific_parts": "Generic mechanism with embedded owner-specific pieces: the error message \"managed respond5 workers may host at most three leases\" in registerWorker; the hard-coded legacy-to-bridge CDP endpoint migration in migrateManagedWorkerCdpBridgeEndpoint (ports 9222 -> 9223, \"http://fabric-browser-{leaseId}:9223\"); the \"profile-update-skyvern\" family and update_avatar approval/validation logic (assertProfileUpdateApproval, assertProfileUpdateAvatar) tied to a private avatar workload; and the \"skyvern\" / \"playwright-tiktok\" runtime family names in the runtime allowlist.",
+  "depends_on_specific": "The scheduler imports only generic contracts, policy, recipes, and kernel modules, so it runs without private infrastructure. The specific parts are inline constants and branches; removing or generalizing them (e.g., moving the avatar-update validation into a private recipe hook, and parameterizing the CDP endpoint template and the capacity-limit message) would make the file fully generic."
+ },
+ {
+  "f": "packages/control-plane/src/security.ts",
+  "lines": 76,
+  "kind": "generic",
+  "purpose": "Rejects secret material (credentials in URLs, authorization values, sensitive keys/query params) from durable control-plane payloads and redacts failure reasons before persistence.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/store.ts",
+  "lines": 595,
+  "kind": "generic",
+  "purpose": "Implements the in-memory and PostgreSQL-backed state store for the control plane, including snapshot persistence, normalized table projection, terminal-history eviction, and state recovery logic.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/control-plane/src/tls.ts",
+  "lines": 28,
+  "kind": "generic",
+  "purpose": "Provides generic mTLS server option construction for Bun and reads mTLS file paths from environment variables with a prefix, with no owner-specific names or infrastructure.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/policy/package.json",
+  "lines": 7,
+  "kind": "generic",
+  "purpose": "Package manifest for the @browser-fabric/policy workspace package, declaring its ESM entry point and its dependency on the contracts workspace package.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/policy/src/enforced-fetch.ts",
+  "lines": 88,
+  "kind": "generic",
+  "purpose": "Implements a policy-enforced fetcher that classifies outgoing requests and dispatches them over direct, proxy, or Tor routes per an egress policy, with retry/fallback logic.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none; it only imports generic contracts and policy helpers from the package's own index, with no references to the owner's servers, domains, or workloads (the eSIM mention is only a code comment)."
+ },
+ {
+  "f": "packages/policy/src/index.ts",
+  "lines": 377,
+  "kind": "mixed",
+  "purpose": "Defines the egress policy engine (proxy URL parsing, traffic classification, per-request route decisions, egress manifest compilation) and the challenge coordinator that runs versioned challenge handler sets, plus a table of built-in egress policies and challenge sets.",
+  "specific_to": [
+   "eSIM automation",
+   "Kinoger",
+   "TikTok automation",
+   "phishing page capture",
+   "Open WebUI (OWUI) provisioning",
+   "Tailscale exit"
+  ],
+  "specific_parts": "Built-in policy constants: esim-direct-assets, kinoger-proxy-affinity (with directExceptionHostnames fsst.online / incvideo1.online and affinityKey kinoger-provider-session), tiktok-proxy-fallback (tiktok-primary/secondary/direct, tiktok-solver), mac-exit (residential Tailscale exit used for phishing cloaking), and the builtInChallengeSets array (phishing, holistische, owui-interactive, pfp-manual, esim-manual, tiktok-fallback handlers and their provider configs). The makePolicy/decideEgress/ChallengeCoordinator/parseProxyUrl/classifyTraffic mechanics are generic.",
+  "depends_on_specific": "The generic functions are self-contained, but the exported builtInEgressPolicies and builtInChallengeSets constants reference the owner's private workloads by name, and the classifyTraffic regexes and the trailing re-exports of ./enforced-fetch and ./sidecar are not verified here."
+ },
+ {
+  "f": "packages/policy/src/sidecar.ts",
+  "lines": 98,
+  "kind": "mixed",
+  "purpose": "Maps egress policy families to internal sidecar listener ports, builds credential-free proxy and PAC URLs for Chromium and native workers, and enforces a fail-closed PAC check.",
+  "specific_to": [
+   "Kinoger",
+   "TikTok automation",
+   "eSIM automation",
+   "captcha solver",
+   "residential Tailscale exit",
+   "Tor egress for phishing"
+  ],
+  "specific_parts": "The egressSidecarListeners entries esim-proxy, kinoger-ipv6, kinoger-direct, tiktok-fallback, captcha-solver, mac-exit, and tor; the policy family switch branches for esim-direct-assets, kinoger-proxy-affinity, tiktok-proxy-fallback, mac-exit, and tor-egress in egressSidecarListenerForPolicy; the captcha-solver comment referencing two provider hostnames.",
+  "depends_on_specific": "Listener names and ports and policy family names encode the owner's private workloads (Kinoger, TikTok, eSIM, captcha solving, Mac exit, Tor). The generic PAC/URL helpers depend only on the EgressPolicy and FabricError contracts and the fabric-egress-sidecar default host name, which is a deployment convention rather than a private identifier."
+ },
+ {
+  "f": "packages/recipes/package.json",
+  "lines": 10,
+  "kind": "generic",
+  "purpose": "Package manifest for the @browser-fabric/recipes workspace package, declaring its entry point and workspace dependencies on contracts and policy.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none"
+ },
+ {
+  "f": "packages/recipes/src/adapters.ts",
+  "lines": 64,
+  "kind": "generic",
+  "purpose": "Looks up shared workload contracts, validates recipe/runtime/profile/lease-mode compatibility, and builds a JobCreateInput for the browser-lease platform.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/recipes/src/index.ts",
+  "lines": 264,
+  "kind": "mixed",
+  "purpose": "Defines the recipe model, an immutable recipe registry with artifact retention policy, and typed-operation validation that rejects secrets in durable job payloads.",
+  "specific_to": [
+   "TikTok automation",
+   "phishing page capture",
+   "Kinoger",
+   "eSIM automation",
+   "Skyvern integration",
+   "Open WebUI (OWUI) provisioning"
+  ],
+  "specific_parts": "The builtInRecipes array (rebrowser-phishing, patchright-kinoger, playwright-tiktok, tiktok-insights, skyvern-cdp, profile-update-skyvern, owui-browser-controller, chatgpt-signup, interactive-patchright, phishing-reporting, news-browser-fetch, kinoger-resolution, kinoger-media, kinoger-playback), pfpOperation and signupOperation specs, challenge handler set names (challenge_phishing@1, challenge-tiktok-fallback@1, challenge-esim-manual@1, challenge-pfp-manual@1, etc.), the esim-direct-assets special case in makeRecipe, the playwright-tiktok browser image mapping, and the comments referencing the eSIM adapter and Skyvern manifests.",
+  "depends_on_specific": "Imports the package-internal ./runner and ./adapters modules via re-export; the built-in recipe catalog and the esim/tiktok/Skyvern special cases only make sense for the owner's workloads. The generic registry, makeRecipe helper, and validateTypedOperation logic depend only on @browser-fabric/contracts."
+ },
+ {
+  "f": "packages/recipes/src/runner.ts",
+  "lines": 129,
+  "kind": "generic",
+  "purpose": "Implements the common typed-recipe runner that executes a recipe with retries, input requests via the ephemeral channel, artifact capture, and normalized challenge/manual/auth job states.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/testkit/package.json",
+  "lines": 11,
+  "kind": "generic",
+  "purpose": "Package manifest for the internal testkit workspace package, declaring its ESM entry point and workspace dependencies on contracts, control-plane, and recipes.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/testkit/src/index.ts",
+  "lines": 79,
+  "kind": "mixed",
+  "purpose": "Test helper module that builds a fake principal, worker, profile, and a scheduler backed by in-memory store and fake clock for unit/integration tests of the control plane.",
+  "specific_to": [],
+  "specific_parts": "The default worker capabilities list supportedProfileFamilies including \"phishing-reporting\", \"kinoger\", \"tiktok\", \"pfp-account\", \"owui\", \"chatgpt-signup\", and runtimeFamilies including \"skyvern\", \"playwright-tiktok\"; the default mediaPlaybackEndpoint \"http://media-worker.internal:8084\" and the volume names \"profile-volume-g1/g2\"; the TEST_PROJECT/TEST_PRINCIPAL fixtures are generic.",
+  "depends_on_specific": "Imports only the generic @browser-fabric packages, but its default fixtures hardcode the owner's private workload profile families (phishing-reporting, kinoger, tiktok, owui, pfp-account, chatgpt-signup) and runtime names (skyvern, playwright-tiktok) plus an internal media endpoint, so it would need those entries stripped or generalized before release."
+ },
+ {
+  "f": "packages/worker-runtime/README.md",
+  "lines": 3,
+  "kind": "generic",
+  "purpose": "Documents the worker runtime security boundary: runtimes receive only a Fabric-produced WorkerAssignment and GenericBrowserRuntime enforces private networking, bounded resources, no Docker socket, no host mounts, and no secret env.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none"
+ },
+ {
+  "f": "packages/worker-runtime/package.json",
+  "lines": 10,
+  "kind": "generic",
+  "purpose": "Package manifest for the worker-runtime workspace package, declaring its ESM entry point and workspace dependencies on contracts and policy.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/worker-runtime/src/browser-fingerprint.ts",
+  "lines": 61,
+  "kind": "generic",
+  "purpose": "Injects a document-start script that spoofs the unmasked WebGL vendor/renderer strings (replacing SwiftShader with an Intel GPU identity) and hides the Proxy wrapper from Function.prototype.toString, so Fabric browser pages look like an ordinary Linux desktop.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/worker-runtime/src/captcha-solvers/anticaptcha.ts",
+  "lines": 70,
+  "kind": "generic",
+  "purpose": "Implements a reCAPTCHA v2 token solver client for the Anti-Captcha HTTP API (createTask/getTaskResult polling), built on shared solver helpers, with error sanitization and a configurable endpoint.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/worker-runtime/src/captcha-solvers/death-by-captcha.ts",
+  "lines": 84,
+  "kind": "generic",
+  "purpose": "Implements a CAPTCHA token solver client for the Death by Captcha provider (reCAPTCHA v2 only), submitting a task, polling for the result, and validating the token, using shared solver helpers.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/worker-runtime/src/captcha-solvers/http.ts",
+  "lines": 88,
+  "kind": "generic",
+  "purpose": "Provides an injectable fetch/clock abstraction, a bounded provider HTTP request helper with cancel/timeout/error classification, and a generic deadline-bounded polling loop for CAPTCHA solver providers.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "Only comments mention the \"Fabric egress sidecar\" and its solver listener; proxiedSolverFetch takes the proxy URL as a parameter. No hostnames, private config, or private workloads are referenced in code."
+ },
+ {
+  "f": "packages/worker-runtime/src/captcha-solvers/recaptcha-page.ts",
+  "lines": 49,
+  "kind": "generic",
+  "purpose": "Provides page-side scripts to probe a reCAPTCHA v2 widget's sitekey/state and inject a solver-provided token into the response field and data-callback, with input validation and no token leakage.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/worker-runtime/src/captcha-solvers/registry.ts",
+  "lines": 49,
+  "kind": "generic",
+  "purpose": "Maps recipe challenge handlers to CAPTCHA solver providers (DBC, AntiCaptcha) and runs an ordered fallback chain of token solvers, never retrying a canceled solve through another paid provider.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/worker-runtime/src/captcha-solvers/types.ts",
+  "lines": 60,
+  "kind": "generic",
+  "purpose": "Defines the types, error class, and validation helpers for a token CAPTCHA solver interface (reCAPTCHA v2 / hCaptcha) used by the worker runtime to resolve response tokens via pluggable providers.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none"
+ },
+ {
+  "f": "packages/worker-runtime/src/cdp-connection.ts",
+  "lines": 286,
+  "kind": "generic",
+  "purpose": "A dependency-free CDP client that discovers a browser-level websocket from /json/version, sends and correlates commands, and gracefully closes Chromium via Browser.close.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/worker-runtime/src/chromium.ts",
+  "lines": 260,
+  "kind": "mixed",
+  "purpose": "Launches and supervises one dedicated Chromium process per browser lease over CDP, handling startup polling, cancellation, fail-closed PAC egress verification, Turnstile guardian lifecycle, and graceful-then-forced shutdown.",
+  "specific_to": [
+   "Kinoger"
+  ],
+  "specific_parts": "The comment \"Kinoger-style automatic Turnstile handling\" in #start references the owner's private Kinoger workload; the Turnstile guardian wiring (turnstileGuardianSpecFromEnvironment, defaultTurnstileGuardianFactory, tokenSolverFor/challenge handler hooks) is tied to the Turnstile guardian feature that is private-workload-oriented. The \"federated local agent\" comment in commandPath and the local host-browser PAC/egress path reflect the owner's specific residential/local deployment model.",
+  "depends_on_specific": "Imports ./turnstile-guardian and ./captcha-solvers/types and assumes the Turnstile guardian and captcha solver exist; the Kinoger comment is a direct reference to a private workload; the local-agent PAC egress design presumes the owner's sidecar/Fabric PAC setup."
+ },
+ {
+  "f": "packages/worker-runtime/src/index.ts",
+  "lines": 221,
+  "kind": "mixed",
+  "purpose": "Defines the worker-side browser container spec builder (CDP bridge, egress enforcement, security flags), the runtime registry, and the media relay runtime, and re-exports worker-runtime modules.",
+  "specific_to": [
+   "Kinoger",
+   "TikTok automation",
+   "Skyvern integration"
+  ],
+  "specific_parts": "In defaultRuntimeRegistry: the registered family list containing \"skyvern\" and the \"playwright-tiktok\" registration with its TikTok-specific comment. In the TurnstileGuardian doc comment on BrowserContainerSpec: the \"Kinoger-style checkbox click\" reference. Also the turnstileGuardianSpecFromEnvironment() wiring and the internal egress PAC/overlay network names (\"fabric-workers\", \"fabric-egress\") are deployment-tied config but generic in shape.",
+  "depends_on_specific": "Imports turnstileGuardianSpecFromEnvironment from ./turnstile-guardian, which is itself tied to the Kinoger-style Turnstile behavior; registry entries for skyvern and playwright-tiktok reference private workloads; the re-exports include captcha-solver and turnstile modules that may carry private-workload behavior."
+ },
+ {
+  "f": "packages/worker-runtime/src/turnstile-guardian-observation.ts",
+  "lines": 277,
+  "kind": "generic",
+  "purpose": "Detects Cloudflare Turnstile challenges in a page via scalar DOM signals and provides safe CDP frame, iframe, geometry, and observation-normalization helpers for the guardian to click the challenge with trusted input.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "packages/worker-runtime/src/turnstile-guardian-types.ts",
+  "lines": 78,
+  "kind": "generic",
+  "purpose": "Defines shared TypeScript contracts and default constants for a process-level Cloudflare Turnstile guardian that auto-clicks challenges on attached CDP browser pages.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none"
+ },
+ {
+  "f": "packages/worker-runtime/src/turnstile-guardian.ts",
+  "lines": 820,
+  "kind": "generic",
+  "purpose": "Process-level CDP guardian that watches every page in a Fabric-owned Chromium and performs bounded trusted mouse clicks on visible Cloudflare Turnstile iframes, plus reCAPTCHA v2 token solving via an injected solver interface.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none; only imports sibling generic modules (turnstile-guardian-types, turnstile-guardian-observation, captcha-solvers, cdp-connection, browser-fingerprint). The \"Kinoger-style\" phrasing is a historical code-comment reference only and does not create a dependency on a private project."
+ },
+ {
+  "f": "scripts/compose-tmpfs-ownership.ts",
+  "lines": 74,
+  "kind": "generic",
+  "purpose": "Validates Docker Compose tmpfs mounts so that non-root service users own restricted tmpfs mounts via uid/gid options, returning human-readable violations.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "scripts/generate-assignment-keys.ts",
+  "lines": 14,
+  "kind": "generic",
+  "purpose": "Generates an Ed25519 keypair and prints the PEM-encoded private and public assignment keys to stdout for loading into a secret manager.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "scripts/generate-worker-input-key.ts",
+  "lines": 10,
+  "kind": "generic",
+  "purpose": "Prints a freshly generated RSA worker-input keypair in env-file format, using the control-plane key generator with a configurable bit size.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "scripts/migration-inventory.ts",
+  "lines": 243,
+  "kind": "mixed",
+  "purpose": "Read-only migration inventory collector that snapshots local workload repos and a remote Docker host's metadata into a Markdown report, redacting secrets and certificates.",
+  "specific_to": [
+   "respond5 server",
+   "Phishing Support",
+   "holistische",
+   "myrodex",
+   "pfp-changer",
+   "OWUI",
+   "eSIM automation",
+   "Kinoger"
+  ],
+  "specific_parts": "WORKLOAD_REPOSITORIES map (owner's workload names and repo paths), the default --root path /Users/user/Developer/Developer, the \"--remote respond5\" and docs/migration/respond5-inventory.md references in the usage hint, and the Kinoger/archive comment about the cutover plan. The collector mechanics (git metadata, package manager detection, browser signal scanning, Docker command set, redaction of TLS and private keys) are generic.",
+  "depends_on_specific": "The main() function and renderInventoryMarkdown() iterate over WORKLOAD_REPOSITORIES, so the generic logic only runs against the owner's private workload repos and host; the remote path is only meaningful for the respond5 Swarm host."
+ },
+ {
+  "f": "scripts/validate-deployment.ts",
+  "lines": 398,
+  "kind": "mixed",
+  "purpose": "Static preflight that validates the Dokploy-managed Docker Compose deployment, Caddy edge, and worker configs against a set of security and topology invariants (loopback-only edge, Docker socket limited to the manager, digest-pinned images, file-backed secrets, worker mTLS identities, Chromium sandbox/seccomp settings).",
+  "specific_to": [
+   "Dokploy deployment",
+   "respond5 server",
+   "OWUI",
+   "Phishing Support",
+   "Kinoger",
+   "TikTok automation",
+   "Skyvern integration",
+   "eSIM automation",
+   "residential Tailscale exit",
+   "Tor egress"
+  ],
+  "specific_parts": "Hardcoded service list (fabric-skyvern, fabric-tor, fabric-mac-exit, fabric-cdp-relay-owui, fabric-cdp-relay-phishing, fabric-worker-tiktok, fabric-worker-media); network names and the Kinoger IPv6 requirement; OWUI and Phishing overlay networks; per-principal password secrets (myrodex, holistische, kinoger, pfp_changer, esim_automation, phishing_support, owui); tiktok/esim/deathbycaptcha/anticaptcha secrets; Dokploy paths (/etc/dokploy/browser-fabric-seccomp, deploy/dokploy/*); image names and worker config checks. The generic parts are the invariant-checking pattern (loopback-only edge, single Docker-socket owner, no :latest/mutable images, file-backed secrets, no Swarm path, Chromium sandbox not disabled).",
+  "depends_on_specific": "Imports compose-tmpfs-ownership helper (generic); reads deploy/dokploy/* files and apps/worker-manager, workers/*, packages/worker-runtime, apps/cdp-private-bridge sources, all of which encode the owner's specific service graph and secret inventory. Its checks would fail on any other deployment's Compose file, so it only works with this repo's private topology."
+ },
+ {
+  "f": "scripts/validate-dockerfiles.ts",
+  "lines": 69,
+  "kind": "mixed",
+  "purpose": "Validates all Dockerfiles under apps/workers/deploy so every FROM uses a digest-pinned, non-latest base image, plus several repo-specific invariants for the images, bridge, Bun version, requirements pins, and .dockerignore.",
+  "specific_to": [
+   "Browser Fabric",
+   "TikTok automation",
+   "Dokploy deployment"
+  ],
+  "specific_parts": "The checks for workers/playwright-tiktok/Dockerfile (requirements.lock, no playwright install), the workers/chromium-cdp/Dockerfile checks referencing deploy/dokploy/chromium-launch.sh and the Fabric CDP bridge, apps/cdp-private-bridge/src/index.ts bind/loopback strings, the packageManager \"bun@1.4.0\" pin, workers/playwright-tiktok/requirements.txt, and the TikTok server.py mTLS/trust_env check are all tied to the owner's private deployment and workloads.",
+  "depends_on_specific": "Hardcoded paths and file names for the TikTok worker, the Dokploy launcher, the private CDP bridge, and the Bun version pin; the generic directory walk and digest/latest checks do not depend on them."
+ },
+ {
+  "f": "scripts/validate-sql.sh",
+  "lines": 138,
+  "kind": "mixed",
+  "purpose": "Validates the Postgres migrations in deploy/postgres by applying them to fresh and upgraded throwaway databases, checking table counts, secret-like column names, and upgrade-path constraints.",
+  "specific_parts": "The hardcoded upgrade-path blocks that replay the owner's historical deployment shape: anonymous checks from the original 001 migration, the pre-playback input-request shape, the media_manifest/media_playback/media_attempt_id migrations (006-010), and the 012 lease-capacity bound (4 -> 8). The migration file list and the expected table count of 22 are also tied to this repo's schema history.",
+  "specific_to": [
+   "Browser Fabric"
+  ],
+  "depends_on_specific": "Depends on the Browser Fabric schema: table names (fabric_artifacts, fabric_jobs, fabric_capacity, etc.), migration files 001 and 006-012 under deploy/postgres, and the legacy constraint shapes left by the owner's earlier deployments. The generic part (create temp DBs, run migrations with ON_ERROR_STOP, cleanup trap, secret-column scan) would work with any Postgres migration set."
+ },
+ {
+  "f": "tests/advanced-lifecycle.test.ts",
+  "lines": 186,
+  "kind": "mixed",
+  "purpose": "Tests advanced lifecycle boundaries of the browser lease platform: assignment signing, profile volume relocation, challenge coordination, webhook callback signing/retry, encrypted ephemeral input, input broker, Skyvern adapter, and recipe runner retry behavior.",
+  "specific_to": [
+   "Skyvern integration",
+   "pfp (private profile family / avatar-update workload)",
+   "phishing recipe (recipe_rebrowser-phishing)"
+  ],
+  "specific_parts": "The \"Skyvern adapter cancels nonterminal runs...\" test (imports apps/skyvern-adapter, manifest_1, recipe_profile-update-skyvern, pfp.example URLs, account@example.test); profile family \"pfp-account\" and \"pfp-manual\" challenge set; recipe refs recipe_rebrowser-phishing@1 used across several tests. The remaining tests (signing, volume relocation, callback dispatcher, encrypted input envelope, input broker, recipe runner with news-browser-fetch) use generic mechanisms and only generic fixture names.",
+  "depends_on_specific": "The Skyvern test imports ../apps/skyvern-adapter and its manifest module, and the phishing recipe ref and pfp fixtures are used as session/profile inputs in the encrypted-input and Skyvern tests; the generic tests depend only on the control-plane, policy, recipes, and testkit packages."
+ },
+ {
+  "f": "tests/api-gateway.test.ts",
+  "lines": 146,
+  "kind": "mixed",
+  "purpose": "Tests the private API auth/idempotency/problem-response behavior and the CDP gateway capability validation, project-scoped ingress authorization, and reverse relay worker-certificate binding.",
+  "specific_to": [],
+  "specific_parts": "Test fixture values naming the \"rebrowser-phishing\" recipe (recipe_rebrowser-phishing@1) used as the browserRecipeRef in several tests; the phishing-flavored name hints at the owner's private workload but the test logic does not depend on it and it could be renamed to a neutral recipe.",
+  "depends_on_specific": "Imports only generic workspace packages (apps/api, apps/cdp-gateway, @browser-fabric/control-plane, @browser-fabric/testkit, @browser-fabric/contracts); no private hosts, domains, or deployment config. The only private-workload tie is the rebrowser-phishing recipe identifier in fixtures."
+ },
+ {
+  "f": "tests/artifacts-workers.test.ts",
+  "lines": 187,
+  "kind": "mixed",
+  "purpose": "Tests artifact object store immutability and signed URLs, the artifact collector, runtime spec security defaults, interactive Xvfb leases, and the media relay's range/redirect/content-type validation for a browser-lease platform.",
+  "specific_to": [
+   "Kinoger",
+   "TikTokApi",
+   "Open WebUI (OWUI)",
+   "phishing capture",
+   "Tor egress"
+  ],
+  "specific_parts": "Recipe/profile refs \"recipe_rebrowser-phishing@1\", \"recipe_tiktok-insights@1\", \"recipe_owui-browser-controller@1\", \"profile_tiktok\", \"profile_owui\", \"worker_managed_owui\"; egress refs \"egress_tiktok-proxy-fallback@1\", \"egress_tor-egress@1\"; the \"TikTokApi attaches to a separately managed Chromium CDP browser\" test; the \"kinoger-proxy-affinity\" policy and \"FSST\" provider with kinoger.example origin/referer fixtures in the media relay test; the OWUI-named interactive worker test.",
+  "depends_on_specific": "Imports builtInEgressPolicies from @browser-fabric/policy, which includes the private tiktok-proxy-fallback, tor-egress, and kinoger-proxy-affinity families; fixtures reference private recipes, profiles, and worker names. The generic tests would still run if these named fixtures were replaced with neutral ones."
+ },
+ {
+  "f": "tests/captcha-solver-browser.test.ts",
+  "lines": 152,
+  "kind": "generic",
+  "purpose": "Integration tests verifying that a guardian-backed local Chromium solves a reCAPTCHA v2 widget via a token solver, retries once per page document, and never invokes a solver when the recipe has no automatic handler, using Google's public test sitekey and a fake solver.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "tests/captcha-solver-wiring.test.ts",
+  "lines": 97,
+  "kind": "mixed",
+  "purpose": "Tests that a challenge-handler set (automatic DBC) resolved from a recipe flows through the scheduler and executor into the Turnstile guardian as a token solver, and that no solver is produced without credentials.",
+  "specific_to": [
+   "phishing capture",
+   "Dokploy deployment"
+  ],
+  "specific_parts": "Recipe ref \"recipe_rebrowser-phishing@1\", profile family \"phishing-reporting\", sidecar host \"fabric-egress-sidecar:11008\", and seccomp path \"/etc/dokploy/browser-fabric-seccomp/chromium-userns.json\" in the executor config; the first two tests only exercise this phishing recipe. The third test (no credentials yields no solver) and the general wiring pattern are generic.",
+  "depends_on_specific": "Imports the generic captchaTokenSolverFor/buildBrowserProcessSpec/DockerContainerExecutor from the repo, but the test fixtures and every positive case are hard-wired to the owner's phishing recipe, profile family, sidecar hostname, and Dokploy seccomp path."
+ },
+ {
+  "f": "tests/captcha-solvers.test.ts",
+  "lines": 277,
+  "kind": "generic",
+  "purpose": "Unit tests for the worker-runtime captcha solver module covering provider selection gated by recipe handlers, failover and cancellation, Death by Captcha and AntiCaptcha client behavior, transport error redaction, input validation, and page-side reCAPTCHA scripts.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "tests/cdp-connection.test.ts",
+  "lines": 62,
+  "kind": "generic",
+  "purpose": "Tests the CDP connection helpers (graceful Browser.close, browser-level websocket endpoint validation, per-command timeouts and error naming) against a fake CDP browser.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "tests/client-adapters.test.ts",
+  "lines": 209,
+  "kind": "mixed",
+  "purpose": "Bun tests for the Browser Fabric client: session/job lifecycle polling, cancel-on-failure, lease handles, error mapping, worker input encryption, and workload adapter defaults and guards.",
+  "specific_to": [
+   "Kinoger",
+   "OWUI (Open WebUI)",
+   "TikTok/Myrodex insights",
+   "phishing-support",
+   "eSIM"
+  ],
+  "specific_parts": "Generic parts: the BrowserFabricClient lifecycle tests (create/poll/waitForBrowserSession, withBrowserSession cancel-on-failure, acquireBrowserSession heartbeat/release), the FabricError mapping test, and the encryptInputForWorker round-trip test. Specific parts: the \"uploads a project-scoped immutable media manifest\" test (Kinoger provider, media.example video); the \"workload adapter boundaries\" describe block, which uses workloads owui, myrodex, kinoger, phishing-support; the buildWorkloadSession/buildWorkloadJob default assertions tied to recipe_owui-browser-controller@1, egress_tor-egress@1 (Tor egress for phishing/OWUI), recipe_tiktok-insights@1, egress_tiktok-proxy-fallback@1, recipe_kinoger-playback@1, egress_kinoger-proxy-affinity@1; workloadOperations.signup/tiktokInsights/kinogerPlayback fixtures; and the egress_esim-direct-assets@1 reference in the job-polling test.",
+  "depends_on_specific": "The generic tests import buildWorkloadJob, buildWorkloadSession, and workloadOperations from @browser-fabric/client, whose workload adapters are defined around the owner's private workloads (owui, myrodex, kinoger, phishing-support). The generic tests themselves do not depend on those workloads, but the file's imports and shared fixtures do."
+ },
+ {
+  "f": "tests/compose-tmpfs-ownership.test.ts",
+  "lines": 72,
+  "kind": "mixed",
+  "purpose": "Tests that the Compose deployment file gives each non-root service an owned, restricted tmpfs, using synthetic fixtures plus a regression test against the checked-in Dokploy compose file.",
+  "specific_to": [
+   "Dokploy deployment",
+   "TikTok worker",
+   "Skyvern integration",
+   "Open WebUI (OWUI) relay",
+   "phishing relay"
+  ],
+  "specific_parts": "The test that reads deploy/dokploy/browser-fabric.compose.yml and the pre-fix regression test, which hardcode the owner's service names (fabric-worker-tiktok, fabric-skyvern-adapter, fabric-cdp-relay-owui, fabric-cdp-relay-phishing, fabric-tor references) and the production EACCES incident; the generic tmpfsOwnershipViolations rules are tested with neutral synthetic fixtures.",
+  "depends_on_specific": "Imports the checked-in deploy/dokploy/browser-fabric.compose.yml, which is the owner's private Dokploy deployment, and asserts against its specific service list (including TikTok, Skyvern, OWUI and phishing relay services)."
+ },
+ {
+  "f": "tests/contracts-policy.test.ts",
+  "lines": 152,
+  "kind": "mixed",
+  "purpose": "Contract and policy test suite verifying session/job parsing, egress policy routing, proxy URL parsing, traffic classification, challenge planning, secret rejection, media manifest header rules, and durable-payload redaction.",
+  "specific_to": [
+   "eSIM automation",
+   "Kinoger",
+   "TikTok automation",
+   "phishing capture",
+   "Skyvern integration",
+   "Open WebUI (OWUI) provisioning"
+  ],
+  "specific_parts": "Egress families \"esim-direct-assets\", \"kinoger-proxy-affinity\", \"tiktok-proxy-fallback\" and their hosts (fsst.online, media.fsst, www.tiktok.com); recipes \"recipe_rebrowser-phishing@1\", \"recipe_tiktok-insights@1\", \"recipe_profile-update-skyvern@1\" and the update_avatar/collect_insights operations; challenge set \"pfp-manual\"; the Kinoger media manifest fixture (provider \"Kinoger\"); profile_reporting and project_test fixtures are generic. The generic parts are the parse/validate/redaction/egress-decision assertions, which only need some built-in policy families to exist.",
+  "depends_on_specific": "Imports builtInEgressPolicies, builtInChallengeSets, and builtInRecipes, whose contents are the owner's private egress families, challenge sets, and recipes (eSIM, Kinoger, TikTok, phishing, Skyvern). Tests assert on those specific family names and hostnames, so they fail to hold up for an open-source build unless those entries are removed or replaced with generic examples."
+ },
+ {
+  "f": "tests/egress-sidecar.test.ts",
+  "lines": 330,
+  "kind": "mixed",
+  "purpose": "Unit and integration tests for the egress sidecar's config parsing, PAC generation, dial-address selection, HTTP/SOCKS forwarding, and media affinity behavior.",
+  "specific_to": [
+   "Kinoger",
+   "Dokploy deployment",
+   "phishing capture",
+   "Tailscale exit"
+  ],
+  "specific_parts": "The test \"deploys a sidecar listener for every reviewed policy route...\" (reads deploy/dokploy/egress-sidecar.json and browser-fabric.compose.yml, asserts the absence of phishing policies, the mac-exit listener at port 11006 via fabric-mac-exit:1055, the kinoger-ipv6/kinoger-direct listeners and fsst.online/incvideo1.online hostnames, and solver secret names deathbycaptcha/anticaptcha). The test \"keeps an explicit Fabric media affinity selector...\" is generic but its comments reference Kinoger's signed handshake. Also the IPv6 preference assertions reference the Kinoger provider CDN case, and the \"validates immutable policy config\" test uses only generic hosts.",
+  "depends_on_specific": "The Dokploy-specific test depends on deploy/dokploy/egress-sidecar.json and the compose file, the policy package's built-in egressSidecarListeners and builtInEgressPolicies (which encode private routes such as Kinoger and the mac exit), and the Tailscale/residential exit hostname. Removing that single test and the Kinoger comments would leave the remaining tests generic and dependent only on the public module APIs."
+ },
+ {
+  "f": "tests/fabric-cli-config.test.ts",
+  "lines": 168,
+  "kind": "mixed",
+  "purpose": "Unit tests for the Browser Fabric CLI covering credential storage, URL normalization, browser request defaults and validation, port selection, local Chrome arguments, DevTools port parsing, remote session input construction, and tab selection.",
+  "specific_to": [
+   "OWUI (Open WebUI) provisioning",
+   "phishing page capture",
+   "Tor egress"
+  ],
+  "specific_parts": "Fixture and assertion identifiers: project_agent, project_owui, profile_agent, profile_owui, recipe_phishing-reporting@1 (typed-job recipe test), recipe_owui-browser-controller@1, egress_tor-egress@1, egress_direct-egress@1, and the \"OWUI\" project name; also the hardcoded default recipe/egress imports depend on these deployment entries.",
+  "depends_on_specific": "Imports DEFAULT_RECIPE and DEFAULT_EGRESS from remote-backend and agentIdentity/remoteRequest from ./support/fabric-identity; the remote-session tests assert against the owner's specific project/profile/recipe/egress catalog (owui, phishing-reporting, tor-egress) rather than generic fixtures."
+ },
+ {
+  "f": "tests/fabric-cli-endpoint.test.ts",
+  "lines": 242,
+  "kind": "generic",
+  "purpose": "Unit tests for the CLI's Chrome-compatible CDP endpoint server (HTTP /json routes, host/origin checks, websocket relays, idle suspend/resume, and close-reason truncation), run against a fake CDP browser and fake backend.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "tests/fabric-cli-local.integration.test.ts",
+  "lines": 147,
+  "kind": "generic",
+  "purpose": "Integration tests that run the fabric CLI against a local headless Chrome, covering up/down, page actions, tabs, cookie persistence, lazy start, and port conflicts.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "tests/fabric-cli-remote.test.ts",
+  "lines": 145,
+  "kind": "generic",
+  "purpose": "Tests the CLI's remote backend against a scripted fake Fabric API, covering session creation, idempotency, reuse, replacement after TTL, release, queue timeout, failure reporting, and credential errors.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "tests/local-agent-lifecycle.test.ts",
+  "lines": 131,
+  "kind": "generic",
+  "purpose": "Unit tests for the local worker agent's lifecycle: ordering of reverse CDP relay start/stop relative to browser start/stop, teardown when relay startup fails, and fail-closed behavior when no relay is configured.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "tests/managed-browser-provisioner.test.ts",
+  "lines": 475,
+  "kind": "mixed",
+  "purpose": "Tests the worker-manager's managed Chromium lifecycle: Docker browser container creation with seccomp/cap settings, Turnstile guardian gating, profile clone ownership fix, orphan cleanup, leased browser provisioning routes, and restart/reconciliation behavior.",
+  "specific_to": [
+   "Dokploy deployment",
+   "TikTok scraping",
+   "phishing capture"
+  ],
+  "specific_parts": "Hardcoded Dokploy seccomp path (/etc/dokploy/browser-fabric-seccomp/chromium-userns.json) and the browser-fabric-workers network with 172.30.0.x addressing; TikTok-specific identifiers (recipe_tiktok-insights@1, profile_tiktok_managed, profile_tiktok_route, egress_tiktok-proxy-fallback@1, playwright-tiktok runtime, tiktok profile family, the \"TikTok jobs cannot fall back\" test); the phishing recipe recipe_rebrowser-phishing@1 used in the generic CDP lease tests.",
+  "depends_on_specific": "Test fixtures reference the Dokploy seccomp path and worker network, and the TikTok recipe/profile/egress identifiers and the rebrowser-phishing recipe; the underlying test logic depends on the generic executor, scheduler, and controller APIs rather than on those names, so the file is genericizable by swapping fixture identifiers for neutral placeholders."
+ },
+ {
+  "f": "tests/managed-worker-controller.test.ts",
+  "lines": 133,
+  "kind": "mixed",
+  "purpose": "Tests that the managed worker controller revokes CDP capabilities and releases leases when a browser process exits, and releases media attempts when the manager receipt is invalid.",
+  "specific_parts": "Fixture identifiers: recipe_rebrowser-phishing@1, supportedProfileFamilies \"phishing-reporting\", profile_controller/worker_controller refs, recipe_kinoger-media@1, egress_kinoger-proxy-affinity@1, media provider \"Kinoger\" and media.example URLs in the media manifest and prepared source.",
+  "specific_to": [
+   "Kinoger",
+   "phishing capture"
+  ],
+  "depends_on_specific": "The generic controller logic is exercised via fixtures named for the owner's private phishing-reporting and Kinoger media workloads (recipe refs, profile family, egress policy, and provider name); the test structure itself depends only on generic platform modules (scheduler, controller, testkit, ArtifactCollector)."
+ },
+ {
+  "f": "tests/media-artifact-lifecycle.test.ts",
+  "lines": 286,
+  "kind": "mixed",
+  "purpose": "Tests the media job lifecycle: manifest artifact capture, result upload via the worker-manager gateway with signed capabilities and receipts, attempt fencing on requeue, artifact API validation, and project-scoped media manifest endpoints.",
+  "specific_to": [
+   "Kinoger"
+  ],
+  "specific_parts": "The manifest fixture (provider \"Kinoger\", kinoger.example origin/referer, \"Browser Fabric Kinoger fixture\" user-agent, media.example URL) and the recipe/egress refs \"recipe_kinoger-media@1\" and \"egress_kinoger-proxy-affinity@1\". The \"recipe_rebrowser-phishing@1\" recipe reference used to create sessions is also a private workload name. The generic parts are the manifest/result/receipt lifecycle, attempt-fencing checks, and artifact API assertions.",
+  "depends_on_specific": "Imports generic modules (apps/api, apps/worker-manager media-result, @browser-fabric/control-plane, contracts, testkit), but its fixtures and recipe/egress references are Kinoger and phishing-recipe specific, so it would need those values replaced with generic placeholders before the open-source release."
+ },
+ {
+  "f": "tests/media-playback-lifecycle.test.ts",
+  "lines": 400,
+  "kind": "mixed",
+  "purpose": "Integration tests for the media playback lifecycle: encrypted ephemeral source delivery, attempt-bound HLS/direct-media relay, capability-signed gateway forwarding, stale-source rejection, and attempt-based capacity accounting across state reload.",
+  "specific_to": [
+   "Kinoger playback workload"
+  ],
+  "specific_parts": "Recipe ref \"recipe_kinoger-playback@1\", profile family and volume \"kinoger\"/\"profile-kinoger\", fixture provider names \"Kinoger fixture\" and provider.example/cdn.example hostnames, the internal media-worker endpoint http://media-worker.internal:8084, and egress sidecar endpoints fabric-egress-sidecar:11003/11007 and egress policy \"egress_kinoger-proxy-affinity@1\". The generic playback lifecycle mechanism exercised by the tests is not specific.",
+  "depends_on_specific": "The tests build their whole fixture (worker, profile, recipe, egress policy, manifest, and sidecar routing) from Kinoger-specific names and private internal hostnames; generic mechanisms depend on these identifiers only through test fixtures, so they could be renamed to neutral fixtures to make the file generic."
+ },
+ {
+  "f": "tests/media-playback-worker.test.ts",
+  "lines": 251,
+  "kind": "mixed",
+  "purpose": "Tests the media-playback worker end-to-end (manifest capture, job creation, encrypted source input, signed playback gateway URLs, relay through a proxy) and the worker's resilience to heartbeat failures and re-registration.",
+  "specific_to": [
+   "Kinoger"
+  ],
+  "specific_parts": "The recipe ref \"recipe_kinoger-playback@1\", the supported profile family \"kinoger\", the \"Kinoger worker fixture\" provider name, and the \"egress_kinoger-proxy-affinity@1\" egress policy ref. The generic test logic and placeholder hostnames (provider.example, cdn.example) are not specific.",
+  "depends_on_specific": "Imports only generic modules from the control plane, contracts, testkit, and worker/gateway apps; it depends on the Kinoger recipe and egress policy identifiers existing in the seeded catalog, which are private workload config."
+ },
+ {
+  "f": "tests/object-store-s3.test.ts",
+  "lines": 105,
+  "kind": "generic",
+  "purpose": "Unit tests for the S3-backed object store (immutable put/replay/conflict, byte verification on read) and the S3 HTTP client's AWS SigV4 signing and presigned GET, using a fake S3 client and a placeholder MinIO-style endpoint.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "tests/postgres-store.integration.test.ts",
+  "lines": 181,
+  "kind": "mixed",
+  "purpose": "Integration test that runs the PostgreSQL-backed fabric store against a real server, covering job/session lease expiry, cancellation, JSON round-trips, and restart reload.",
+  "specific_to": [
+   "phishing capture"
+  ],
+  "specific_parts": "The fixtures \"recipe_rebrowser-phishing@1\" and \"profile_pg-phishing\" (with volume \"profile-volume-g1\") in the session-lease test tie the file to the private phishing workload; the \"news-browser\" profile family and \"recipe_news-browser-fetch@1\" / news.example URLs are sample workload names that should be renamed to neutral examples before publishing.",
+  "depends_on_specific": "Only test fixture data; the test imports generic packages (@browser-fabric/control-plane, @browser-fabric/testkit) and tests no private infrastructure. Removing or renaming the phishing fixtures makes it fully generic."
+ },
+ {
+  "f": "tests/postgres-store.test.ts",
+  "lines": 203,
+  "kind": "generic",
+  "purpose": "Unit tests for the PostgreSQL state projection of the control plane store (incremental row writes, JSONB binding, event/audit append, legacy snapshot compaction, terminal-history retention, idempotency replay), using a recording fake SQL client.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "tests/principal-capabilities.test.ts",
+  "lines": 88,
+  "kind": "generic",
+  "purpose": "Tests the GET /v1/me capabilities endpoint, verifying that a principal sees only its granted projects, usable profiles, and served recipes, that admins see everything, and that unauthenticated or forged callers are rejected.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "tests/provision-fabric.test.ts",
+  "lines": 267,
+  "kind": "mixed",
+  "purpose": "Tests the provisioning manifest mechanism (parsing, secret-field rejection, idempotent creation, drift detection, and guarded interactive, CDP-bridge, and resize upgrades) against the published example manifest.",
+  "specific_to": [
+   "Kinoger",
+   "phishing capture",
+   "Dokploy deployment"
+  ],
+  "specific_parts": "Fixture values embedded in the tests: recipe_kinoger-playback@1 and the \"kinoger\" profile family (Kinoger workload); the \"Phishing Support\" project name expected in the snapshot assertion (phishing workload); the media playback endpoint http://fabric-worker-media:8084 (owner's deployment); and the reference to deploy/dokploy/provision-manifest.example.json (owner's Dokploy setup). The generic provisioning and upgrade-guard tests themselves are reusable.",
+  "depends_on_specific": "The test file reads deploy/dokploy/provision-manifest.example.json, which is the owner's Dokploy example manifest, and its fixtures hard-code the Kinoger playback recipe, the phishing project name, and the media worker endpoint. The mechanism it exercises does not depend on those names, but the assertions and fixture values do."
+ },
+ {
+  "f": "tests/raw-cdp.integration.test.ts",
+  "lines": 277,
+  "kind": "mixed",
+  "purpose": "Integration tests verifying real Chromium browser-level CDP compatibility with Puppeteer/Playwright, the authenticated CDP gateway relay, and a federated local worker routed through the egress sidecar PAC proxy.",
+  "specific_to": [
+   "phishing capture"
+  ],
+  "specific_parts": "The test named \"relays a federated local worker...\" and its recipe/profile refs (\"recipe_interactive-chromium@1\", \"profile-federated\"), the egress policy \"egress_direct-egress@1\" and listener id \"phishing\", and the browser recipe ref \"recipe_rebrowser-phishing@1\" used in the gateway test; the default macOS Chrome path is also owner-local.",
+  "depends_on_specific": "Imports generic Browser Fabric modules (worker-runtime, control-plane, cdp-gateway, local-agent, egress-sidecar, testkit), and the named egress policy/listener and recipe refs point to the owner's phishing-oriented private setup; the generic CDP compatibility tests are standalone."
+ },
+ {
+  "f": "tests/reverse-relay.test.ts",
+  "lines": 71,
+  "kind": "generic",
+  "purpose": "Unit tests for the reverse CDP relay: socket registry replacement semantics, outbound frame-copy relay between browser and gateway, and that local worker leases use opaque reverse endpoints rather than exposing loopback.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "tests/scheduler-lifecycle.test.ts",
+  "lines": 209,
+  "kind": "mixed",
+  "purpose": "Tests the scheduler's lease lifecycle, one-writer-per-profile rules, idempotency, CDP capability scoping, ephemeral input handling, media-only job capacity, and worker-failure recovery.",
+  "specific_to": [
+   "Kinoger"
+  ],
+  "specific_parts": "Fixture identifiers tied to private workloads: recipe_rebrowser-phishing@1 (phishing workload), egress_tor-egress@1 (Tor egress for phishing), recipe_kinoger-media@1 and egress_kinoger-proxy-affinity@1 plus the \"Kinoger\" provider in the media-manifest test, and the profile_news / news-browser / recipe_news-browser-fetch@1 fixtures. The test logic itself is generic.",
+  "depends_on_specific": "Depends on the testkit fixtures (bootstrapTestScheduler, makeWorker, TEST_PRINCIPAL) and on the specific recipe and egress policy refs above being seeded in bootstrap; those refs would need to be replaced with generic names before open-sourcing."
+ },
+ {
+  "f": "tests/support/fabric-identity.ts",
+  "lines": 23,
+  "kind": "specific",
+  "purpose": "Test fixture that builds a fake principal capability set (agent identity with profiles, recipes, egress and artifact policies) plus a remote browser request for use in tests.",
+  "specific_to": [
+   "Open WebUI (OWUI)",
+   "phishing capture"
+  ],
+  "specific_parts": "profile_owui / project_owui / profile family \"owui\", recipe_owui-browser-controller@1, recipe_phishing-reporting@1 with rebrowser-puppeteer and profile family \"phishing-reporting\", egress_tor-egress@1",
+  "depends_on_specific": "The fixture hardcodes owner-specific workload entries (OWUI profile and recipe, phishing-reporting recipe, Tor egress policy) in the capability fixture; the generic shape of PrincipalCapabilities and BrowserRequest is reusable, but these entries are tied to the private deployment's workloads."
+ },
+ {
+  "f": "tests/support/fake-cdp-browser.ts",
+  "lines": 135,
+  "kind": "generic",
+  "purpose": "A test helper that runs a scripted fake browser-level CDP WebSocket server (Target/Browser/Runtime methods, sessions, events) so endpoint tests can run without launching Chromium.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "tests/turnstile-guardian.test.ts",
+  "lines": 703,
+  "kind": "generic",
+  "purpose": "Unit and optional real-Chromium integration tests for the Turnstile guardian (CDP frame detection, isolated-world probing, bounded clicks, fingerprint injection) and the local Chromium process supervisor, using fake CDP transports and synthetic URLs.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "Only comments reference Kinoger (a shadow-root case previously handled through Patchright/Rebrowser, and a note that the integration test is not Kinoger-specific). No imports or identifiers depend on private infrastructure; the default Chrome path is a local macOS developer path. Those comment references could be reworded before publishing."
+ },
+ {
+  "f": "tests/worker-manager-auth.test.ts",
+  "lines": 93,
+  "kind": "generic",
+  "purpose": "Tests that worker-manager control routes require a worker-specific enrollment secret (hash-verified) alongside mTLS fingerprint headers, and that one worker cannot impersonate another.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "tsconfig.json",
+  "lines": 55,
+  "kind": "generic",
+  "purpose": "TypeScript compiler configuration for the monorepo, defining strict compiler options, Bun types, path aliases for internal packages, and include globs.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "workers/chromium-cdp/Dockerfile",
+  "lines": 19,
+  "kind": "mixed",
+  "purpose": "Builds a Docker image for a Chromium CDP browser worker: installs Chromium/Xvfb, copies the monorepo, runs as a non-root user, and starts the local agent server.",
+  "specific_to": [
+   "Dokploy deployment"
+  ],
+  "specific_parts": "COPY of deploy/dokploy/chromium-launch.sh (Dokploy-specific path) and the bundled workers/chromium-cdp/config/worker.json, which is the owner's worker config; the rest of the Dockerfile is generic.",
+  "depends_on_specific": "Depends on deploy/dokploy/chromium-launch.sh and workers/chromium-cdp/config/worker.json being present in the repo; the image build fails without them, and the Dokploy script is tied to the owner's deployment."
+ },
+ {
+  "f": "workers/chromium-cdp/config/worker.json",
+  "lines": 47,
+  "kind": "mixed",
+  "purpose": "Worker registration/config JSON describing a chromium-cdp worker's identity, endpoints, capabilities, capacity, resource limits, and volume names.",
+  "specific_to": [
+   "OWUI (Open WebUI) provisioning"
+  ],
+  "specific_parts": "recipeRefs \"recipe_owui-browser-controller@1\"; supportedProfileFamilies \"owui\"; volumeNames \"profile_owui\", \"profile_owui-g2\", \"profile_interactive-g2\"; endpoint \"https://worker-agent.internal\" and cdpRelayEndpoint host pattern are placeholders but reflect the owner's internal layout.",
+  "depends_on_specific": "The schema is generic, but this file's values hard-wire the owner's OWUI recipe, profile volume names, and internal worker setup, so it only works in his deployment without edits."
+ },
+ {
+  "f": "workers/chromium-cdp/src/index.ts",
+  "lines": 2,
+  "kind": "generic",
+  "purpose": "Exports a chromium-cdp worker runtime instance built from the generic GenericBrowserRuntime class in the worker-runtime package.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none; it only imports the generic @browser-fabric/worker-runtime package and instantiates it with a generic runtime name."
+ },
+ {
+  "f": "workers/local-interactive/config/worker.json",
+  "lines": 41,
+  "kind": "specific",
+  "purpose": "Local worker configuration declaring its id, control-plane endpoint, CDP relay, capabilities, capacity, and volume names for the owner's own local interactive worker.",
+  "specific_to": [
+   "Open WebUI (OWUI)",
+   "Skyvern",
+   "private deployment"
+  ],
+  "specific_parts": "recipeRefs including recipe_owui-browser-controller@1 and recipe_chatgpt-signup@1; supportedProfileFamilies owui and chatgpt-signup; volumeNames profile_owui and profile_chatgpt_signup; supportsSkyvernCompanion; endpoint https://fabric.internal.example",
+  "depends_on_specific": "Reads as a generic worker schema, but its concrete values (OWUI and ChatGPT signup recipes/profiles, Skyvern companion flag, internal endpoint) are tied to the owner's private workloads and deployment."
+ },
+ {
+  "f": "workers/media-relay/Dockerfile",
+  "lines": 18,
+  "kind": "mixed",
+  "purpose": "Builds a Bun-based container image for the media-relay worker, installing ca-certificates, copying the monorepo packages/apps, installing a locked dependency set, creating a non-root user, and running the local-agent server.",
+  "specific_to": [
+   "media-relay worker"
+  ],
+  "specific_parts": "The worker directory name \"media-relay\", the config path workers/media-relay/config/worker.json, the installed binary fabric-media-relay, and the user name fabric-worker are owner-specific names; the overall Dockerfile pattern is generic.",
+  "depends_on_specific": "Copies workers/media-relay and its config/worker.json and installs the fabric-media-relay binary from workers/media-relay/src, so it cannot build without that private worker's source and config present."
+ },
+ {
+  "f": "workers/media-relay/config/worker.json",
+  "lines": 41,
+  "kind": "specific",
+  "purpose": "Worker node configuration describing a media-relay worker's identity, endpoints, capabilities, and resource limits for the owner's private deployment.",
+  "specific_to": [
+   "Kinoger",
+   "private media-relay worker deployment"
+  ],
+  "specific_parts": "recipeRefs \"recipe_kinoger-media@1\" and \"recipe_kinoger-playback@1\", id \"worker_media_relay\", runtimeFamilies \"media-relay\"/\"media-playback\" tied to the Kinoger workload, and internal hostnames worker-agent.internal and fabric-worker-media",
+  "depends_on_specific": "Recipe references to the Kinoger workload and internal hostnames for the private media worker; the schema shape itself is generic worker config."
+ },
+ {
+  "f": "workers/media-relay/package.json",
+  "lines": 10,
+  "kind": "generic",
+  "purpose": "Package manifest for the media-relay worker, declaring its workspace dependencies on the contracts and control-plane packages.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "none"
+ },
+ {
+  "f": "workers/media-relay/src/egress.ts",
+  "lines": 97,
+  "kind": "generic",
+  "purpose": "Parses credential-free internal proxy sidecar env config and routes media fetch/playback URLs to default or direct-exception proxies by hostname suffix, including an opaque provider-affinity key bound into proxy auth.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "workers/media-relay/src/fabric-media-relay",
+  "lines": 3,
+  "kind": "generic",
+  "purpose": "Shell entrypoint that execs the media-relay worker's Bun server script, passing through arguments.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "The only path reference is /app/workers/media-relay/src/server.ts, which is the repo's own in-tree layout (container path), not a private deployment or workload."
+ },
+ {
+  "f": "workers/media-relay/src/index.ts",
+  "lines": 180,
+  "kind": "generic",
+  "purpose": "Implements a bounded, manually-validated media relay that fetches provider media with range support, redirect validation, size limits, and content-type checks, gated by an egress policy flag.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "workers/media-relay/src/playback-server.ts",
+  "lines": 488,
+  "kind": "mixed",
+  "purpose": "Runs a long-lived media playback worker that polls the worker manager for assignments, decrypts signed-source bundles in memory, and serves a capability-checked private HLS/MP4 relay.",
+  "specific_to": [
+   "Kinoger"
+  ],
+  "specific_parts": "The file header comment (\"Long-lived Kinoger HLS/MP4 playback worker\") names the Kinoger workload; the wording of comments throughout is framed around Kinoger. The default port 8084 and the 0.0.0.0 bind are deployment choices. The core mechanism (MediaPlaybackWorker class, source policy validation, mTLS fetch setup, refresh/supersede logic) is generic.",
+  "depends_on_specific": "Imports the generic media-playback session and egress modules, which are not specific themselves. It depends on the Kinoger workload only through the header comment and naming; the code itself does not reference Kinoger-specific hosts or configuration. Its runtime configuration (worker config file, environment secrets) is supplied by the deployment."
+ },
+ {
+  "f": "workers/media-relay/src/playback-session.ts",
+  "lines": 424,
+  "kind": "generic",
+  "purpose": "Implements an in-memory HLS/direct-media playback relay session that fetches provider resources via a scoped, redirect-validated proxy, rewrites playlists to opaque tokens, normalizes segments, and serves byte ranges without exposing signed URLs or cookies.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": "None directly; it imports generic contracts helpers (FabricError, parseEphemeralMediaUrl, mediaHostnameMatchesAllowedSuffix) and a generic egress routing helper (mediaPlaybackAffinityProxyForUrl). Nothing references the owner's servers, domains, or named workloads."
+ },
+ {
+  "f": "workers/media-relay/src/server.ts",
+  "lines": 149,
+  "kind": "mixed",
+  "purpose": "One-shot media relay worker that reads a manager-provided media source descriptor, fetches the provider response through an egress sidecar, and uploads the stream to a capability-protected manager endpoint, returning only an opaque receipt.",
+  "specific_to": [
+   "Kinoger"
+  ],
+  "specific_parts": "The default egress policy ref \"egress_kinoger-proxy-affinity@1\" in policyFromEnvironment(), which names the private Kinoger workload and proxy-affinity setup; the egressRouting/mediaEgressProxyForUrl sidecar wiring from ./egress is tied to the owner's egress deployment.",
+  "depends_on_specific": "Imports mediaEgressProxyForUrl and mediaEgressRoutingFromEnvironment from ./egress, which encode the owner's sidecar listener setup; the default policy ref references the Kinoger proxy-affinity policy. The generic relay logic depends on these only through environment-driven configuration."
+ },
+ {
+  "f": "workers/patchright/Dockerfile",
+  "lines": 17,
+  "kind": "generic",
+  "purpose": "Builds a container image for the Patchright browser worker: installs Chromium and fonts, copies the monorepo, installs deps with a frozen lockfile, creates a non-root user, and runs the local agent server.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "workers/patchright/config/worker.json",
+  "lines": 53,
+  "kind": "specific",
+  "purpose": "Declares a single patchright worker's identity, endpoints, capabilities, capacity, and named profile volumes for the owner's deployment.",
+  "specific_to": [
+   "Browser Fabric worker inventory (owner's deployment)",
+   "Kinoger workload",
+   "ChatGPT signup workload",
+   "news-browser profiles"
+  ],
+  "specific_parts": "worker id worker_patchright, worker-agent.internal endpoint, recipe refs recipe_patchright-kinoger@1, recipe_chatgpt-signup@1, recipe_kinoger-resolution@1, supportedProfileFamilies (news-browser, kinoger, chatgpt-signup), volumeNames (profile_news_browser*, profile_kinoger*, profile_chatgpt_signup*)",
+  "depends_on_specific": "Hard-coded worker identity and recipe/profile names tied to the owner's Kinoger and ChatGPT signup workloads and his internal worker host; the schema itself (capabilities, capacity, resource limits) is generic but the values are private."
+ },
+ {
+  "f": "workers/patchright/src/index.ts",
+  "lines": 2,
+  "kind": "generic",
+  "purpose": "Exports a patchright browser runtime instance built on the shared GenericBrowserRuntime from the worker-runtime package.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "workers/playwright-tiktok/Dockerfile",
+  "lines": 14,
+  "kind": "mixed",
+  "purpose": "Builds a slim Python container image that runs a Playwright CDP client worker, with a non-root user and the worker config copied in; the browser engine is supplied by the Fabric worker manager rather than the image.",
+  "specific_to": [
+   "TikTok automation"
+  ],
+  "specific_parts": "The directory path workers/playwright-tiktok (in WORKDIR, COPY lines, and CMD), the requirements.lock and config/worker.json file names under that path, and the comment naming the image's purpose. The generic parts are the Python base image pin, the CDP-client-only design, the non-root user setup, and the FABRIC_WORKER_CONFIG_FILE env var.",
+  "depends_on_specific": "Depends on the workers/playwright-tiktok source tree, its requirements.lock and config/worker.json (which likely hold TikTok-specific settings), and its src/server.py entrypoint; the generic Fabric worker config mechanism is used but the image only exists to run the TikTok workload."
+ },
+ {
+  "f": "workers/playwright-tiktok/config/worker.json",
+  "lines": 44,
+  "kind": "specific",
+  "purpose": "Worker configuration for a single playwright-tiktok worker instance, declaring its id, endpoint, capabilities, capacity, and tiktok profile volumes.",
+  "specific_to": [
+   "TikTok automation",
+   "private worker deployment (worker_playwright_tiktok, worker-agent.internal)"
+  ],
+  "specific_parts": "",
+  "depends_on_specific": "Hardcodes the worker id worker_playwright_tiktok, recipes recipe_playwright-tiktok@1 and recipe_tiktok-insights@1, profile families and volumes profile_tiktok and profile_tiktok-g2, and the worker-agent.internal endpoint; the schema is generic but every value ties it to the owner's TikTok workload."
+ },
+ {
+  "f": "workers/playwright-tiktok/requirements.txt",
+  "lines": 5,
+  "kind": "specific",
+  "purpose": "Pins Python dependencies for a worker directory that automates TikTok via Playwright and the TikTokApi library.",
+  "specific_to": [
+   "TikTok automation"
+  ],
+  "specific_parts": "",
+  "depends_on_specific": "The directory name (playwright-tiktok) and the TikTokApi dependency tie the file to the private TikTok workload."
+ },
+ {
+  "f": "workers/playwright-tiktok/src/bridge.py",
+  "lines": 329,
+  "kind": "mixed",
+  "purpose": "Bridges a TikTok creator-sync request to a Fabric-managed Chromium over CDP: resolves a handle, scans a creator's videos, parses them into response models, and manages session/auth state with failure classification.",
+  "specific_to": [
+   "TikTok scraping"
+  ],
+  "specific_parts": "TikTokBridge, normalize_tiktok_handle, _parse_user_info, _parse_video_payload, _fetch_creator_once, fetch_creator (all TikTok-specific logic: tiktok.com URLs, userInfo/stats/video payload shape, login/captcha URL tokens, TIKTOK_MAX_VIDEOS/TIKTOK_SCAN_LIMIT env vars); the generic parts are the CDP attach, env_int helper, safe_* coercion helpers, and session-manager/failure-classification flow.",
+  "depends_on_specific": "Imports TikTok-specific modules (errors, models, session) from the playwright-tiktok worker, which wrap the TikTok API client and the TikTok auth session manager; the file itself is entirely a TikTok scraping workload."
+ },
+ {
+  "f": "workers/playwright-tiktok/src/errors.py",
+  "lines": 173,
+  "kind": "mixed",
+  "purpose": "Defines error types and classification helpers for a TikTok Playwright/CDP bridge, mapping attach and TikTok-side failures to retryable/non-retryable HTTP error responses.",
+  "specific_to": [
+   "TikTok automation"
+  ],
+  "specific_parts": "The TikTokApi import with CaptchaException/EmptyResponseException fallbacks, the TikTok-specific error codes and messages (captcha_required, empty_response_blocked, auth_rebootstrap_required, auth_bootstrap_required, auth_cookies_invalid, \"Fabric controls egress rotation\" wording), the TikTokBridgeError class name, and the import of BridgeDiagnosticsResponse from a TikTok worker models module. The ManagedBrowserAttachError, describe_attach_failure, URL redaction, and StrategyFailure mechanism are generic browser-lease logic.",
+  "depends_on_specific": "Imports TikTokApi exceptions and a TikTok-bridge-specific BridgeDiagnosticsResponse model; the error classification is tailored to TikTok's captcha, cookie/msToken auth, and block responses."
+ },
+ {
+  "f": "workers/playwright-tiktok/src/models.py",
+  "lines": 116,
+  "kind": "mixed",
+  "purpose": "Pydantic request/response schemas for a Playwright-based bridge service that syncs creator account and video stats, including auth-state, cookies, proxies, and diagnostics payloads.",
+  "specific_to": [
+   "TikTok scraping"
+  ],
+  "specific_parts": "CreatorSyncRequest, CreatorSyncResponse, CreatorAccountResponse, CreatorVideoResponse, CreatorVideoStatsResponse (TikTok creator/video schema with ms_token and sec_uid fields), and the playwright-tiktok bridge's specific payload shapes",
+  "depends_on_specific": "Imports nothing project-specific; the TikTok-specific models (ms_token, sec_uid, creator sync types) only make sense for the private TikTok scraping workload, though the generic-looking auth-state/diagnostics/health/error models are reusable patterns."
+ },
+ {
+  "f": "workers/playwright-tiktok/src/monitoring.py",
+  "lines": 55,
+  "kind": "mixed",
+  "purpose": "Provides a JSON log formatter and a configure_json_logging() helper that routes root and uvicorn logs to stdout as structured JSON, redacting exception messages and tracebacks.",
+  "specific_to": [
+   "TikTok automation worker (playwright-tiktok)"
+  ],
+  "specific_parts": "The hardcoded service name \"tiktok-insights\" in JsonLogFormatter.format, and the TIKTOK_LOG_LEVEL environment variable name in configure_json_logging. The comment referencing ephemeral credentials is tied to the TikTok worker's usage.",
+  "depends_on_specific": "Only the service label \"tiktok-insights\" and the TIKTOK_LOG_LEVEL env var name; the rest is generic logging logic that could be reused with a configurable service name and env var."
+ },
+ {
+  "f": "workers/playwright-tiktok/src/native.py",
+  "lines": 163,
+  "kind": "mixed",
+  "purpose": "Executes a TikTok \"collect_insights\" operation by attaching to a Fabric-provisioned Chromium over CDP, handling TikTok auth input, abort/cancel, and sanitizing the result before it leaves the worker.",
+  "specific_to": [
+   "TikTok scraping",
+   "Myrodex bridge"
+  ],
+  "specific_parts": "TikTokNativeExecutor and _auth_state (TikTok msToken/cookie input), _cookie_state (hardcoded .tiktok.com domain), the \"collect_insights\" operation and TikTok maxVideos bounds (TIKTOK_MAX_VIDEOS env), the auth_required/blocked_challenge status mapping keyed to TikTok error codes, the TikTokBridge/models/errors imports, the FABRIC_TIKTOK_REQUEST_AUTH_INPUT env var, and the \"browser_attach_failed\" bridge reason handling. Generic parts are assert_operation_safe, _safe_text, _sanitize_result, and the abort-race pattern around a CDP-attached task.",
+  "depends_on_specific": "Imports TikTokBridge, AuthStateResponse/CookieResponse, and TikTokBridgeError from the private tiktok worker package; assumes the TikTok bridge error code set; the executor is instantiated only by the playwright-tiktok worker. Generic helpers would run unchanged if extracted, but this file cannot run without the TikTok bridge."
+ },
+ {
+  "f": "workers/playwright-tiktok/src/server.py",
+  "lines": 436,
+  "kind": "mixed",
+  "purpose": "Outbound-only mTLS worker loop that registers with the worker-manager, verifies signed assignments, claims leases, requests a lease-scoped CDP browser endpoint, heartbeats, handles encrypted input requests, and reports results.",
+  "specific_to": [
+   "TikTok automation"
+  ],
+  "specific_parts": "Module docstring and directory name (playwright-tiktok); the import of TikTokNativeExecutor from native and its use in execute_assignment; the \"fabric-tiktok-\" task name prefixes; the TikTok-specific comments about Turnstile guardian and provider calls; the TikTok-specific failure messages and status set (blocked_challenge, awaiting_manual, auth_required) tied to TikTok operations.",
+  "depends_on_specific": "Imports TikTokNativeExecutor from the private native module (the TikTokApi executor) and calls it with the operation dict and CDP endpoint; the protocol logic itself depends only on the generic worker-manager API and does not import any TikTok code beyond that executor."
+ },
+ {
+  "f": "workers/playwright-tiktok/src/session.py",
+  "lines": 386,
+  "kind": "mixed",
+  "purpose": "Adapts the TikTokApi Python client to attach to a Fabric-managed Chromium over CDP, borrowing its browser context and managing session lifecycle, auth cookies, and diagnostics.",
+  "specific_to": [
+   "TikTok automation",
+   "Browser Fabric worker manager"
+  ],
+  "specific_parts": "TikTokApi import and create_sessions usage, TIKTOK_SLEEP_AFTER env var, msToken/ms_tokens handling, the \"playwright-tiktok\" worker naming and tiktok logger, and the \"Fabric-owned\"/\"manager-owned\" chromium-only strategy comments; the generic parts are the BorrowedBrowserContext non-closing wrapper, CDP endpoint validation, connect_over_cdp attach, and disconnect logic.",
+  "depends_on_specific": "Imports TikTokApi and TikTok-specific auth fields (ms_token, msToken cookie); reads TIKTOK_SLEEP_AFTER; references Fabric's worker manager and models; the whole module is a TikTok adapter."
+ },
+ {
+  "f": "workers/playwright-tiktok/src/test_native.py",
+  "lines": 420,
+  "kind": "specific",
+  "purpose": "Unit tests for the TikTok native executor, covering TikTok bridge behavior (collect_insights, ms_token/sessionid auth state), CDP attach to a leased Chromium, and worker lease claim/release flow for the TikTok worker.",
+  "specific_to": [
+   "TikTok automation"
+  ],
+  "specific_parts": "",
+  "depends_on_specific": "Imports native, session, server, errors from the playwright-tiktok worker; patches TikTokApi and TikTokBridge; uses collect_insights, ms_token, sessionid cookies, and TikTok creator fixtures throughout."
+ },
+ {
+  "f": "workers/playwright-tiktok/tests/envelopes.ts",
+  "lines": 37,
+  "kind": "mixed",
+  "purpose": "Test helper that generates signed assignments and encrypted input envelopes using the real control-plane TypeScript code, printing JSON for the Python worker tests to check the cross-language contract.",
+  "specific_to": [
+   "TikTok automation"
+  ],
+  "specific_parts": "The workerId constant \"worker_playwright_tiktok\", the file's location under workers/playwright-tiktok (TikTok worker), and the consuming Python tests for that worker. The core mechanism (signing assignments, encrypting input, emitting JSON fixtures, fingerprinting a certificate) is generic.",
+  "depends_on_specific": "Imports the generic AssignmentSigner and encryptInputForWorker from packages/control-plane and packages/client-ts; the worker id and its purpose as fixture generator for the playwright-tiktok worker's Python tests tie it to the private TikTok workload."
+ },
+ {
+  "f": "workers/playwright-tiktok/tests/test_crypto.py",
+  "lines": 136,
+  "kind": "mixed",
+  "purpose": "Tests the signed-assignment and encrypted-input envelope contract between the TypeScript control plane and the Python worker: certificate fingerprint matching, Ed25519 assignment verification, input decryption, and tamper/scope rejection.",
+  "specific_to": [
+   "TikTok automation worker (workers/playwright-tiktok)"
+  ],
+  "specific_parts": "The common name \"worker_playwright_tiktok\" in the certificate fixture, the file location under the playwright-tiktok worker directory, and the reliance on that worker's server module. The envelope and crypto checks themselves are generic.",
+  "depends_on_specific": "It imports the tiktok worker's src/server module and calls envelopes.ts from the same worker directory, so it runs only against that worker's implementation."
+ },
+ {
+  "f": "workers/rebrowser-puppeteer/Dockerfile",
+  "lines": 17,
+  "kind": "generic",
+  "purpose": "Builds a container image for the rebrowser-puppeteer worker: installs Chromium on a pinned Bun base, copies the monorepo, runs as a non-root user, and starts the local agent server.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "workers/rebrowser-puppeteer/config/worker.json",
+  "lines": 44,
+  "kind": "specific",
+  "purpose": "Worker registration config for a rebrowser-puppeteer worker node, declaring its runtime, recipes, capacity, limits, and volumes.",
+  "specific_to": [
+   "phishing capture"
+  ],
+  "specific_parts": "recipeRefs recipe_rebrowser-phishing@1 and recipe_phishing-reporting@1, supportedProfileFamilies phishing-reporting, volumeNames profile_phishing_reporting and profile_phishing_reporting-g2, worker id worker_rebrowser_puppeteer",
+  "depends_on_specific": "The config is tied to the owner's phishing-reporting workload: its recipes, profile families, and persistent profile volumes all exist only for that private phishing capture workload. The generic schema fields (capacity, resourceLimits, cdpRelayEndpoint, health) are reusable, but this file as a whole is a specific deployment instance."
+ },
+ {
+  "f": "workers/rebrowser-puppeteer/src/index.ts",
+  "lines": 2,
+  "kind": "generic",
+  "purpose": "Exports a GenericBrowserRuntime instance named \"rebrowser-puppeteer\" as a thin registration of a worker runtime variant built on the shared worker-runtime package.",
+  "specific_to": [],
+  "specific_parts": "",
+  "depends_on_specific": ""
+ },
+ {
+  "f": "workers/skyvern/Dockerfile",
+  "lines": 17,
+  "kind": "mixed",
+  "purpose": "Builds a container image for a Browser Fabric worker (bun base, installs Chromium, creates non-root user, copies workspace packages and apps, and runs the local-agent server).",
+  "specific_to": [
+   "Skyvern integration"
+  ],
+  "specific_parts": "Path workers/skyvern (directory name and COPY of workers/skyvern and workers/skyvern/config/worker.json into /etc/browser-fabric/worker.json); the skyvern worker name in the file location.",
+  "depends_on_specific": "Copies workers/skyvern/ source and its worker.json config, so it only builds the Skyvern-flavored worker; the generic steps (chromium install, bun install, useradd fabric-worker, CMD) would work for any worker with a different config and directory."
+ },
+ {
+  "f": "workers/skyvern/config/worker.json",
+  "lines": 44,
+  "kind": "specific",
+  "purpose": "Static worker registration config for a single Skyvern-runtime worker, declaring its endpoint, capabilities, recipes, profile family, volumes and resource limits.",
+  "specific_to": [
+   "Skyvern integration",
+   "private worker inventory (worker_skyvern)",
+   "profile_pfp_account volumes"
+  ],
+  "specific_parts": "id \"worker_skyvern\", recipeRefs recipe_skyvern-cdp@1 and recipe_profile-update-skyvern@1, runtimeFamilies \"skyvern\", supportsSkyvernCompanion, supportedProfileFamilies \"pfp-account\", volumeNames profile_pfp_account and profile_pfp_account-g2, endpoint worker-agent.internal",
+  "depends_on_specific": "The file is a concrete worker instance config for the owner's Skyvern worker: it names the Skyvern runtime family, its recipes, the pfp-account profile volumes, and an internal endpoint. The schema shape is generic, but this instance only makes sense in the owner's deployment."
+ },
+ {
+  "f": "workers/skyvern/src/index.ts",
+  "lines": 2,
+  "kind": "mixed",
+  "purpose": "Instantiates a GenericBrowserRuntime under the name \"skyvern\" as the worker entry point for the Skyvern browser-automation integration.",
+  "specific_to": [
+   "Skyvern integration"
+  ],
+  "specific_parts": "The runtime name string \"skyvern\" and the exported identifier skyvernRuntime tie it to the private Skyvern workload. The GenericBrowserRuntime class import itself is generic.",
+  "depends_on_specific": "Nothing beyond the generic GenericBrowserRuntime from @browser-fabric/worker-runtime; the file exists only to register the Skyvern worker."
+ }
+]

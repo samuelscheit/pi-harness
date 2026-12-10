@@ -53,7 +53,10 @@ export function compactionCost(
 	if (summarized <= 0) return undefined;
 	const summary = Math.min(SUMMARY_MAX_TOKENS, summarized * SUMMARY_SHARE);
 	const keptTokens = keepTokens + summary;
-	return { keptTokens, cost: contextTokens * prices.summaryInput + summary * prices.summaryOutput + keptTokens * prices.write };
+	return {
+		keptTokens,
+		cost: contextTokens * prices.summaryInput + summary * prices.summaryOutput + keptTokens * prices.write,
+	};
 }
 
 /** Dollars compacting now saves over the expected rest of the session; negative when it costs more. */

@@ -43,7 +43,13 @@ async function start(): Promise<Harness> {
 
 const events = (h: Harness) => h.eventsOfType("background_work");
 const ids = (h: Harness) => events(h).map((e) => e.items.map((item) => item.id));
-const item = (id: string, extra: Partial<BackgroundWorkItem> = {}): BackgroundWorkItem => ({ id, kind: "call", label: `bash: ${id}`, startedAt: 1000, ...extra });
+const item = (id: string, extra: Partial<BackgroundWorkItem> = {}): BackgroundWorkItem => ({
+	id,
+	kind: "call",
+	label: `bash: ${id}`,
+	startedAt: 1000,
+	...extra,
+});
 
 describe("setBackgroundWork", () => {
 	test("emits the items of all keys and their number, only when they change", async () => {

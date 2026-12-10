@@ -3,7 +3,12 @@
 // boundary: once the run settles. Extension factories run again on each reload, so a module-level
 // `version` stands for a new release of the extension's code.
 
-import { fauxAssistantMessage, fauxToolCall, getSystemMessageText, type TranscriptContext } from "@earendil-works/pi-ai";
+import {
+	fauxAssistantMessage,
+	fauxToolCall,
+	getSystemMessageText,
+	type TranscriptContext,
+} from "@earendil-works/pi-ai";
 import { getApiProvider, registerApiProvider } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
 import { afterEach, describe, expect, test } from "vitest";
@@ -101,9 +106,12 @@ async function start(): Promise<Harness> {
 	return harness;
 }
 
-const call = (args: Record<string, boolean>) => fauxAssistantMessage([fauxToolCall("probe", args)], { stopReason: "toolUse" });
+const call = (args: Record<string, boolean>) =>
+	fauxAssistantMessage([fauxToolCall("probe", args)], { stopReason: "toolUse" });
 const toolTexts = (h: Harness) =>
-	h.session.messages.flatMap((m) => (m.role === "toolResult" ? m.content.map((c) => (c.type === "text" ? c.text : "")) : []));
+	h.session.messages.flatMap((m) =>
+		m.role === "toolResult" ? m.content.map((c) => (c.type === "text" ? c.text : "")) : [],
+	);
 /** The system prompt text a request saw: its system messages joined. */
 const systemText = (context: TranscriptContext) =>
 	context.messages

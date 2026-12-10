@@ -30,7 +30,8 @@ describe("compactionSaving", () => {
 		const small = { ...base, contextTokens: 28_000 };
 		const kept = 22_000;
 		const expected =
-			30 * 28_000 * prices.read - (28_000 * prices.summaryInput + 2_000 * prices.summaryOutput + kept * prices.write + 30 * kept * prices.read);
+			30 * 28_000 * prices.read -
+			(28_000 * prices.summaryInput + 2_000 * prices.summaryOutput + kept * prices.write + 30 * kept * prices.read);
 		expect(compactionSaving(small)).toBeCloseTo(expected, 12);
 	});
 
