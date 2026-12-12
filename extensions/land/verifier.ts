@@ -624,7 +624,7 @@ export class Verifier {
 
 	/** One step; what it did. */
 	async tick(): Promise<"started" | "round" | "blocked" | "full" | "idle"> {
-		if (this.config.mode === "local") for (const note of await recoverMoves(this.repo, this.commonDir)) this.log(note);
+		for (const note of await recoverMoves(this.repo, this.commonDir)) this.log(note);
 		await this.flush();
 		const tip = await this.target();
 		if (!this.state.verified) {

@@ -210,7 +210,7 @@ async function main(): Promise<number> {
 		}
 		if (sub === "install") {
 			const config = loadConfig(repo);
-			if (config.mode === "local") console.log(await installGuard(repo, config.target));
+			console.log(await installGuard(repo, config.target));
 			mkdirSync(join(homedir(), ".pi", "agent", "land", basename(repo)), { recursive: true });
 			const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: homedir(), LANG: process.env.LANG ?? "en_US.UTF-8", T3CODE_CLI_PATH: t3Cli() };
 			writeFileSync(plistPath(repo), plist(repo, process.execPath, harnessCli(), env));

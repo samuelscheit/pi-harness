@@ -1,11 +1,11 @@
-// The guard of a local-mode target: a `reference-transaction` hook in the repository's shared hooks
+// The guard of a landing target: a `reference-transaction` hook in the repository's shared hooks
 // that refuses every move of `refs/heads/<target>` that is not a landing's (move.ts sets LAND_MOVE).
 // In law-formalization's shared repository agents kept committing straight onto main (reflog
 // `commit:` entries after land was the rule, 06.12.2026): their commits had no landing record, so a
-// red they caused named nobody. `LAND_DIRECT=1` lets a person move it on purpose; such a move is
-// logged with its T3 thread (`land-direct.jsonl`), and the fix request of a red it caused names that
-// thread. Not installed for push mode, where the target is the remote's and a person pulls into the
-// local branch.
+// red they caused named nobody. In push mode, direct commits on local main also diverge it from
+// `remote/<target>`, stopping `land`'s `moveBranch` fast-forward from following. `LAND_DIRECT=1`
+// lets a person move it on purpose; such a move is logged with its T3 thread (`land-direct.jsonl`),
+// and the fix request of a red it caused names that thread.
 
 import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { afterEach, describe, test } from "node:test";
 import { affectedCommands, type Checkout } from "../extensions/land/affected.ts";
 import { parseConfig } from "../extensions/land/config.ts";
+import { installGuard } from "../extensions/land/guard.ts";
 import { describeLanding, land } from "../extensions/land/land.ts";
 import { holderAlive, holdForLife, processStart, withLock } from "../extensions/land/git.ts";
 import { landingOf, readLandings, redPath } from "../extensions/land/ledger.ts";
@@ -353,17 +354,32 @@ describe("land, push mode", () => {
 		assert.equal(readLandings(common(f))[0]!.mode, "push");
 	});
 
-	test("lands from main itself (ahead of origin/main) and keeps a diverged local main", async () => {
+	test("refuses landing from main itself, lets worktree landings fast-forward past the guard, and keeps a diverged local main", async () => {
 		const f = setup({ mode: "push" }, { push: true });
-		commit(f.main, { "m.txt": "m\n" });
+		assert.match(await installGuard(f.main, "main"), /guard installed/);
+		// Direct commit on local main is blocked by the guard.
+		write(f.main, { "m.txt": "m\n" });
+		git(f.main, "add", "m.txt");
+		assert.throws(() => git(f.main, "commit", "-qm", "direct on main"), /moves only with `land`/);
+		git(f.main, "reset", "-q", "m.txt");
+		rmSync(join(f.main, "m.txt"));
+		// Landing directly from main is refused even in push mode.
 		const onMain = await land({ cwd: f.main });
-		assert.equal(onMain.status, "landed", describeLanding(onMain));
-		assert.equal(git(f.remote!, "rev-parse", "main"), git(f.main, "rev-parse", "main"));
-		// Local main with a commit the remote lacks: a landing from a worktree leaves it alone and says so.
-		commit(f.main, { "local-only.txt": "x\n" });
-		const wt = f.worktree("feature");
-		commit(wt, { "a.txt": "a\n" });
-		const result = await land({ cwd: wt });
+		assert.equal(onMain.status, "refused");
+		assert.match(describeLanding(onMain), /is on main itself/);
+		// A worktree landing pushes to origin/main and fast-forwards local main past the guard.
+		const wt1 = f.worktree("feature-1");
+		commit(wt1, { "ok.txt": "ok\n" });
+		const first = await land({ cwd: wt1 });
+		assert.equal(first.status, "landed", describeLanding(first));
+		assert.equal(git(f.main, "rev-parse", "main"), git(f.remote!, "rev-parse", "main"));
+		// Local main moved on purpose (LAND_DIRECT=1) with a commit the remote lacks: a worktree landing leaves it alone and says so.
+		write(f.main, { "local-only.txt": "x\n" });
+		git(f.main, "add", "local-only.txt");
+		execFileSync("git", ["-C", f.main, "commit", "-qm", "local only"], { env: { ...process.env, LAND_DIRECT: "1" } });
+		const wt2 = f.worktree("feature-2");
+		commit(wt2, { "a.txt": "a\n" });
+		const result = await land({ cwd: wt2 });
 		assert.equal(result.status, "landed");
 		assert.match(describeLanding(result), /local main .* has commits origin\/main lacks/);
 	});

@@ -127,7 +127,7 @@ export async function land(options: LandOptions): Promise<LandResult> {
 	if (dirty.length)
 		return { status: "refused", reason: `${top} has uncommitted changes to tracked files; commit them (or move them aside) first:\n${dirty.slice(0, 15).join("\n")}${dirty.length > 15 ? `\n… ${dirty.length - 15} more` : ""}` };
 	const branch = (await git(top, ["symbolic-ref", "--quiet", "--short", "HEAD"], { check: false })).stdout.trim() || null;
-	if (mode === "local" && branch === target) return { status: "refused", reason: `${top} is on ${target} itself: commit on a branch of your own worktree and land that` };
+	if (branch === target) return { status: "refused", reason: `${top} is on ${target} itself: commit on a branch of your own worktree and land that` };
 	const trackingRef = `refs/remotes/${remote}/${target}`;
 	const maxAttempts = options.maxAttempts ?? 8;
 	const notes: string[] = [];
