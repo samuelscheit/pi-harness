@@ -64,7 +64,7 @@ declare function llm(prompt: string, options?: { model?: string; system?: string
  * stop the run. Answers are journaled and replayed on resume.
  */
 declare function delegate(params?: {
-	target?: { model?: string; providerInstanceId?: string; options?: Record<string, unknown> };
+	target?: { model?: string; providerInstanceId?: string; driverKind?: string; options?: Record<string, unknown> };
 	title?: string;
 	role?: "implementation" | "research" | "review" | "design" | "test" | "general";
 	isolation?: "shared" | "worktree";

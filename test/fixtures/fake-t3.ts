@@ -24,8 +24,13 @@ export interface Call {
 	args: Record<string, unknown>;
 }
 
+export interface FakeT3Options {
+	/** Optional `orchestrator_capabilities` payload returned when tools query T3 providers. */
+	capabilities?: Record<string, unknown>;
+}
+
 /** Each started or sent run takes the next scripted child run. `executeTool` is a Pi session's (`mcp__t3-code__<name>`). */
-export function fakeT3(agentDir: string, runs: ChildRun[]) {
+export function fakeT3(agentDir: string, runs: ChildRun[], fakeOptions: FakeT3Options = {}) {
 	const calls: Call[] = [];
 	let threads = 0;
 	const hang = (signal?: AbortSignal) => new Promise<never>((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason), { once: true }));
@@ -51,15 +56,20 @@ export function fakeT3(agentDir: string, runs: ChildRun[]) {
 		calls.push({ name: bare, args: a });
 		const data = (value: Record<string, unknown>) => ({ result: { content: [{ type: "text" as const, text: JSON.stringify(value) }], structuredContent: value }, isError: false });
 		switch (bare) {
+			case "orchestrator_capabilities":
+				if (fakeOptions.capabilities) return data(fakeOptions.capabilities);
+				throw new Error(`unexpected ${name}`);
 			case "delegate_task": {
 				threads++;
 				play(String(a.task));
 				if (current.delayMs) await new Promise((resolve) => setTimeout(resolve, current.delayMs));
+				const target = (a.target && typeof a.target === "object" ? a.target : {}) as { providerInstanceId?: unknown };
 				return data({
 					taskId: `task-${threads}`,
 					childThreadId: `thread-${threads}`,
 					link: `t3://thread-${threads}`,
 					childRunId: "run-1",
+					...(typeof target.providerInstanceId === "string" ? { providerInstanceId: target.providerInstanceId } : {}),
 					status: current.hang ? "running" : (current.status ?? "completed"),
 					waitTimedOut: current.hang === true,
 				});

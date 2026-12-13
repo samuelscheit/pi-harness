@@ -19,7 +19,7 @@ import { type ExtensionAPI, type ExtensionContext, getAgentDir, ModelRuntime } f
 import { Type } from "typebox";
 import { callKind } from "../lib/call-kind.ts";
 import { shellEffect } from "../metrics/shell.ts";
-import { contextT3, type T3 } from "../workflow/t3.ts";
+import { contextT3, isPiInstance, type T3 } from "../workflow/t3.ts";
 import { ask, disposeExplorers, EXPLORER_MODEL, type Report } from "./explorer.ts";
 import { type ExploreHarness, resolveExplorerTarget } from "./model.ts";
 import { renderSelection, type Selection, type Shown, selectRanges } from "./ranges.ts";
@@ -41,7 +41,7 @@ export const EXPLORE_PARAMETERS = Type.Object({
 	question: Type.String({ description: "One specific question, with what you need it for (e.g. 'Where is the session's cost computed and which callers pass it to the UI? I need to add a currency field.')." }),
 	paths: Type.Optional(Type.Array(Type.String(), { description: "Files or directories to start from, if you know them." })),
 	budget_tokens: Type.Optional(Type.Integer({ minimum: 500, maximum: 60_000, description: `Most tokens of code ranges to return, default ${DEFAULT_BUDGET}.` })),
-	model: Type.Optional(Type.String({ description: "Optional model override for this explorer call (e.g. 'anthropic/claude-haiku-5-5', 'antigravity/gemini-4-hydrogen', 'gateway/gpt-6-luna')." })),
+	model: Type.Optional(Type.String({ description: "Optional model/provider override for this explorer call (e.g. 'anthropic/claude-haiku-5-5', 'antigravity/gemini-4-hydrogen', 'codex/gpt-6.2-sol', 'google-ai-ultra/gemini-4-hydrogen'). Any enabled T3 provider instance or driverKind works." })),
 });
 
 export const exploreQuestion = (question: string, paths?: readonly string[]) => (paths?.length ? `${question}\n\nStart from: ${paths.join(", ")}` : question);
@@ -99,10 +99,12 @@ export interface ExplorerCall {
 /** Ask one question of the caller's explorer: a t3 child thread inside t3, an in-process session elsewhere. Pi's tool and agy's MCP server both call this. */
 export async function askExplorer(call: ExplorerCall, question: string, signal?: AbortSignal): Promise<{ report: Report; sessionId: string; explorer: string; link: boolean; turns: number }> {
 	const { sessionId, cwd, agentDir, options } = call;
+	const capabilities = call.t3 ? await call.t3.capabilities(signal) : undefined;
 	const target = resolveExplorerTarget({
 		harness: call.harness,
 		callerModel: call.callerModel,
 		overrideModel: call.modelOverride ?? options.model,
+		...(capabilities ? { capabilities } : {}),
 	});
 	if (call.t3) {
 		return askT3(
@@ -121,7 +123,7 @@ export async function askExplorer(call: ExplorerCall, question: string, signal?:
 	}
 	const runtime = await (options.modelRuntime ?? defaultRuntime)();
 	signal?.throwIfAborted();
-	const inProcessModel = target.providerInstanceId === "pi" ? target.model : EXPLORER_MODEL;
+	const inProcessModel = isPiInstance(target.providerInstanceId) ? target.model : EXPLORER_MODEL;
 	const result = await ask(
 		sessionId,
 		{

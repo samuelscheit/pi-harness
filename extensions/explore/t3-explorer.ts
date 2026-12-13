@@ -42,10 +42,11 @@ export const REPORT_SCHEMA = {
 	required: ["answer"],
 } as const;
 
-/** Instructions inlined into the first message for non-Pi providers (e.g. Antigravity), which do not run Pi's `child.ts` extension. */
+/** Instructions inlined into the first message for non-Pi providers (e.g. Antigravity, Codex, Claude), which do not run Pi's `child.ts` extension. */
 export const NATIVE_INSTRUCTIONS = [
 	T3_SYSTEM,
 	"Do not call `explore` — you are the explorer. Inspect files directly using your read, search, and command tools.",
+	"If `submit_result` is not among your tools, reply directly with your concise answer and exact `path:line` references.",
 	`\`submit_result\` JSON Schema:\n${JSON.stringify(REPORT_SCHEMA, null, 2)}`,
 ].join("\n\n");
 
@@ -119,7 +120,8 @@ export async function askT3(sessionId: string, env: T3ExplorerEnv, question: str
 			// Pi children (which read it per run) and non-Pi children (`submit_result` via `specOfThread`) find it.
 			explorer.spec = { ...explorer.spec, run: n };
 			writeSpec(dir, explorer.spec);
-			explorer.child ??= new T3Child(env.t3, { title: `explore: ${headline(question).slice(0, 60)}`, role: "research", target: { providerInstanceId, model, options: t3Options } });
+			const target = { providerInstanceId, model, ...(Object.keys(t3Options).length ? { options: t3Options } : {}) };
+			explorer.child ??= new T3Child(env.t3, { title: `explore: ${headline(question).slice(0, 60)}`, role: "research", target });
 			const body = nativeProvider && n === 1 ? `${NATIVE_INSTRUCTIONS}\n\nQuestion:\n${message}` : message;
 			await explorer.child.run(delegationMessage(explorer.spec, n, body), `${explorer.spec.id}-run-${n}`, signal, (ids) => {
 				if (ids.threadId && (explorer.spec.threadId !== ids.threadId || explorer.spec.run !== n)) {

@@ -14,7 +14,7 @@ import explore, { type ExploreDetails } from "../extensions/explore/index.ts";
 import { disposeT3Explorers, NATIVE_INSTRUCTIONS, T3_SYSTEM } from "../extensions/explore/t3-explorer.ts";
 import { delegationsDir, parseMarker, readSpec } from "../extensions/workflow/delegation.ts";
 import { T3_DELEGATE } from "../extensions/workflow/t3.ts";
-import { type ChildRun, fakeT3 as fakeT3In } from "./fixtures/fake-t3.ts";
+import { type ChildRun, type FakeT3Options, fakeT3 as fakeT3In } from "./fixtures/fake-t3.ts";
 
 let dir: string;
 let repo: string;
@@ -26,7 +26,7 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-const fakeT3 = (runs: ChildRun[]) => fakeT3In(dir, runs);
+const fakeT3 = (runs: ChildRun[], options?: FakeT3Options) => fakeT3In(dir, runs, options);
 
 /** The explore tool as registered, and a context for it inside t3 (or outside, without delegate_task). */
 function exploreTool() {
@@ -165,5 +165,79 @@ describe("explore in t3", () => {
 		assert.equal(second.content[0]!.text, "plain text fallback answer");
 		const updatedSpec = readSpec(delegationsDir(dir), spec.id)!;
 		assert.equal(updatedSpec.run, 2);
+	});
+
+	test("resolves disabled default provider to enabled instance via orchestrator_capabilities, shares pool across aliases, and supports codex", async () => {
+		const capabilities = {
+			inheritedProviderInstanceId: "pi",
+			providers: [
+				{
+					providerInstanceId: "antigravity",
+					driverKind: "antigravity",
+					models: [],
+					canRunChildTask: false,
+					canRunCrossProviderChildTask: false,
+					constraints: ["Provider instance is disabled."],
+				},
+				{
+					providerInstanceId: "antigravity_yunite",
+					driverKind: "antigravity",
+					models: [{ id: "gemini-4-hydrogen", options: [{ id: "thought_level", values: ["low", "medium", "high"] }] }],
+					canRunChildTask: true,
+					canRunCrossProviderChildTask: true,
+					constraints: [],
+				},
+				{
+					providerInstanceId: "codex",
+					driverKind: "codex",
+					models: [{ id: "gpt-6.2-sol", options: [{ id: "reasoningEffort", values: ["low", "medium", "high"] }] }],
+					canRunChildTask: true,
+					canRunCrossProviderChildTask: true,
+					constraints: [],
+				},
+				{
+					providerInstanceId: "pi",
+					driverKind: "pi",
+					models: [{ id: "anthropic/claude-haiku-5-5", options: [{ id: "thinking", values: ["low", "medium"] }] }],
+					canRunChildTask: true,
+					canRunCrossProviderChildTask: true,
+					constraints: [],
+				},
+			],
+		};
+		const t3 = fakeT3(
+			[
+				{ result: { answer: "from yunite 1", ranges: "" }, done: false },
+				{ result: { answer: "from yunite 2", ranges: "" }, done: false },
+				{ noState: true, summary: "from codex plain text" },
+			],
+			{ capabilities },
+		);
+		const tool = exploreTool();
+		const ctx = context(t3.executeTool);
+
+		const first = await tool.execute("call-1", { question: "q1", model: "antigravity/gemini-4-hydrogen" }, undefined, undefined, ctx);
+		assert.equal(first.content[0]!.text, "from yunite 1");
+
+		// Alias `agy/gemini-4-hydrogen` resolves to the same `antigravity_yunite:gemini-4-hydrogen` pool and reuses the warm thread.
+		const second = await tool.execute("call-2", { question: "q2", model: "agy/gemini-4-hydrogen" }, undefined, undefined, ctx);
+		assert.equal(second.content[0]!.text, "from yunite 2");
+
+		const third = await tool.execute("call-3", { question: "q3", model: "codex/gpt-6.2-sol" }, undefined, undefined, ctx);
+		assert.equal(third.content[0]!.text, "from codex plain text");
+
+		const starts = t3.named("delegate_task");
+		assert.equal(starts.length, 2, "antigravity + agy share one thread; codex starts its own");
+		assert.deepEqual(starts[0]!.args.target, {
+			providerInstanceId: "antigravity_yunite",
+			model: "gemini-4-hydrogen",
+			options: { thought_level: "low" },
+		});
+		assert.deepEqual(starts[1]!.args.target, {
+			providerInstanceId: "codex",
+			model: "gpt-6.2-sol",
+			options: { reasoningEffort: "low" },
+		});
+		assert.equal(t3.named("t3_thread_send").length, 1, "second call reused the antigravity_yunite thread");
 	});
 });

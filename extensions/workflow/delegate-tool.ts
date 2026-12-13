@@ -23,10 +23,18 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { modelFinder } from "../template/index.ts";
 import { templateNames, templateUse } from "../template/store.ts";
 import { DELEGATE_EXTENSION, type DelegationSpec, delegationsDir, prepareDelegation, readSpec, writeSpec } from "./delegation.ts";
-import { T3_DELEGATE } from "./t3.ts";
+import { fetchCapabilitiesFromEnv, parseCapabilities, resolveT3Target, type T3Capabilities, type T3TargetInput } from "./t3-providers.ts";
+import { T3_DELEGATE, T3_PREFIX } from "./t3.ts";
 
 /** The bridge also registers each tool under a hidden canonical name. */
 export const DELEGATE_TOOLS = new Set([T3_DELEGATE, T3_DELEGATE.replace("mcp__t3-code__", "mcp__t3_code__")]);
+const CAPABILITIES_TOOLS = new Set([`${T3_PREFIX}orchestrator_capabilities`, `${T3_PREFIX.replace("t3-code", "t3_code")}orchestrator_capabilities`]);
+const CAPABILITIES_TTL_MS = 60_000;
+
+export interface ExtendDelegateOptions {
+	/** Optional capabilities loader override (tests). Default: fetch from T3 MCP env vars when not yet cached. */
+	loadCapabilities?: () => Promise<T3Capabilities | undefined>;
+}
 
 /** `template`'s description with the templates usable here. */
 export const templateDescription = (names: readonly string[]) =>
@@ -50,11 +58,25 @@ export function extendDelegateSchemas(pi: Pick<ExtensionAPI, "getAllTools">, tem
 }
 
 /** `specOf`: the calling session's own delegation spec: a fork of it keeps its system prompt and tools. */
-export function extendDelegateTool(pi: ExtensionAPI, agentDir: string, specOf: (ctx: ExtensionContext) => DelegationSpec | undefined): void {
+export function extendDelegateTool(
+	pi: ExtensionAPI,
+	agentDir: string,
+	specOf: (ctx: ExtensionContext) => DelegationSpec | undefined,
+	options: ExtendDelegateOptions = {},
+): void {
 	const extend = (_event: unknown, ctx: ExtensionContext) => void extendDelegateSchemas(pi, templateNames(ctx.cwd, agentDir));
 	pi.on("session_start", extend);
 	pi.on("before_agent_start", extend);
 	pi.on("turn_start", extend);
+
+	/** Cached T3 capabilities from `orchestrator_capabilities` tool results or direct MCP lookup. */
+	let cachedCaps: { at: number; value: T3Capabilities } | undefined;
+	const loadCapabilities = async (): Promise<T3Capabilities | undefined> => {
+		if (cachedCaps && Date.now() - cachedCaps.at < CAPABILITIES_TTL_MS) return cachedCaps.value;
+		const loaded = await (options.loadCapabilities ?? fetchCapabilitiesFromEnv)();
+		if (loaded) cachedCaps = { at: Date.now(), value: loaded };
+		return loaded;
+	};
 
 	/** The spec each call in flight prepared, by tool call. */
 	const specs = new Map<string, string>();
@@ -63,6 +85,12 @@ export function extendDelegateTool(pi: ExtensionAPI, agentDir: string, specOf: (
 		const input = event.input as Record<string, unknown>;
 		let prepared: Record<string, unknown>;
 		try {
+			if (input.target && typeof input.target === "object" && !Array.isArray(input.target)) {
+				const caps = await loadCapabilities();
+				if (caps) {
+					input.target = resolveT3Target(input.target as T3TargetInput, caps).target;
+				}
+			}
 			const own = input.fork === true && input.forkThreadId === undefined ? specOf(ctx) : undefined;
 			const template = typeof input.template === "string" ? await templateUse(input.template, ctx.cwd, agentDir, modelFinder((provider, id) => ctx.modelRegistry.find(provider, id))) : undefined;
 			const delegation = prepareDelegation(input, delegationsDir(agentDir), { callerSessionId: ctx.sessionManager.getSessionId(), ...(own ? { inherit: own } : {}), ...(template ? { template } : {}) });
@@ -77,6 +105,10 @@ export function extendDelegateTool(pi: ExtensionAPI, agentDir: string, specOf: (
 		Object.assign(input, prepared);
 	});
 	pi.on("tool_result", (event) => {
+		if (CAPABILITIES_TOOLS.has(event.toolName) && !event.isError) {
+			const caps = capabilitiesOf(event.content);
+			if (caps) cachedCaps = { at: Date.now(), value: caps };
+		}
 		const id = specs.get(event.toolCallId);
 		if (id === undefined) return;
 		specs.delete(event.toolCallId);
@@ -84,6 +116,20 @@ export function extendDelegateTool(pi: ExtensionAPI, agentDir: string, specOf: (
 		const spec = readSpec(delegationsDir(agentDir), id);
 		if (threadId && spec) writeSpec(delegationsDir(agentDir), { ...spec, threadId, run: 1 });
 	});
+}
+
+/** Parse T3 capabilities from an `orchestrator_capabilities` tool result's text blocks. */
+function capabilitiesOf(content: readonly { type: string; text?: string }[]): T3Capabilities | undefined {
+	for (const block of content) {
+		if (block.type !== "text" || !block.text) continue;
+		try {
+			const parsed = parseCapabilities(JSON.parse(block.text));
+			if (parsed) return parsed;
+		} catch {
+			// Not JSON.
+		}
+	}
+	return undefined;
 }
 
 /** The child's thread in t3's delegate_task answer (JSON text), if it names one. */

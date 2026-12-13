@@ -32,6 +32,10 @@
 import { type ExtensionToolContext, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { blockText, mcpAnswer } from "../lib/t3-result.ts";
 import type { ParentTurn } from "./parent-turn.ts";
+import { parseCapabilities, resolveT3Target, type T3Capabilities, type T3TargetInput } from "./t3-providers.ts";
+
+export type { ResolvedT3Target, T3Capabilities, T3ModelOption, T3ProviderCapability, T3ProviderModel, T3TargetInput } from "./t3-providers.ts";
+export { defaultLowEffortOptions, parseCapabilities, resolveT3Target } from "./t3-providers.ts";
 
 export const T3_PREFIX = "mcp__t3-code__";
 export const T3_DELEGATE = `${T3_PREFIX}delegate_task`;
@@ -167,11 +171,15 @@ export function contextT3(ctx: Pick<ExtensionToolContext, "tools" | "executeTool
 	return new T3(t3CallVia(execute), { waitMs: t3WaitMs(ctx.cwd, agentDir), ...options });
 }
 
+/** How long a `T3` instance caches `orchestrator_capabilities`. */
+const CAPABILITIES_TTL_MS = 60_000;
+
 /** t3 for one workflow run: its tools, called by their bare names; transport failures are repeated. */
 export class T3 {
 	readonly call: T3Call;
 	readonly waitMs: number;
 	private readonly parent: ParentTurn | undefined;
+	private capabilitiesCache: { at: number; promise: Promise<T3Capabilities | undefined> } | undefined;
 
 	constructor(call: T3Call, options: T3Options = {}) {
 		this.waitMs = options.waitMs ?? MAX_WAIT_MS;
@@ -198,6 +206,25 @@ export class T3 {
 				}
 			}
 		};
+	}
+
+	/** Read T3's `orchestrator_capabilities` (cached per T3 instance); returns undefined when unavailable. */
+	capabilities(signal?: AbortSignal): Promise<T3Capabilities | undefined> {
+		if (this.capabilitiesCache && Date.now() - this.capabilitiesCache.at < CAPABILITIES_TTL_MS) {
+			return this.capabilitiesCache.promise;
+		}
+		const callSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000);
+		const entry = {
+			at: Date.now(),
+			promise: this.call("orchestrator_capabilities", {}, callSignal)
+				.then((data) => parseCapabilities(data))
+				.catch(() => {
+					if (this.capabilitiesCache === entry) this.capabilitiesCache = undefined;
+					return undefined;
+				}),
+		};
+		this.capabilitiesCache = entry;
+		return entry.promise;
 	}
 
 	/** Start a task: `attempt` (one delegate_task call), repeated while t3 has no active run of the calling thread. */
@@ -304,9 +331,18 @@ export class T3Child {
 	 */
 	async run(message: string, requestId: string, signal: AbortSignal, started: (ids: T3ChildIds) => void): Promise<void> {
 		if (!this.threadId) {
+			// Resolve target against T3's enabled provider instances (e.g. disabled `antigravity` -> enabled `antigravity_yunite`).
+			let params = this.params;
+			if (params.target && typeof params.target === "object" && !Array.isArray(params.target)) {
+				const capabilities = await this.t3.capabilities(signal);
+				if (capabilities) {
+					const resolved = resolveT3Target(params.target as T3TargetInput, capabilities);
+					params = { ...params, target: resolved.target };
+				}
+			}
 			// A call is not aborted with the run: t3 creates the task anyway, and only its id lets a cancel reach it.
 			// Waiting for an active run of the parent thread is: t3 created nothing then.
-			const args = { ...this.params, task: message, mode: "wait", timeoutMs: START_WAIT_MS, clientRequestId: requestId };
+			const args = { ...params, task: message, mode: "wait", timeoutMs: START_WAIT_MS, clientRequestId: requestId };
 			const task = await this.t3.start(() => this.t3.call("delegate_task", args, AbortSignal.timeout(START_WAIT_MS + 60_000)), signal);
 			this.taskId = str(task.taskId);
 			this.threadId = str(task.childThreadId);
