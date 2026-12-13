@@ -39,10 +39,8 @@ import { AGY_PLUGINS_DIRNAME, buildAgyPlugin, installPostCommitHook, installTool
 import { fetchGatewayListing, GATEWAY_PROVIDER, gatewayModels, readModelsJson, writeModelsJson } from "../extensions/lib/gateway.ts";
 import { piLink } from "../extensions/lib/pi-build.ts";
 import { currentLink, deploy, harnessDir } from "../extensions/lib/release.ts";
-import { LAUNCH_AGENT, launchAgent } from "./patch-t3.ts";
-
 const KEYCHAIN_SERVICE = "pi-harness-gateway";
-const T3_APP = "/Applications/T3 Code (Nightly).app";
+const LEGACY_PATCH_T3_AGENT = "com.pi-harness.patch-t3";
 // Compact only when the expected saving covers what the agent re-reads afterwards (measured over
 // 242 Claude Code compactions: $0.50–0.70 on average) with margin; detail lost beyond that is not priced.
 const COMPACTION_MIN_SAVING = 1;
@@ -68,20 +66,14 @@ const npm = (cwd, ...args) => execFileSync("npm", args, { cwd, stdio: "inherit" 
 // The dependencies every Pi build links to (extensions/lib/pi-build.ts), and the model data builds copy.
 npm(vendoredPi, "ci");
 if (!existsSync(join(vendoredPi, "packages/ai/src/providers/data"))) npm(vendoredPi, "run", "hydrate:model-data");
-// t3's Pi adapter needs fixes it has not shipped (scripts/patch-t3.ts). Every t3 update drops them, so
-// a LaunchAgent applies them at login and whenever /Applications changes; loading it runs it now.
-const agentPlist = join(homedir(), "Library/LaunchAgents", `${LAUNCH_AGENT}.plist`);
-const patchLog = join(agentDir, "logs/patch-t3.log");
-mkdirSync(dirname(patchLog), { recursive: true });
-writeFileSync(agentPlist, launchAgent({ node: process.execPath, script: join(root, "scripts/patch-t3.ts"), app: T3_APP, log: patchLog }));
-const domain = `gui/${process.getuid()}`;
+// Remove the legacy app.asar patcher LaunchAgent if present (T3 Code is now built from ../t3code via `npm run build-t3`).
+const legacyPlist = join(homedir(), "Library/LaunchAgents", `${LEGACY_PATCH_T3_AGENT}.plist`);
 try {
-	execFileSync("launchctl", ["bootout", `${domain}/${LAUNCH_AGENT}`], { stdio: "ignore" });
+	execFileSync("launchctl", ["bootout", `gui/${process.getuid()}/${LEGACY_PATCH_T3_AGENT}`], { stdio: "ignore" });
 } catch {
-	// Not loaded yet.
+	// Not loaded.
 }
-execFileSync("launchctl", ["bootstrap", domain, agentPlist], { stdio: "inherit" });
-console.log(`t3 patches kept applied by ${agentPlist} (log: ${patchLog})`);
+rmSync(legacyPlist, { force: true });
 // pi-lens: install scripts skipped (its `prepare` also rewires git hooks); build and fetch the core grammars explicitly.
 npm(vendoredLens, "ci", "--ignore-scripts", "--no-audit", "--no-fund");
 npm(vendoredLens, "run", "build:dist");

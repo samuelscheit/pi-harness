@@ -62,7 +62,7 @@ More detail: [docs/architecture.md](docs/architecture.md).
 prompt/        base.md (system prompt), AGENTS.md (author's working rules), rules/, experiments/
 extensions/    Pi extensions, one directory each; lib/ holds the shared modules
 dashboard/     usage dashboard: node:http server and React frontend
-scripts/       install.mjs, patch-t3.ts, dream/ (nightly learning), evidence/ (research analyses)
+scripts/       install.mjs, build-t3.ts, dream/ (nightly learning), evidence/ (research analyses)
 workflows/     workflows shipped as tools (fix_loop)
 config/        global pi-lens configuration
 docs/          documentation and research

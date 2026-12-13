@@ -1,13 +1,8 @@
 // Models banned for work (config/models.json, extensions/lib/banned-models.ts) and every place that
 // refuses choosing one: delegations, a workflow's delegate() (fix_loop's too), llm() and in-process
-// children (resolveModel), and t3's delegate_task as patched (scripts/patch-t3.ts).
+// children (resolveModel).
 
 import assert from "node:assert/strict";
-import * as NodeFS from "node:fs";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import * as NodePath from "node:path";
-import { join } from "node:path";
 import { describe, test } from "node:test";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { type BannedModels, bannedModelId, bannedModelRefusal, bannedModels, bannedTargetRefusal } from "../extensions/lib/banned-models.ts";
@@ -15,7 +10,6 @@ import { delegateOptions } from "../extensions/workflow/delegate.ts";
 import { delegateProblem } from "../extensions/workflow/delegation.ts";
 import { llm } from "../extensions/workflow/llm.ts";
 import { resolveModel } from "../extensions/workflow/models.ts";
-import { BANNED_MODELS } from "../scripts/patch-t3.ts";
 
 const IDS = ["gpt-6-luna", "gpt-5.6"];
 const BANNED: BannedModels = { ids: IDS, why: "unreliable", instead: "gemini-4-neon or anthropic/claude-opus-5-5" };
@@ -75,26 +69,4 @@ describe("choosing a banned model for work is refused", () => {
 		await assert.rejects(llm("hi", { model: "gateway/gpt-6-luna" }, env), /Model gateway\/gpt-6-luna is banned for work/);
 	});
 
-	test("t3's delegate_task as patched: the harness's own check on the current release's config, re-read at each call; no config refuses nothing", () => {
-		const agentDir = mkdtempSync(join(tmpdir(), "banned-models-"));
-		try {
-			const piHarnessBannedModel = new Function("NodeFS", "NodePath", "piTemplatesDir", `${BANNED_MODELS}\nreturn piHarnessBannedModel;`)(NodeFS, NodePath, (env: NodeJS.ProcessEnv) => join(env.PI_CODING_AGENT_DIR!, "templates")) as (model: unknown, env: NodeJS.ProcessEnv) => string | undefined;
-			const env = { PI_CODING_AGENT_DIR: agentDir };
-			assert.equal(piHarnessBannedModel("gpt-5.6", env), undefined, "no release: nothing refused");
-			const config = join(agentDir, "harness", "current", "config");
-			mkdirSync(config, { recursive: true });
-			writeFileSync(join(config, "models.json"), JSON.stringify({ banned: BANNED }));
-			assert.equal(piHarnessBannedModel("gateway/gpt-5.6", env), bannedModelRefusal("gateway/gpt-5.6", BANNED));
-			assert.match(piHarnessBannedModel("GPT-6-LUNA-high", env)!, /banned for work/);
-			assert.equal(piHarnessBannedModel("gemini-4-neon", env), undefined);
-			assert.equal(piHarnessBannedModel(undefined, env), undefined, "no model given: inherited, checked once resolved");
-			writeFileSync(join(config, "models.json"), JSON.stringify({ banned: { ...BANNED, ids: ["gemini-4-neon"] } }));
-			assert.equal(piHarnessBannedModel("gpt-5.6", env), undefined, "an edit applies at the next call");
-			assert.match(piHarnessBannedModel("gemini-4-neon", env)!, /banned/);
-			writeFileSync(join(config, "models.json"), "{broken");
-			assert.equal(piHarnessBannedModel("gemini-4-neon", env), undefined, "a broken file refuses nothing");
-		} finally {
-			rmSync(agentDir, { recursive: true, force: true });
-		}
-	});
 });

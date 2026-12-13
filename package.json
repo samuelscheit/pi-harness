@@ -15,7 +15,7 @@
   },
   "scripts": {
     "install-harness": "node scripts/install.mjs",
-    "patch-t3": "node scripts/patch-t3.ts",
+    "build-t3": "node scripts/build-t3.ts",
     "sync-agy": "node agy/sync.ts",
     "metrics": "node extensions/metrics/cli.ts",
     "check": "node_modules/.bin/tsc --noEmit -p . && node_modules/.bin/tsc --noEmit -p workflows && npm --prefix dashboard run -s typecheck",
